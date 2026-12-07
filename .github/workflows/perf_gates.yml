@@ -7,6 +7,8 @@ name: Performance Gates
 on:
   pull_request:
     types: [opened, synchronize, reopened]
+  push:
+    branches: [fix/context-engine-nightly-cpu-baseline]
   schedule:
     - cron: "30 2 * * *"
   workflow_dispatch:
@@ -69,7 +71,7 @@ jobs:
           if-no-files-found: warn
 
   nightly_gate:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'push'
     runs-on: ubuntu-latest
     env:
       CE_RETRIEVAL_PROVIDER: local_native
@@ -88,7 +90,7 @@ jobs:
           cache: npm
 
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --onnxruntime-node-install-cuda=skip
 
       - name: Build
         run: npm run build
