@@ -166,6 +166,7 @@ interface Args {
   readFiles: boolean;
   cold: boolean;
   bypassCache: boolean;
+  recordRankedPaths: boolean;
   retrieveMode: RetrieveMode;
   datasetId: string | null;
   fixturePackPath: string;
@@ -209,6 +210,7 @@ function parseArgs(argv: string[]): Args {
     readFiles: false,
     cold: false,
     bypassCache: false,
+    recordRankedPaths: false,
     retrieveMode: 'fast',
     datasetId: null,
     fixturePackPath: path.join('config', 'ci', 'retrieval-quality-fixture-pack.json'),
@@ -325,6 +327,11 @@ function parseArgs(argv: string[]): Args {
       continue;
     }
 
+    if (a === '--record-ranked-paths') {
+      args.recordRankedPaths = true;
+      continue;
+    }
+
     if (a === '--retrieve-mode' && next()) {
       const mode = next() as RetrieveMode;
       if (mode !== 'fast' && mode !== 'deep') {
@@ -345,6 +352,9 @@ function parseArgs(argv: string[]): Args {
     }
   }
 
+  if (args.recordRankedPaths && (args.mode !== 'retrieve' || !args.json)) {
+    throw new Error('--record-ranked-paths requires --mode retrieve and --json');
+  }
   args.workspace = path.resolve(args.workspace);
   return args;
 }
@@ -380,6 +390,7 @@ Options:
   --read                        (scan: read file contents too)
   --cold                        (search/retrieve and slow OpenAI tools: new client per iteration)
   --bypass-cache                (retrieve: bypass in-memory + persistent caches where supported)
+  --record-ranked-paths          (retrieve + JSON: capture unique file ranks per measured query)
   --retrieve-mode <fast|deep>   (retrieve only; default fast)
   --json                        (emit machine-readable JSON)
 `);
@@ -1073,7 +1084,8 @@ async function benchRetrieve(
   retrieveMode: RetrieveMode,
   bypassCache: boolean,
   cold: boolean,
-  provider: RetrievalProvider
+  provider: RetrievalProvider,
+  recordRankedPaths: boolean
 ) {
   ensureProviderRequirements(provider, 'retrieve');
   await prepareLocalNativeBenchmarkIndex(workspace);
@@ -1081,6 +1093,8 @@ async function benchRetrieve(
   const memorySamples: ProcessMemorySnapshot[] = [];
   let lastCount = 0;
   let lastUniqueFiles = 0;
+  const rankedPathSamples: Array<{ query_index: number; elapsed_ms: number; paths: string[] }> | undefined =
+    recordRankedPaths ? [] : undefined;
 
   const retrievalOptions =
     retrieveMode === 'deep'
@@ -1103,35 +1117,37 @@ async function benchRetrieve(
           enableExpansion: false,
         };
 
-  const runOnce = async (client: ContextServiceClient, query: string) => {
+  const runOnce = async (client: ContextServiceClient, queryIndex: number, measured: boolean) => {
     const started = performance.now();
-    const result = await internalRetrieveCode(query, client, retrievalOptions);
+    const result = await internalRetrieveCode(queries[queryIndex]!, client, retrievalOptions);
     const elapsedMs = performance.now() - started;
     samples.push(elapsedMs);
     lastCount = result.results.length;
     lastUniqueFiles = new Set(result.results.map(r => r.path)).size;
+    if (measured && rankedPathSamples) {
+      const paths = [...new Set(result.results.map(r => r.path.split(path.sep).join('/')))];
+      rankedPathSamples.push({ query_index: queryIndex, elapsed_ms: elapsedMs, paths });
+    }
     memorySamples.push(takeProcessMemorySnapshot());
   };
 
   let memoryStart: ProcessMemorySnapshot;
   if (!cold) {
     const client = new ContextServiceClient(workspace);
-    for (const query of queries) {
-      await runOnce(client, query);
+    for (let i = 0; i < queries.length; i++) {
+      await runOnce(client, i, false);
     }
     samples.length = 0;
     memorySamples.length = 0;
     memoryStart = takeProcessMemorySnapshot();
     for (let i = 0; i < iterations; i++) {
-      const query = queries[i % queries.length]!;
-      await runOnce(client, query);
+      await runOnce(client, i % queries.length, true);
     }
   } else {
     memoryStart = takeProcessMemorySnapshot();
     for (let i = 0; i < iterations; i++) {
       const client = new ContextServiceClient(workspace);
-      const query = queries[i % queries.length]!;
-      await runOnce(client, query);
+      await runOnce(client, i % queries.length, true);
     }
   }
 
@@ -1148,6 +1164,7 @@ async function benchRetrieve(
     retrieve_mode: retrieveMode,
     last_result_count: lastCount,
     last_unique_files: lastUniqueFiles,
+    ...(rankedPathSamples ? { ranked_path_samples: rankedPathSamples } : {}),
     cache: buildBenchCacheMetadata(cold, cold ? 0 : queries.length, {
       query_cycle_length: queries.length,
       bypass_cache: bypassCache,
@@ -1236,7 +1253,8 @@ async function main(): Promise<void> {
       args.retrieveMode,
       args.bypassCache,
       args.cold,
-      retrievalProvider.provider
+      retrievalProvider.provider,
+      args.recordRankedPaths
     );
     datasetId = resolveDatasetId(args.workspace, deterministicQueries.dataset_id);
     datasetHash =
