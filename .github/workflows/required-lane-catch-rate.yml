@@ -4,6 +4,8 @@ on:
   schedule:
     - cron: "45 2 * * *"
   workflow_dispatch:
+  push:
+    branches: [fix/required-lane-cpu-install-dec07]
 
 permissions:
   contents: read
