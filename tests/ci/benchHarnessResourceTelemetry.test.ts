@@ -134,7 +134,32 @@ describe('scripts/bench.ts resource telemetry', () => {
     expect(artifact.payload.last_result_count).toBeGreaterThan(0);
     expect(artifact.payload.last_unique_files).toBeGreaterThan(0);
     expect(artifact.payload.cache.bypass_cache).toBe(false);
+    expect(artifact.payload).not.toHaveProperty('ranked_path_samples');
 
     fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  it('records only measured ranked paths when explicitly requested', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ce-bench-ranked-paths-'));
+    try {
+      fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(tmp, 'src', 'needle.ts'), 'export const uniqueRankingNeedle = 1;\n');
+      const result = runBench([
+        '--mode', 'retrieve', '--workspace', tmp, '--query', 'uniqueRankingNeedle',
+        '--topk', '3', '--iterations', '2', '--record-ranked-paths', '--json',
+      ]);
+      expect(result.status).toBe(0);
+      const samples = JSON.parse(result.stdout.trim()).payload.ranked_path_samples;
+      expect(samples).toEqual(Array.from({ length: 2 }, () => ({
+        query_index: 0, elapsed_ms: expect.any(Number), paths: ['src/needle.ts'],
+      })));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects recording ranked paths outside retrieve mode', () => {
+    const result = runBench(['--mode', 'scan', '--record-ranked-paths', '--json']);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain('--record-ranked-paths requires --mode retrieve and --json');
   });
 });
