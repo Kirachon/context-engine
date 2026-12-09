@@ -19,3 +19,9 @@ npm run -s bench -- --mode retrieve --workspace C:\repos\public-checkout --query
 ```
 
 Use `--cold` for fresh clients and `--bypass-cache` for uncached retrieval; a cold client is not a cold index. `payload.ranked_path_samples` records the zero-based query index, measured elapsed time, and paths deduplicated at first rank. It excludes warmups and adds no source snippets. The artifact still includes workspace metadata and a query, so use public checkouts for shareable comparisons. A small output budget may yield fewer distinct files than the chunk limit; score the returned list without padding.
+
+## Check whether the needed code ranges survived
+
+Add `--record-ranked-ranges` to a retrieve JSON run. It works independently of `--record-ranked-paths`. For each measured query, `payload.ranked_range_samples[].ranges` keeps every returned result in rank order, including repeated files. Entries contain only the path, reported one-based inclusive line bounds (or null for an unknown/invalid range), and `content_chars` (UTF-16 code units of the returned content). No snippet text is added. The reported range is provider metadata, not a guarantee that every line appeared verbatim.
+
+Before looking at results, label two disjoint required ranges for selected same-file tasks. Use the same retrieval mode, top K, and `payload.requested_max_output_chars` on both arms. That last setting is the requested retrieval limit, **not** a hard cap on the final combined evidence. For a fixed delivered-content budget, take the ordered prefix of whole results whose cumulative `content_chars` fits the predeclared budget; stop at the first result that would exceed it. Unknown bounds consume budget but earn no range credit. For each labeled range, require its complete interval to be covered by the union of valid returned intervals from its file; report individual range coverage and whether **both** ranges were covered. Keep file-only and range-based results separate.

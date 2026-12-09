@@ -6,8 +6,7 @@ import { spawnSync } from 'child_process';
 import { pathToFileURL } from 'url';
 
 function runTsxEval(code: string): { status: number; stdout: string; stderr: string } {
-  const tsxCli = path.join(process.cwd(), 'node_modules', 'tsx', 'dist', 'cli.mjs');
-  const res = spawnSync(process.execPath, [tsxCli, '--input-type=module', '-e', code], {
+  const res = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', code], {
     cwd: process.cwd(),
     env: process.env,
     encoding: 'utf8',
@@ -21,9 +20,8 @@ function runTsxEval(code: string): { status: number; stdout: string; stderr: str
 }
 
 function runBench(args: string[]): { status: number; stdout: string; stderr: string } {
-  const tsxCli = path.join(process.cwd(), 'node_modules', 'tsx', 'dist', 'cli.mjs');
   const script = path.join(process.cwd(), 'scripts', 'bench.ts');
-  const res = spawnSync(process.execPath, [tsxCli, script, ...args], {
+  const res = spawnSync(process.execPath, ['--import', 'tsx', script, ...args], {
     cwd: process.cwd(),
     env: process.env,
     encoding: 'utf8',
@@ -135,6 +133,8 @@ describe('scripts/bench.ts resource telemetry', () => {
     expect(artifact.payload.last_unique_files).toBeGreaterThan(0);
     expect(artifact.payload.cache.bypass_cache).toBe(false);
     expect(artifact.payload).not.toHaveProperty('ranked_path_samples');
+    expect(artifact.payload).not.toHaveProperty('ranked_range_samples');
+    expect(artifact.payload).not.toHaveProperty('requested_max_output_chars');
 
     fs.rmSync(tmp, { recursive: true, force: true });
   });
@@ -148,7 +148,10 @@ describe('scripts/bench.ts resource telemetry', () => {
         '--topk', '3', '--iterations', '2', '--record-ranked-paths', '--json',
       ]);
       expect(result.status).toBe(0);
-      const samples = JSON.parse(result.stdout.trim()).payload.ranked_path_samples;
+      const payload = JSON.parse(result.stdout.trim()).payload;
+      expect(payload).not.toHaveProperty('ranked_range_samples');
+      expect(payload).not.toHaveProperty('requested_max_output_chars');
+      const samples = payload.ranked_path_samples;
       expect(samples).toEqual(Array.from({ length: 2 }, () => ({
         query_index: 0, elapsed_ms: expect.any(Number), paths: ['src/needle.ts'],
       })));
@@ -156,6 +159,63 @@ describe('scripts/bench.ts resource telemetry', () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it('preserves repeated-file ranks and does not invent coordinates for unknown ranges', () => {
+    const script = `
+      const { captureRankedRanges } = await import(${JSON.stringify(
+        pathToFileURL(path.join(process.cwd(), 'scripts', 'bench.ts')).href
+      )});
+      const lines = ['4-8', '12', undefined, 'unknown', '12-3', '0-2', '1-9007199254740992'];
+      console.log(JSON.stringify(captureRankedRanges(lines.map(lines => ({
+        path: 'file.ts', lines, content: 'private',
+      })))));
+    `;
+    const result = runTsxEval(script);
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual([
+      [4, 8], [12, 12], ...Array.from({ length: 5 }, () => [null, null]),
+    ].map(([start_line, end_line]) => ({ path: 'file.ts', start_line, end_line, content_chars: 7 })));
+  });
+
+  it('emits range metadata only for measured samples without snippet text', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ce-bench-ranked-ranges-'));
+    try {
+      fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(tmp, 'src', 'needle.ts'), 'export const uniqueRankingNeedle = "not-exported-sentinel";\n');
+      const result = runBench([
+        '--mode', 'retrieve', '--workspace', tmp, '--query', 'uniqueRankingNeedle',
+        '--topk', '3', '--iterations', '2', '--record-ranked-ranges', '--json',
+      ]);
+      expect(result.status).toBe(0);
+      expect(result.stdout).not.toContain('not-exported-sentinel');
+      const { payload } = JSON.parse(result.stdout);
+      expect(payload).not.toHaveProperty('ranked_path_samples');
+      expect(payload.requested_max_output_chars).toBe(6_000);
+      expect(payload.ranked_range_samples).toHaveLength(2);
+      for (const sample of payload.ranked_range_samples) {
+        expect(sample.query_index).toBe(0);
+        expect(sample.ranges).toHaveLength(payload.last_result_count);
+        expect(sample.ranges.length).toBeGreaterThan(0);
+        for (const range of sample.ranges) {
+          expect(range).toEqual({
+            path: 'src/needle.ts', start_line: expect.any(Number), end_line: expect.any(Number),
+            content_chars: expect.any(Number),
+          });
+          expect(range.content_chars).toBeGreaterThan(0);
+        }
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it.each([['--mode', 'scan', '--json'], ['--mode', 'retrieve']])(
+    'rejects range recording without both retrieve and JSON: %j', (...args) => {
+      const result = runBench([...args, '--record-ranked-ranges']);
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain('--record-ranked-ranges requires --mode retrieve and --json');
+    }
+  );
 
   it('rejects recording ranked paths outside retrieve mode', () => {
     const result = runBench(['--mode', 'scan', '--record-ranked-paths', '--json']);
