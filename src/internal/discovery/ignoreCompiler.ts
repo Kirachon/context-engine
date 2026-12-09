@@ -29,8 +29,8 @@ export const IGNORE_RULE_ENGINE_VERSION = 'discovery-ignore-v1';
 
 /** Directories that are always excluded and can never be re-included via negation. */
 export const DEFAULT_EXCLUDED_DIRECTORY_NAMES: readonly string[] = [
-  // Package/dependency directories
-  'node_modules', 'vendor', 'Pods', '.pub-cache', 'packages',
+  // Dependency directories; packages/ can contain monorepo source.
+  'node_modules', 'vendor', 'Pods', '.pub-cache',
   // Build output directories
   'dist', 'build', 'out', 'target', 'bin', 'obj', 'release', 'debug', '.output',
   // Version control

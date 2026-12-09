@@ -2,6 +2,7 @@ import { describe, expect, it } from '@jest/globals';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { JsonIndexStateStore } from '../../src/mcp/indexStateStore.js';
 import {
   computeIndexGenerationFingerprint,
   evaluateCorpusFreshness,
@@ -100,6 +101,39 @@ describe('corpusFreshness (R4)', () => {
       } else {
         process.env.CE_RETRIEVAL_PROVIDER = previousProvider;
       }
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it('indexes package sources from the workspace root and detects new package files', async () => {
+    const previousIndexStateStore = FEATURE_FLAGS.index_state_store;
+    FEATURE_FLAGS.index_state_store = true;
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ce-r4-packages-'));
+    const writeFile = (relativePath: string): void => {
+      const filePath = path.join(tempDir, relativePath);
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      fs.writeFileSync(filePath, 'export const value = 1;\n', 'utf-8');
+    };
+
+    try {
+      fs.writeFileSync(path.join(tempDir, '.gitignore'), '/packages/generated/\n');
+      writeFile('packages/web/src/index.ts');
+      writeFile('packages/web/node_modules/dep/index.js');
+      writeFile('packages/web/dist/index.js');
+      writeFile('packages/generated/index.ts');
+
+      const client = new ContextServiceClient(tempDir);
+      const result = await client.indexWorkspace();
+      expect(result.errors).toEqual([]);
+      const indexedFiles = Object.keys(new JsonIndexStateStore(tempDir).load().files);
+      expect(indexedFiles.filter((file) => file.startsWith('packages/')))
+        .toEqual(['packages/web/src/index.ts']);
+      expect(client.getIndexStatus().isStale).toBe(false);
+
+      writeFile('packages/web/src/added.ts');
+      expect(client.getIndexStatus().staleCauses).toContain('files_added');
+    } finally {
+      FEATURE_FLAGS.index_state_store = previousIndexStateStore;
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
   }, 60_000);
