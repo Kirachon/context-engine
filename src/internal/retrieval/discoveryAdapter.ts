@@ -81,12 +81,20 @@ const manifestInFlight = new Map<string, Promise<DiscoveryManifest>>();
 
 function cacheKeyFor(options: CanonicalManifestOptions): string {
   const workspacePath = path.resolve(options.workspacePath);
-  const roots = options.indexingRoots && options.indexingRoots.length > 0
-    ? options.indexingRoots.map((root) => path.resolve(root)).sort().join('|')
-    : '';
-  const extraIgnoreFileNames = [...(options.ignore?.extraIgnoreFileNames ?? [])].sort().join('|');
-  const additionalPatterns = [...(options.ignore?.additionalPatterns ?? [])].sort().join('|');
-  return `${workspacePath}::${roots}::${extraIgnoreFileNames}::${additionalPatterns}`;
+  const roots = options.indexingRoots?.length
+    ? options.indexingRoots.map((root) => path.resolve(root))
+    : [workspacePath];
+  const sortedSet = (values: readonly string[] = []) => [...new Set(values)].sort();
+  // Preserve ordered, last-match-wins inputs; only membership-based inputs
+  // may be normalized as sets. Structural encoding keeps array boundaries.
+  return JSON.stringify([
+    workspacePath,
+    sortedSet(roots),
+    options.ignore?.extraIgnoreFileNames ?? [],
+    options.ignore?.additionalPatterns ?? [],
+    sortedSet(options.ignore?.additionalExcludedDirectoryNames),
+    sortedSet(options.ignore?.additionalHiddenAllowlist),
+  ]);
 }
 
 /**
@@ -144,7 +152,7 @@ export function clearCanonicalWorkspaceManifestCache(workspacePath?: string): vo
     manifestInFlight.clear();
     return;
   }
-  const prefix = `${path.resolve(workspacePath)}::`;
+  const prefix = `[${JSON.stringify(path.resolve(workspacePath))},`;
   for (const key of [...manifestCache.keys()]) {
     if (key.startsWith(prefix)) manifestCache.delete(key);
   }
