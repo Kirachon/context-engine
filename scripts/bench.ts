@@ -167,6 +167,7 @@ interface Args {
   cold: boolean;
   bypassCache: boolean;
   recordRankedPaths: boolean;
+  recordRankedRanges: boolean;
   retrieveMode: RetrieveMode;
   datasetId: string | null;
   fixturePackPath: string;
@@ -211,6 +212,7 @@ function parseArgs(argv: string[]): Args {
     cold: false,
     bypassCache: false,
     recordRankedPaths: false,
+    recordRankedRanges: false,
     retrieveMode: 'fast',
     datasetId: null,
     fixturePackPath: path.join('config', 'ci', 'retrieval-quality-fixture-pack.json'),
@@ -332,6 +334,11 @@ function parseArgs(argv: string[]): Args {
       continue;
     }
 
+    if (a === '--record-ranked-ranges') {
+      args.recordRankedRanges = true;
+      continue;
+    }
+
     if (a === '--retrieve-mode' && next()) {
       const mode = next() as RetrieveMode;
       if (mode !== 'fast' && mode !== 'deep') {
@@ -354,6 +361,9 @@ function parseArgs(argv: string[]): Args {
 
   if (args.recordRankedPaths && (args.mode !== 'retrieve' || !args.json)) {
     throw new Error('--record-ranked-paths requires --mode retrieve and --json');
+  }
+  if (args.recordRankedRanges && (args.mode !== 'retrieve' || !args.json)) {
+    throw new Error('--record-ranked-ranges requires --mode retrieve and --json');
   }
   args.workspace = path.resolve(args.workspace);
   return args;
@@ -391,6 +401,7 @@ Options:
   --cold                        (search/retrieve and slow OpenAI tools: new client per iteration)
   --bypass-cache                (retrieve: bypass in-memory + persistent caches where supported)
   --record-ranked-paths          (retrieve + JSON: capture unique file ranks per measured query)
+  --record-ranked-ranges         (retrieve + JSON: capture ordered result spans and content lengths, not text)
   --retrieve-mode <fast|deep>   (retrieve only; default fast)
   --json                        (emit machine-readable JSON)
 `);
@@ -1076,6 +1087,22 @@ async function benchSearch(
   };
 }
 
+// Keep one entry per returned result, even for repeated paths or unknown lines.
+export function captureRankedRanges(results: ReadonlyArray<{ path: string; lines?: string; content: string }>) {
+  return results.map((result) => {
+    const bounds = /^(\d+)(?:-(\d+))?$/.exec(result.lines?.trim() ?? '');
+    const start = bounds ? Number(bounds[1]) : 0;
+    const end = bounds ? Number(bounds[2] ?? bounds[1]) : 0;
+    const valid = start > 0 && end >= start && Number.isSafeInteger(start) && Number.isSafeInteger(end);
+    return {
+      path: result.path.split(path.sep).join('/'),
+      start_line: valid ? start : null,
+      end_line: valid ? end : null,
+      content_chars: result.content.length,
+    };
+  });
+}
+
 async function benchRetrieve(
   workspace: string,
   queries: string[],
@@ -1085,7 +1112,8 @@ async function benchRetrieve(
   bypassCache: boolean,
   cold: boolean,
   provider: RetrievalProvider,
-  recordRankedPaths: boolean
+  recordRankedPaths: boolean,
+  recordRankedRanges: boolean
 ) {
   ensureProviderRequirements(provider, 'retrieve');
   await prepareLocalNativeBenchmarkIndex(workspace);
@@ -1095,6 +1123,10 @@ async function benchRetrieve(
   let lastUniqueFiles = 0;
   const rankedPathSamples: Array<{ query_index: number; elapsed_ms: number; paths: string[] }> | undefined =
     recordRankedPaths ? [] : undefined;
+  const rankedRangeSamples: Array<{
+    query_index: number;
+    ranges: ReturnType<typeof captureRankedRanges>;
+  }> | undefined = recordRankedRanges ? [] : undefined;
 
   const retrievalOptions =
     retrieveMode === 'deep'
@@ -1127,6 +1159,9 @@ async function benchRetrieve(
     if (measured && rankedPathSamples) {
       const paths = [...new Set(result.results.map(r => r.path.split(path.sep).join('/')))];
       rankedPathSamples.push({ query_index: queryIndex, elapsed_ms: elapsedMs, paths });
+    }
+    if (measured && rankedRangeSamples) {
+      rankedRangeSamples.push({ query_index: queryIndex, ranges: captureRankedRanges(result.results) });
     }
     memorySamples.push(takeProcessMemorySnapshot());
   };
@@ -1165,6 +1200,10 @@ async function benchRetrieve(
     last_result_count: lastCount,
     last_unique_files: lastUniqueFiles,
     ...(rankedPathSamples ? { ranked_path_samples: rankedPathSamples } : {}),
+    ...(rankedRangeSamples ? {
+      requested_max_output_chars: retrievalOptions.maxOutputLength,
+      ranked_range_samples: rankedRangeSamples,
+    } : {}),
     cache: buildBenchCacheMetadata(cold, cold ? 0 : queries.length, {
       query_cycle_length: queries.length,
       bypass_cache: bypassCache,
@@ -1254,7 +1293,8 @@ async function main(): Promise<void> {
       args.bypassCache,
       args.cold,
       retrievalProvider.provider,
-      args.recordRankedPaths
+      args.recordRankedPaths,
+      args.recordRankedRanges
     );
     datasetId = resolveDatasetId(args.workspace, deterministicQueries.dataset_id);
     datasetHash =
