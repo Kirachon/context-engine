@@ -2,7 +2,7 @@ name: SQLite ranking and snippet holdout
 on:
   push:
     branches: ['benchmark/sqlite-snippet-dec09*']
-    paths: ['.github/workflows/context-sqlite-snippet-benchmark.yml', '.benchmark/sqlite-snippet-dec09/**']
+    paths: ['.github/workflows/context-sqlite-snippet-benchmark.yml', '.benchmark/sqlite-snippet-dec09/**', 'tests/mcp/scopedKeywordRefill.test.ts']
 permissions:
   contents: read
 jobs:

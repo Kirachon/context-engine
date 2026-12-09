@@ -43,7 +43,7 @@ describe('scope-first keyword fallback refill', () => {
     const rows = await client.localKeywordSearch('needle', 2, scope);
     expect(rows.map((r) => r.path)).toEqual(['packages/web/a.ts', 'packages/web/b.ts']);
     expect(rows[0].chunkId).toBe('packages/web/a.ts#indexed');
-    expect(read.mock.calls.map(([file]) => file)).toEqual(['packages/web/b.ts']);
+    expect(read.mock.calls.map(([file]) => file.split(path.sep).join('/'))).toEqual(['packages/web/b.ts']);
     expect(search).toHaveBeenCalledTimes(1);
   });
 
