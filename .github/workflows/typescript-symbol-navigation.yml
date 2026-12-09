@@ -1,0 +1,38 @@
+name: TypeScript Symbol Navigation
+on:
+  pull_request:
+    branches: [main, develop]
+    paths:
+      - 'src/internal/discovery/**'
+      - 'src/mcp/roots/**'
+      - 'src/mcp/tooling/typescriptSymbolNavigation.ts'
+      - 'src/mcp/tools/search*.ts'
+      - 'src/mcp/serviceClient.ts'
+      - 'tests/mcp/typescriptSymbolNavigation.test.ts'
+      - 'package*.json'
+      - '.github/workflows/typescript-symbol-navigation.yml'
+permissions:
+  contents: read
+jobs:
+  navigation:
+    name: Cursor navigation (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      CONTEXT_ENGINE_OFFLINE_ONLY: '1'
+      CE_RETRIEVAL_PROVIDER: local_native
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - run: npm test -- --runInBand tests/mcp/typescriptSymbolNavigation.test.ts
