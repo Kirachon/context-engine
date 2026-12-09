@@ -70,18 +70,36 @@ function kindFor(kind: string): SymbolDefinitionKind {
 function readSnapshotFile(filename: string, maxBytes: number): Buffer {
   const resolved = fs.realpathSync(filename);
   if (!samePath(filename, resolved)) throw new Error('Indirect source path.');
-  const before = fs.lstatSync(filename);
-  if (!before.isFile() || before.isSymbolicLink() || before.size > maxBytes) throw new Error('Unsupported source file.');
-  const fd = fs.openSync(filename, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+  const before = fs.lstatSync(filename, { bigint: true });
+  if (!before.isFile() || before.isSymbolicLink() || before.size > BigInt(maxBytes)) throw new Error('Unsupported source file.');
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+  const fd = fs.openSync(filename, flags);
   try {
-    const stat = fs.fstatSync(fd);
-    if (!stat.isFile() || stat.dev !== before.dev || stat.ino !== before.ino || stat.size > maxBytes) {
+    const stat = fs.fstatSync(fd, { bigint: true });
+    if (!stat.isFile() || stat.ino !== before.ino || stat.size !== before.size) {
       throw new Error('Source path changed during snapshot.');
     }
-    const bytes = Buffer.allocUnsafe(stat.size + 1);
+    if (stat.dev !== before.dev) {
+      // Older Windows libuv versions derive st_dev differently for path and
+      // handle stats. Compare full IDs from *two handles*, not just low bits.
+      if (process.platform !== 'win32' || stat.ino === 0n || stat.dev === 0n
+        || !samePath(filename, fs.realpathSync(filename))) throw new Error('Source identity mismatch.');
+      const verifyFd = fs.openSync(filename, flags);
+      try {
+        const verify = fs.fstatSync(verifyFd, { bigint: true });
+        if (!verify.isFile() || stat.dev !== verify.dev || stat.ino !== verify.ino) {
+          throw new Error('Source identity mismatch.');
+        }
+      } finally { fs.closeSync(verifyFd); }
+    }
+    // before.size is budget-checked; exact equality above bounds this conversion.
+    const size = Number(stat.size);
+    const bytes = Buffer.allocUnsafe(size + 1);
     const length = fs.readSync(fd, bytes, 0, bytes.length, 0);
-    const after = fs.fstatSync(fd);
-    if (length !== stat.size || after.mtimeMs !== stat.mtimeMs || after.ctimeMs !== stat.ctimeMs
+    const after = fs.fstatSync(fd, { bigint: true });
+    const current = fs.lstatSync(filename, { bigint: true });
+    if (length !== size || after.size !== stat.size || after.mtimeNs !== stat.mtimeNs || after.ctimeNs !== stat.ctimeNs
+      || !current.isFile() || current.isSymbolicLink() || current.dev !== before.dev || current.ino !== before.ino
       || !samePath(filename, fs.realpathSync(filename))) throw new Error('Source changed during snapshot.');
     return bytes.subarray(0, length);
   } finally { fs.closeSync(fd); }

@@ -35,4 +35,6 @@ jobs:
           cache: npm
       - run: npm ci --ignore-scripts
       - run: npm run build
-      - run: npm test -- --runInBand tests/mcp/typescriptSymbolNavigation.test.ts
+      # Run only this contract; the broad npm test entrypoint represents the full-suite gates.
+      - name: Test cursor navigation
+        run: node --experimental-vm-modules node_modules/jest/bin/jest.js --runInBand --runTestsByPath tests/mcp/typescriptSymbolNavigation.test.ts
