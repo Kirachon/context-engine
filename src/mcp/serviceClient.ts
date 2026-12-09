@@ -6056,7 +6056,21 @@ export class ContextServiceClient {
       }
       return rerankKeywordFallbackResults(Array.from(merged.values()));
     };
+    // Both indexed helpers rank globally. If a scope removes some of that window,
+    // preserve the remaining snippets and let the bounded, scope-first scan refill it.
+    let rejectedIndexedHits = 0;
+    let retainedIndexedHits: SearchResult[] = [];
+    let triedChunkSearch = false;
+    const filterIndexedHits = (hits: SearchResult[]): SearchResult[] => {
+      const scoped = this.filterSearchResultsByScope(hits, normalizedScope);
+      rejectedIndexedHits += hits.length - scoped.length;
+      return scoped;
+    };
+    const needsScopeRefill = (hits: SearchResult[]): boolean =>
+      Boolean(normalizedScope && rejectedIndexedHits > 0 && hits.length < topK && !options?.signal?.aborted);
+
     const runChunkSearch = async (): Promise<SearchResult[]> => {
+      triedChunkSearch = true;
       const chunkSearchEngine = this.getChunkSearchEngine();
       if (!chunkSearchEngine) {
         return [];
@@ -6073,7 +6087,7 @@ export class ContextServiceClient {
         opsEvidenceIntent,
         normalizedQuery,
       });
-      return this.filterSearchResultsByScope(chunkResults, normalizedScope);
+      return filterIndexedHits(chunkResults);
     };
 
     if (this.isLexicalSqliteSearchEnabled()) {
@@ -6096,36 +6110,35 @@ export class ContextServiceClient {
             opsEvidenceIntent,
             normalizedQuery,
           });
-          const scopedLexicalResults = this.filterSearchResultsByScope(lexicalResults, normalizedScope);
+          const scopedLexicalResults = filterIndexedHits(lexicalResults);
           if (scopedLexicalResults.length > 0) {
+            let ranked = scopedLexicalResults;
+            const filterTags = ['scope:lexical'];
+            let candidateCount = lexicalResults.length;
             if (shouldBlendChunkSearch) {
-              let scopedChunkResults: SearchResult[] = [];
               try {
-                scopedChunkResults = await runChunkSearch();
+                const chunkResults = await runChunkSearch();
+                if (chunkResults.length > 0) {
+                  ranked = mergeKeywordFallbackResults(chunkResults, scopedLexicalResults);
+                  candidateCount += chunkResults.length;
+                  filterTags.push('scope:chunk');
+                }
               } catch (error) {
                 if (process.env.CE_DEBUG_SEARCH === 'true') {
                   console.error('[chunkSearch] Helper search failed during lexical blend, keeping SQLite results:', error);
                 }
               }
-              if (scopedChunkResults.length > 0) {
-                const mergedResults = mergeKeywordFallbackResults(scopedChunkResults, scopedLexicalResults);
-                this.setLastSearchDiagnostics({
-                  filters_applied: normalizedScope ? ['scope:lexical', 'scope:chunk'] : [],
-                  filtered_paths_count: Math.max(
-                    0,
-                    lexicalResults.length + scopedChunkResults.length - mergedResults.length
-                  ),
-                  second_pass_used: false,
-                });
-                return mergedResults;
-              }
+            }
+            if (shouldBlendChunkSearch && ranked === scopedLexicalResults) {
+              ranked = rerankKeywordFallbackResults(ranked);
             }
             this.setLastSearchDiagnostics({
-              filters_applied: normalizedScope ? ['scope:lexical'] : [],
-              filtered_paths_count: Math.max(0, lexicalResults.length - scopedLexicalResults.length),
+              filters_applied: normalizedScope ? filterTags : [],
+              filtered_paths_count: Math.max(0, candidateCount - ranked.length),
               second_pass_used: false,
             });
-            return shouldBlendChunkSearch ? rerankKeywordFallbackResults(scopedLexicalResults) : scopedLexicalResults;
+            if (!needsScopeRefill(ranked)) return ranked;
+            retainedIndexedHits = ranked;
           }
         } catch (error) {
           if (process.env.CE_DEBUG_SEARCH === 'true') {
@@ -6135,7 +6148,7 @@ export class ContextServiceClient {
       }
     }
 
-    if (this.isChunkAwareExactSearchEnabled()) {
+    if (!triedChunkSearch && retainedIndexedHits.length === 0 && this.isChunkAwareExactSearchEnabled()) {
       try {
         const scopedChunkResults = await runChunkSearch();
         if (scopedChunkResults.length > 0) {
@@ -6144,7 +6157,9 @@ export class ContextServiceClient {
             filtered_paths_count: 0,
             second_pass_used: false,
           });
-          return shouldBlendChunkSearch ? rerankKeywordFallbackResults(scopedChunkResults) : scopedChunkResults;
+          const ranked = shouldBlendChunkSearch ? rerankKeywordFallbackResults(scopedChunkResults) : scopedChunkResults;
+          if (!needsScopeRefill(ranked)) return ranked;
+          retainedIndexedHits = ranked;
         }
       } catch (error) {
         if (process.env.CE_DEBUG_SEARCH === 'true') {
@@ -6155,10 +6170,21 @@ export class ContextServiceClient {
 
     const computeKeywordFallbackSearch = async (): Promise<SearchResult[]> => {
       const allFiles = await this.getCachedFallbackFiles(options);
-      const files = this.filterPathsByScope(allFiles, normalizedScope);
+      const scopedFiles = this.filterPathsByScope(allFiles, normalizedScope);
+      let files = scopedFiles;
+      if (retainedIndexedHits.length) {
+        // Different helpers can emit different chunk IDs for the same file.
+        // Keep existing snippets and don't spend the refill budget re-reading them.
+        const pathKey = (file: string): string => {
+          const normalized = file.replace(/\\/g, '/');
+          return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+        };
+        const retainedPaths = new Set(retainedIndexedHits.map((hit) => pathKey(hit.path)));
+        files = scopedFiles.filter((file) => !retainedPaths.has(pathKey(file)));
+      }
       if (files.length === 0) return [];
-      const filtersApplied: string[] = [];
-      const scopeFilteredPathsCount = Math.max(0, allFiles.length - files.length);
+      const filtersApplied: string[] = rejectedIndexedHits > 0 ? ['scope:refill'] : [];
+      const scopeFilteredPathsCount = Math.max(0, allFiles.length - scopedFiles.length);
       if (normalizedScope?.includePaths?.length) filtersApplied.push('scope:include_paths');
       if (normalizedScope?.excludePaths?.length) filtersApplied.push('scope:exclude_paths');
       if (pureCodeIntent && !includeArtifacts) filtersApplied.push('exclude:artifacts');
@@ -6353,7 +6379,17 @@ export class ContextServiceClient {
       generation: currentGeneration,
       shouldCache: !bypassCache,
       promise: Promise.resolve().then(async () => {
-        const rankedResults = await computeKeywordFallbackSearch();
+        let fileResults: SearchResult[];
+        try {
+          fileResults = await computeKeywordFallbackSearch();
+        } catch (error) {
+          // A best-effort refill must not discard indexed evidence or cache a transient failure.
+          if (retainedIndexedHits.length) return retainedIndexedHits;
+          throw error;
+        }
+        const rankedResults = retainedIndexedHits.length
+          ? [...retainedIndexedHits, ...fileResults].slice(0, topK)
+          : fileResults;
         if (
           sharedRequest.generation === this.keywordFallbackSearchCacheGeneration &&
           sharedRequest.shouldCache &&
