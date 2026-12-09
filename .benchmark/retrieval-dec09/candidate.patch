@@ -1,0 +1,375 @@
+diff --git a/src/internal/discovery/ignoreCompiler.ts b/src/internal/discovery/ignoreCompiler.ts
+index ced685e..c42369e 100644
+--- a/src/internal/discovery/ignoreCompiler.ts
++++ b/src/internal/discovery/ignoreCompiler.ts
+@@ -16,7 +16,7 @@
+ import * as crypto from 'crypto';
+ import * as fs from 'fs';
+ import * as path from 'path';
+-import { minimatch } from 'minimatch';
++import { Minimatch } from 'minimatch';
+ 
+ /**
+  * Bump whenever the *semantics* of ignore-rule compilation or matching
+@@ -182,6 +182,9 @@ function compileRule(raw: string, source: string): CompiledIgnoreRule | null {
+   return { raw, negated, rootAnchored, directoryOnly, pattern, source };
+ }
+ 
++type GlobMatchers = { direct: Minimatch; nested?: Minimatch };
++const compiledGlobMatchers = new WeakMap<CompiledIgnoreRule, GlobMatchers>();
++
+ function matchesSinglePattern(relativePath: string, rule: CompiledIgnoreRule): boolean {
+   const fileName = path.basename(relativePath);
+   const { pattern, rootAnchored } = rule;
+@@ -194,13 +197,23 @@ function matchesSinglePattern(relativePath: string, rule: CompiledIgnoreRule): b
+   }
+ 
+   try {
++    let matchers = compiledGlobMatchers.get(rule);
++    if (!matchers) {
++      matchers = {
++        direct: new Minimatch(pattern, { dot: true, matchBase: !rootAnchored && !pattern.includes('/') }),
++        nested: !rootAnchored && !pattern.startsWith('**')
++          ? new Minimatch(`**/${pattern}`, { dot: true })
++          : undefined,
++      };
++      compiledGlobMatchers.set(rule, matchers);
++    }
+     if (rootAnchored) {
+-      return minimatch(relativePath, pattern, { dot: true });
++      return matchers.direct.match(relativePath);
+     }
+-    if (minimatch(relativePath, pattern, { dot: true, matchBase: !pattern.includes('/') })) {
++    if (matchers.direct.match(relativePath)) {
+       return true;
+     }
+-    if (!pattern.startsWith('**') && minimatch(relativePath, `**/${pattern}`, { dot: true })) {
++    if (matchers.nested?.match(relativePath)) {
+       return true;
+     }
+     return false;
+diff --git a/src/internal/retrieval/sqliteLexicalIndex.ts b/src/internal/retrieval/sqliteLexicalIndex.ts
+index 2558d80..c22ccde 100644
+--- a/src/internal/retrieval/sqliteLexicalIndex.ts
++++ b/src/internal/retrieval/sqliteLexicalIndex.ts
+@@ -147,6 +147,11 @@ export interface WorkspaceSqliteLexicalIndexChange {
+ 
+ export interface SqliteLexicalSearchOptions {
+   bypassCache?: boolean;
++  includeArtifacts?: boolean;
++  includeDocs?: boolean;
++  includeJson?: boolean;
++  codeIntent?: boolean;
++  opsEvidenceIntent?: boolean;
+ }
+ 
+ export interface SqliteLexicalIndexRefreshStats {
+@@ -328,7 +333,21 @@ function literalQueryAfterMatchError(error: unknown, query: string): string | nu
+   return terms ? [...new Set(terms)].map(term => `"${term}"`).join(' AND ') : null;
+ }
+ 
+-function computeScore(rawScore: unknown): number {
++function buildFtsMatchQueries(query: string): { all: string; any: string; termCount: number } | null {
++  // Pass plain terms to FTS5 instead of its user-facing query grammar. This
++  // keeps paths and identifiers containing punctuation from becoming column
++  // filters or operators (for example, "generate-retrieval-quality-report").
++  const tokens = query.match(/[\p{L}\p{N}]+/gu);
++  if (!tokens?.length) {
++    return null;
++  }
++
++  const uniqueTokens = Array.from(new Set(tokens.map((token) => token.toLowerCase())));
++  const quotedTokens = uniqueTokens.map((token) => `"${token}"`);
++  return { all: quotedTokens.join(' AND '), any: quotedTokens.join(' OR '), termCount: quotedTokens.length };
++}
++
++function computeGrammarScore(rawScore: unknown): number {
+   if (typeof rawScore !== 'number' || Number.isNaN(rawScore)) {
+     return 0;
+   }
+@@ -338,7 +357,7 @@ function computeScore(rawScore: unknown): number {
+   return 1 / (1 + rawScore);
+ }
+ 
+-function computeLexicalRank(params: {
++function computeGrammarRank(params: {
+   query: string;
+   path: string;
+   content: string;
+@@ -346,7 +365,7 @@ function computeLexicalRank(params: {
+   chunkId?: string;
+   rawScore?: number;
+ }): number {
+-  const baseScore = typeof params.rawScore === 'number' ? computeScore(params.rawScore) : 0;
++  const baseScore = typeof params.rawScore === 'number' ? computeGrammarScore(params.rawScore) : 0;
+   const exactBoost = computeExactMatchBoost({
+     query: params.query,
+     path: params.path,
+@@ -371,6 +390,62 @@ function computeLexicalRank(params: {
+   return baseScore + exactBoost + tokenBoost;
+ }
+ 
++function computeScore(rawScore: unknown): number {
++  if (typeof rawScore !== 'number' || !Number.isFinite(rawScore)) {
++    return 0;
++  }
++
++  // FTS5's bm25() is negative by design: lower values rank as better matches.
++  // A sigmoid preserves that ordering while producing a bounded relevance
++  // component for the existing exact-match and token boosts.
++  return 1 / (1 + Math.exp(rawScore));
++}
++
++function computeLexicalRank(params: {
++  query: string;
++  path: string;
++  lines?: string;
++  chunkId?: string;
++  rawScore?: number;
++  codeIntent?: boolean;
++  includeDocs?: boolean;
++  includeJson?: boolean;
++}): number {
++  const baseScore = typeof params.rawScore === 'number' ? computeScore(params.rawScore) : 0;
++  const normalizedPath = params.path.toLowerCase().replace(/\\/g, '/');
++  const exactBoost = computeExactMatchBoost({
++    query: params.query,
++    path: params.path,
++    // Keep exact identifier boosts tied to the path. Generated reports can
++    // repeat the full query many times and otherwise outrank the source file.
++    content: '',
++    lines: params.lines,
++    chunkId: params.chunkId,
++  });
++  const queryTokens = tokenizeSearchInput(params.query);
++
++  let tokenBoost = 0;
++  for (const token of queryTokens) {
++    if (normalizedPath.includes(token)) {
++      tokenBoost += 0.8;
++    }
++  }
++
++  if (params.codeIntent) {
++    if (/^(?:src|tests?|scripts)\//.test(normalizedPath)) {
++      tokenBoost += 1.5;
++    }
++    if (!params.includeDocs && /^(?:docs|benchmark|bench|tmp|coverage|dist|build)\//.test(normalizedPath)) {
++      tokenBoost -= 1.5;
++    }
++    if (!params.includeJson && /\.(?:json|jsonc)$/.test(normalizedPath)) {
++      tokenBoost -= 1.5;
++    }
++  }
++
++  return baseScore + exactBoost + tokenBoost;
++}
++
+ function createSchema(db: DatabaseSyncInstance): void {
+   db.exec(`
+     PRAGMA journal_mode=WAL;
+@@ -860,11 +935,10 @@ export function createWorkspaceLexicalSearchIndex(
+     }
+   };
+ 
+-  const search = async (query: string, topK: number, _options?: SqliteLexicalSearchOptions): Promise<SearchResult[]> => {
++  const search = async (query: string, topK: number, options?: SqliteLexicalSearchOptions): Promise<SearchResult[]> => {
+     const normalizedQuery = query.trim();
+     if (!normalizedQuery) return [];
+-
+-    const runSearch = async (): Promise<SearchResult[]> => {
++    const runGrammarSearch = async (): Promise<SearchResult[]> => {
+       const db = await ensureDb();
+       if (!initialized) {
+         await refresh();
+@@ -901,7 +975,7 @@ export function createWorkspaceLexicalSearchIndex(
+           lines: row.lines,
+           chunkId: row.chunk_id,
+           matchType: 'keyword' as const,
+-          score: computeLexicalRank({
++          score: computeGrammarRank({
+             query: normalizedQuery,
+             path: row.path,
+             content,
+@@ -926,6 +1000,109 @@ export function createWorkspaceLexicalSearchIndex(
+         }));
+     };
+ 
++    const matchQueries = buildFtsMatchQueries(normalizedQuery);
++    const explicitGrammar = /\b(?:AND|OR|NOT|NEAR)\b|["*:()^{}]/.test(normalizedQuery);
++
++    const runSearch = async (): Promise<SearchResult[]> => {
++      if (explicitGrammar || !matchQueries) return runGrammarSearch();
++      const db = await ensureDb();
++      if (!initialized) {
++        await refresh();
++      }
++
++      const limit = clampTopK(topK);
++      const candidateLimit = Math.min(500, limit * 10);
++      const excludeArtifacts = options?.codeIntent && !options.opsEvidenceIntent && !options.includeArtifacts;
++      const statement = db.prepare(
++        `SELECT path, chunk_id, lines, content, snippet(lexical_fts, 3, '', '', ' … ', 16) AS snippet, bm25(lexical_fts) AS score\n       FROM lexical_fts\n       WHERE lexical_fts MATCH ?${excludeArtifacts ? " AND lower(path) NOT LIKE 'artifacts/%'" : ''}\n       ORDER BY score\n       LIMIT ?`
++      );
++      type SqliteSearchRow = {
++        path: string;
++        chunk_id: string;
++        lines: string;
++        content: string;
++        snippet?: string;
++        score?: number;
++      };
++      const allRows = statement.all(matchQueries.all, candidateLimit) as SqliteSearchRow[];
++      const allPaths = new Set(allRows.map((row) => row.path));
++      const anyRows = matchQueries.any !== matchQueries.all && allPaths.size < limit
++        ? statement.all(matchQueries.any, candidateLimit) as SqliteSearchRow[]
++        : [];
++      const allChunkKeys = new Set(allRows.map((row) => `${row.path}\0${row.chunk_id}`));
++      const seenChunks = new Set<string>();
++      const rows = [...allRows, ...anyRows].filter((row) => {
++        const key = `${row.path}\0${row.chunk_id}`;
++        if (seenChunks.has(key)) return false;
++        seenChunks.add(key);
++        return true;
++      });
++
++      const rankedResults = rows
++        .map((row) => {
++        const snippet = (row.snippet ?? '').trim();
++        const content = snippet || buildSnippetFallback(row.content, DEFAULT_SNIPPET_MAX_CHARS);
++        return {
++          path: row.path,
++          content,
++          lines: row.lines,
++          chunkId: row.chunk_id,
++          allTermsMatched: allChunkKeys.has(`${row.path}\0${row.chunk_id}`),
++          matchType: 'keyword' as const,
++          score: computeLexicalRank({
++            query: normalizedQuery,
++            path: row.path,
++            lines: row.lines,
++            chunkId: row.chunk_id,
++            rawScore: row.score,
++            codeIntent: options?.codeIntent,
++            includeDocs: options?.includeDocs,
++            includeJson: options?.includeJson,
++          }),
++          relevanceScore: 0,
++          retrievedAt: new Date().toISOString(),
++        };
++      })
++        .sort((a, b) => {
++          if (matchQueries.termCount <= 3 && a.allTermsMatched !== b.allTermsMatched) {
++            return a.allTermsMatched ? -1 : 1;
++          }
++          const aRank = (a.score ?? 0) + (a.allTermsMatched ? 2 : 0);
++          const bRank = (b.score ?? 0) + (b.allTermsMatched ? 2 : 0);
++          if (bRank !== aRank) {
++            return bRank - aRank;
++          }
++          return a.path.localeCompare(b.path);
++        });
++
++      // Give each file its best matching chunk before returning additional
++      // chunks from already represented files. This keeps the result list
++      // useful for file-oriented ranking while preserving chunk-level topK.
++      const seenPaths = new Set<string>();
++      const distinctPathResults: typeof rankedResults = [];
++      const additionalChunks: typeof rankedResults = [];
++      for (const result of rankedResults) {
++        if (seenPaths.has(result.path)) {
++          additionalChunks.push(result);
++          continue;
++        }
++        seenPaths.add(result.path);
++        distinctPathResults.push(result);
++      }
++      return [...distinctPathResults, ...additionalChunks]
++        .slice(0, limit)
++        .map((result) => ({
++          path: result.path,
++          content: result.content,
++          lines: result.lines,
++          chunkId: result.chunkId,
++          matchType: result.matchType,
++          retrievedAt: result.retrievedAt,
++          score: Math.max(0, Math.min(1, result.score ?? 0)),
++          relevanceScore: Math.max(0, Math.min(1, result.score ?? 0)),
++        }));
++    };
++
+     try {
+       return await runSearch();
+     } catch (error) {
+diff --git a/src/mcp/serviceClient.ts b/src/mcp/serviceClient.ts
+index 9e81030..4d55769 100644
+--- a/src/mcp/serviceClient.ts
++++ b/src/mcp/serviceClient.ts
+@@ -17,7 +17,7 @@
+ import * as crypto from 'crypto';
+ import * as fs from 'fs';
+ import * as path from 'path';
+-import { minimatch } from 'minimatch';
++import { Minimatch } from 'minimatch';
+ import { createRequire } from 'module';
+ import { fileURLToPath } from 'url';
+ import { Worker } from 'worker_threads';
+@@ -1737,6 +1737,7 @@ export class ContextServiceClient {
+ 
+   /** Loaded ignore patterns (from .gitignore and .contextignore) */
+   private ignorePatterns: string[] = [];
++  private ignoreGlobMatchers = new Map<string, { direct: Minimatch; nested?: Minimatch }>();
+ 
+   /** Flag to track if ignore patterns have been loaded */
+   private ignorePatternsLoaded: boolean = false;
+@@ -2374,6 +2375,7 @@ export class ContextServiceClient {
+     if (this.ignorePatternsLoaded) return;
+ 
+     this.ignorePatterns = [...DEFAULT_EXCLUDED_PATTERNS];
++    this.ignoreGlobMatchers.clear();
+     const debugIndex = process.env.CE_DEBUG_INDEX === 'true';
+ 
+     // Try to load .gitignore
+@@ -2497,18 +2499,31 @@ export class ContextServiceClient {
+ 
+       // For glob patterns, use minimatch
+       try {
++        let matchers = this.ignoreGlobMatchers.get(rawPattern);
++        if (!matchers) {
++          matchers = {
++            direct: new Minimatch(pattern, {
++              dot: true,
++              matchBase: !isRootAnchored && !pattern.includes('/'),
++            }),
++            nested: !isRootAnchored && !pattern.startsWith('**')
++              ? new Minimatch(`**/${pattern}`, { dot: true })
++              : undefined,
++          };
++          this.ignoreGlobMatchers.set(rawPattern, matchers);
++        }
+         // If root-anchored, match from the start
+         if (isRootAnchored) {
+-          if (minimatch(normalizedPath, pattern, { dot: true })) {
++          if (matchers.direct.match(normalizedPath)) {
+             return true;
+           }
+         } else {
+           // Match anywhere in path (using matchBase for simple patterns)
+-          if (minimatch(normalizedPath, pattern, { dot: true, matchBase: !pattern.includes('/') })) {
++          if (matchers.direct.match(normalizedPath)) {
+             return true;
+           }
+           // Also try matching with ** prefix for patterns without it
+-          if (!pattern.startsWith('**') && minimatch(normalizedPath, `**/${pattern}`, { dot: true })) {
++          if (matchers.nested?.match(normalizedPath)) {
+             return true;
+           }
+         }
+@@ -4488,6 +4503,7 @@ export class ContextServiceClient {
+       resetIgnorePatterns: () => {
+         this.ignorePatternsLoaded = false;
+         this.ignorePatterns = [];
++        this.ignoreGlobMatchers.clear();
+       },
+       clearGraphArtifacts: () => this.graphAccess.clearArtifacts(),
+       updateIndexStatus: (partial) => this.updateIndexStatus(partial),

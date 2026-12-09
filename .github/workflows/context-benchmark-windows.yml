@@ -1,0 +1,60 @@
+name: Context Engine Windows retrieval comparison
+on:
+  push:
+    branches: ['benchmark/windows-retrieval-dec09*']
+    paths: ['.github/workflows/context-benchmark-windows.yml', '.benchmark/retrieval-dec09/**']
+permissions:
+  contents: read
+jobs:
+  windows-ab:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+      ONNXRUNTIME_NODE_INSTALL_CUDA: skip
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
+      - name: Prepare pinned arms and public corpora
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $repo = $env:GITHUB_WORKSPACE
+          $root = Join-Path $env:RUNNER_TEMP 'ce-ab'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          git worktree add --detach "$root/main" 9a2cd81689ba8750c07790b053c1e2ae78aca302
+          git worktree add --detach "$root/candidate" 9a2cd81689ba8750c07790b053c1e2ae78aca302
+          git -C "$root/candidate" apply --check "$repo/.benchmark/retrieval-dec09/candidate.patch"
+          git -C "$root/candidate" apply "$repo/.benchmark/retrieval-dec09/candidate.patch"
+          git clone --no-checkout --depth 1 --branch 3.1.2 https://github.com/pallets/flask.git "$root/flask"
+          git -C "$root/flask" checkout --detach 2c1b30d0503cfb064f1cb252e6614a06915a362a
+          git clone --no-checkout --depth 1 --branch v4.1.13 https://github.com/colinhacks/zod.git "$root/zod"
+          git -C "$root/zod" checkout --detach 4063e802d539d04182fc3e66a543ae6d1ba5658e
+          foreach ($arm in @('main','candidate')) {
+            Push-Location "$root/$arm"
+            npm ci --onnxruntime-node-install-cuda=skip --no-audit --no-fund
+            Pop-Location
+          }
+      - name: Run matched benchmark
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $root = Join-Path $env:RUNNER_TEMP 'ce-ab'
+          node --version
+          node .benchmark/retrieval-dec09/runner.cjs "$root/results" "$root/main" "$root/candidate" "$root/flask" "$root/zod"
+      - name: Save benchmark results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: context-engine-windows-ab
+          path: |
+            ${{ runner.temp }}/ce-ab/results/*.json
+            ${{ runner.temp }}/ce-ab/results/*.log
+          retention-days: 7
