@@ -23,6 +23,9 @@ Runtime and rollout control flags used by operators.
 | `CE_RETRIEVAL_SQLITE_FTS5_V1` | boolean | `false` | Search owner | Enables the SQLite FTS5 lexical backend for keyword fallback when available. |
 | `CE_RETRIEVAL_LANCEDB_V1` | boolean | `false` | Search owner | Enables the LanceDB-backed vector backend for the MVP vector path when dense retrieval is requested. |
 | `CE_RETRIEVAL_TRANSFORMER_EMBEDDINGS_V1` | boolean | `false` | Search owner | Enables the local transformer embedding runtime for vector-backed retrieval paths, with deterministic hash fallback if the model cannot load. |
+| `CE_TYPESCRIPT_SYMBOL_NAVIGATION` | boolean | `false` | Search owner | Enables optional file-and-cursor navigation in `symbol_definition` and `symbol_references`; off when the rollout kill switch is active. |
+
+With the flag enabled, pass `location: { "path": "src/example.ts", "line": 12, "column": 8 }` alongside `symbol`. Coordinates are one-based (UTF-16 columns), and the cursor must be inside the requested identifier. Omit `location` for existing name-based behavior. A positional miss does not fall back to a different same-name symbol. The TypeScript compiler loads only on demand. The pilot uses the nearest visible standalone `tsconfig.json`, local eligible source/config files, and bundled TypeScript standard libraries. It does not load workspace plugins or dependency trees. Rechecking eligible files and their bytes on each positional call invalidates the cached compiler session after edits, additions, removals and ignore changes. Oversized or unsupported projects fail without a positional result. Regular retrieval and ranking are unchanged.
 
 ## Queue policy flags
 

@@ -110,6 +110,18 @@ Use this tool when you need to:
   outputSchema: symbolSearchOutputSchema,
 };
 
+const symbolLocationInput = {
+  type: 'object',
+  description: 'Optional exact TypeScript cursor; used only when CE_TYPESCRIPT_SYMBOL_NAVIGATION is enabled.',
+  additionalProperties: false,
+  properties: {
+    path: { type: 'string', description: 'Workspace-relative TypeScript source path.' },
+    line: { type: 'integer', minimum: 1, description: 'One-based line.' },
+    column: { type: 'integer', minimum: 1, description: 'One-based UTF-16 code-unit column within the identifier.' },
+  },
+  required: ['path', 'line', 'column'],
+};
+
 export const symbolReferencesTool = {
   name: 'symbol_references',
   description: `Find non-declaration usages of a known identifier across the local codebase.
@@ -121,6 +133,7 @@ Use this tool when you need to:
   inputSchema: {
     type: 'object',
     properties: {
+      location: symbolLocationInput,
       symbol: {
         type: 'string',
         description: 'Identifier whose usages you want to locate.',
@@ -162,6 +175,7 @@ Use this tool when you need to:
   inputSchema: {
     type: 'object',
     properties: {
+      location: symbolLocationInput,
       symbol: {
         type: 'string',
         description: 'Identifier whose declaration site you want to locate.',

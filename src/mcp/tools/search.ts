@@ -38,6 +38,12 @@ import {
   RETRIEVAL_PROFILE_MAP,
   summarizeRetrievalSignals,
 } from './searchStructuredContent.js';
+import {
+  isTypeScriptSymbolNavigationEnabled,
+  lookupTypeScriptSymbol,
+  validateSymbolLocation,
+} from '../tooling/typescriptSymbolNavigation.js';
+import type { SymbolNavigationDiagnostics } from '../serviceClient.js';
 import type {
   CallRelationshipsArgs,
   SemanticSearchArgs,
@@ -197,6 +203,13 @@ export async function handleSymbolSearch(
   return okResult(formatSymbolSearchText(structured), structured);
 }
 
+function positionalDiagnostics(
+  tool: 'symbol_definition' | 'symbol_references', resolved: boolean
+): SymbolNavigationDiagnostics {
+  return { tool, backend: 'typescript', graph_status: 'unavailable', graph_degraded_reason: null,
+    fallback_reason: resolved ? null : 'typescript_position_unresolved' };
+}
+
 export async function handleSymbolReferencesSearch(
   args: SymbolReferencesArgs,
   serviceClient: ContextServiceClient
@@ -209,6 +222,23 @@ export async function handleSymbolReferencesSearch(
   validateBoolean(bypass_cache, 'Invalid bypass_cache parameter: must be a boolean');
   const normalizedIncludePaths = validatePathScopeGlobs(include_paths, 'include_paths');
   const normalizedExcludePaths = validatePathScopeGlobs(exclude_paths, 'exclude_paths');
+
+  if (args.location !== undefined && isTypeScriptSymbolNavigationEnabled()) {
+    const rows = await lookupTypeScriptSymbol(serviceClient, {
+      location: validateSymbolLocation(args.location), symbol: validSymbol, kind: 'references',
+      scope: { includePaths: normalizedIncludePaths, excludePaths: normalizedExcludePaths },
+      topK: Math.floor(top_k),
+    });
+    const structured = buildSymbolRankedResultsStructuredContent({
+      symbol: validSymbol, top_k, freshnessWarning: null,
+      diagnostics: positionalDiagnostics('symbol_references', rows.length > 0),
+      results: rows.map(row => ({
+        path: row.path, content: row.snippet, lines: `${row.startLine}-${row.endLine}`,
+        relevanceScore: 1, matchType: 'symbol', line: row.line, column: row.column,
+      })),
+    });
+    return okResult(formatSymbolReferencesText(structured), structured);
+  }
 
   const results = await serviceClient.symbolReferencesSearch(validSymbol, top_k, {
     bypassCache: bypass_cache,
@@ -241,6 +271,21 @@ export async function handleSymbolDefinition(
   const normalizedExcludePaths = validatePathScopeGlobs(exclude_paths, 'exclude_paths');
   if (language_hint !== undefined && typeof language_hint !== 'string') {
     throw new Error('Invalid language_hint parameter: must be a string when provided');
+  }
+
+  if (args.location !== undefined && isTypeScriptSymbolNavigationEnabled()) {
+    const [row] = await lookupTypeScriptSymbol(serviceClient, {
+      location: validateSymbolLocation(args.location), symbol: validSymbol, kind: 'definition',
+      scope: { includePaths: normalizedIncludePaths, excludePaths: normalizedExcludePaths },
+      topK: 1,
+    });
+    const structured = buildSymbolDefinitionStructuredContent({
+      symbol: validSymbol,
+      result: row ? { found: true, file: row.path, line: row.line, column: row.column,
+        kind: row.kind, score: 1, snippet: row.snippet } : { found: false },
+      diagnostics: positionalDiagnostics('symbol_definition', Boolean(row)),
+    });
+    return okResult(formatSymbolDefinitionText(structured), structured);
   }
 
   const result = await serviceClient.symbolDefinition(validSymbol, {
