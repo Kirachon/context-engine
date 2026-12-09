@@ -306,6 +306,76 @@ describeSqlite('sqlite lexical index', () => {
     expect(results.length).toBeGreaterThan(0);
   });
 
+  // Load dynamically so supported runtimes without node:sqlite can skip this suite.
+  function openProbe(dbPath: string) {
+    const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as {
+      DatabaseSync: new (filename: string) => {
+        exec(sql: string): void;
+        prepare(sql: string): { get(): unknown };
+        close(): void;
+      };
+    };
+    return new DatabaseSync(dbPath);
+  }
+
+  it('preserves the index on rejected MATCH syntax and preserves valid FTS semantics', async () => {
+    workspacePath = createTempWorkspace();
+    writeWorkspaceFile(workspacePath, 'src/exact.ts', 'const label = "amber falcon";');
+    writeWorkspaceFile(workspacePath, 'src/gapped.ts', 'const label = "amber red falcon";');
+    writeWorkspaceFile(workspacePath, 'src/other.ts', 'const label = "cobalt";');
+    const index = createWorkspaceSqliteLexicalIndex({ workspacePath });
+    activeIndex = index;
+    await index.refresh();
+    const dbPath = index.getSnapshot().dbPath;
+    const probe = openProbe(dbPath);
+    try {
+      probe.exec('CREATE TABLE recovery_sentinel (id INTEGER); INSERT INTO recovery_sentinel VALUES (7)');
+    } finally {
+      probe.close();
+    }
+
+    expect((await index.search('"amber falcon"', 5)).map(r => r.path)).toEqual(['src/exact.ts']);
+    expect((await index.search('amber OR cobalt', 5)).map(r => r.path).sort()).toEqual([
+      'src/exact.ts', 'src/gapped.ts', 'src/other.ts',
+    ]);
+    // Hyphens and an unmatched quote are common in paths or copied identifiers.
+    expect((await index.search('amber-falcon', 5)).map(r => r.path).sort()).toEqual([
+      'src/exact.ts', 'src/gapped.ts',
+    ]);
+    expect((await index.search('"cobalt', 5)).map(r => r.path)).toEqual(['src/other.ts']);
+    expect(await index.search('"', 5)).toEqual([]);
+    const check = openProbe(dbPath);
+    try {
+      expect(check.prepare('SELECT id FROM recovery_sentinel').get()).toMatchObject({ id: 7 });
+    } finally {
+      check.close();
+    }
+  });
+
+  it('leaves a valid but locked database intact on initialization failure, then retries normally', async () => {
+    workspacePath = createTempWorkspace();
+    writeWorkspaceFile(workspacePath, 'src/alpha.ts', 'const needle = 1;');
+    const index = createWorkspaceSqliteLexicalIndex({ workspacePath });
+    activeIndex = index;
+    const dbPath = index.getSnapshot().dbPath;
+    const lock = openProbe(dbPath);
+    try {
+      lock.exec('CREATE TABLE recovery_sentinel (id INTEGER); INSERT INTO recovery_sentinel VALUES (7)');
+      lock.exec('BEGIN EXCLUSIVE');
+      await expect(index.refresh()).rejects.toThrow(/locked|busy/i);
+      lock.exec('ROLLBACK');
+    } finally {
+      lock.close();
+    }
+    expect((await index.search('needle', 5)).map(r => r.path)).toEqual(['src/alpha.ts']);
+    const check = openProbe(dbPath);
+    try {
+      expect(check.prepare('SELECT id FROM recovery_sentinel').get()).toMatchObject({ id: 7 });
+    } finally {
+      check.close();
+    }
+  });
+
   it('recovers from a corrupt sqlite artifact on first load', async () => {
     workspacePath = createTempWorkspace();
     writeWorkspaceFile(workspacePath, 'src/alpha.ts', 'const alpha = "needle";');

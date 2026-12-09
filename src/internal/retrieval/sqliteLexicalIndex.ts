@@ -306,6 +306,28 @@ function countRows(
   return typeof row?.count === 'number' ? row.count : 0;
 }
 
+// Only SQLite's corruption/not-a-database result codes justify removing a
+// disposable index. A busy database, an invalid MATCH, or an I/O error does not.
+function isSqliteCorruption(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const { code, errcode } = error as { code?: unknown; errcode?: unknown };
+  if (typeof code === 'string' && /^SQLITE_(?:CORRUPT|NOTADB)(?:_|$)/.test(code)) return true;
+  if (typeof errcode !== 'number' || !Number.isInteger(errcode)) return false;
+  const primary = errcode & 0xff;
+  return primary === 11 || primary === 26;
+}
+
+function literalQueryAfterMatchError(error: unknown, query: string): string | null {
+  // Only reinterpret a rejected MATCH expression, never valid FTS queries
+  // (phrases, prefixes, operators) or failures unrelated to the expression.
+  if (typeof error !== 'object' || error === null) return null;
+  const { errcode, message } = error as { errcode?: unknown; message?: unknown };
+  if (errcode !== 1 || typeof message !== 'string' ||
+      !/fts5: syntax error|unterminated string|no such column:/i.test(message)) return null;
+  const terms = query.match(/[\p{L}\p{N}]+/gu);
+  return terms ? [...new Set(terms)].map(term => `"${term}"`).join(' AND ') : null;
+}
+
 function computeScore(rawScore: unknown): number {
   if (typeof rawScore !== 'number' || Number.isNaN(rawScore)) {
     return 0;
@@ -489,7 +511,8 @@ export function createWorkspaceLexicalSearchIndex(
             }
           }
           return openDb();
-        } catch {
+        } catch (error) {
+          if (!isSqliteCorruption(error)) throw error;
           recoverFromCorruptDb();
           return openDb();
         }
@@ -703,7 +726,8 @@ export function createWorkspaceLexicalSearchIndex(
 
     try {
       return await runRefresh();
-    } catch {
+    } catch (error) {
+      if (!isSqliteCorruption(error)) throw error;
       recoverFromCorruptDb();
       return runRefresh();
     }
@@ -829,7 +853,8 @@ export function createWorkspaceLexicalSearchIndex(
 
     try {
       return await runApply();
-    } catch {
+    } catch (error) {
+      if (!isSqliteCorruption(error)) throw error;
       recoverFromCorruptDb();
       return runApply();
     }
@@ -846,9 +871,18 @@ export function createWorkspaceLexicalSearchIndex(
       }
 
       const limit = clampTopK(topK);
-      const rows = db.prepare(
+      const statement = db.prepare(
         `SELECT path, chunk_id, lines, content, snippet(lexical_fts, 3, '', '', ' … ', 16) AS snippet, bm25(lexical_fts) AS score\n       FROM lexical_fts\n       WHERE lexical_fts MATCH ?\n       ORDER BY score\n       LIMIT ?`
-      ).all(normalizedQuery, limit) as Array<{
+      );
+      let resultRows;
+      try {
+        resultRows = statement.all(normalizedQuery, limit);
+      } catch (error) {
+        const literalQuery = literalQueryAfterMatchError(error, normalizedQuery);
+        if (!literalQuery) throw error;
+        resultRows = statement.all(literalQuery, limit);
+      }
+      const rows = resultRows as Array<{
         path: string;
         chunk_id: string;
         lines: string;
@@ -894,7 +928,8 @@ export function createWorkspaceLexicalSearchIndex(
 
     try {
       return await runSearch();
-    } catch {
+    } catch (error) {
+      if (!isSqliteCorruption(error)) return [];
       recoverFromCorruptDb();
       try {
         return await runSearch();
