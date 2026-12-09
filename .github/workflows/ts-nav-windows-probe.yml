@@ -1,0 +1,25 @@
+name: TypeScript navigation Windows probe
+on:
+  push:
+    branches: ['benchmark/ts-nav-windows-probe-dec10']
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    env:
+      CONTEXT_ENGINE_OFFLINE_ONLY: '1'
+      CE_RETRIEVAL_PROVIDER: local_native
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: node scripts/bench-experiments/ts-nav-windows-probe.mjs
+      - run: npm run build
+      - run: npm test -- --runInBand --silent tests/mcp/typescriptSymbolNavigation.test.ts

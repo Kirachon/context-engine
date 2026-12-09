@@ -1,0 +1,21 @@
+import fs from 'node:fs';
+import ts from 'typescript';
+import assert from 'node:assert/strict';
+const file='src/mcp/tooling/typescriptSymbolNavigation.ts';
+let s=fs.readFileSync(file,'utf8').replaceAll('\r\n','\n');
+const add=(pattern,line)=>{
+ assert(s.includes(pattern),pattern);
+ s=s.replace(pattern,line+'\n'+pattern);
+};
+const lib=ts.getDefaultLibFilePath({});
+console.log('Windows probe compiler',ts.version,process.version,'backslash-lib',lib.includes('\\'));
+add('  if (!parsed || parsed.errors.length || parsed.projectReferences?.length) return null;', '  process.stderr.write("TSNAV config parsed="+Boolean(parsed)+" files="+(parsed?.fileNames.length??0)+" diagnosticCodes="+parsed?.errors.map(e=>e.code).join(",")+"\\n");');
+add('    if (!roots.length || !allowed(target)) return [];', '    process.stderr.write("TSNAV roots="+roots.length+" allowed="+allowed(target)+"\\n");');
+add('    if (!files.has(absoluteKey(target)) || JSON.stringify(rootList()) !== policy', '    process.stderr.write("TSNAV snapshot="+files.size+" hasOrigin="+files.has(absoluteKey(target))+"\\n");');
+add('    if (!config) return [];', '    process.stderr.write("TSNAV configVisible="+Boolean(config)+"\\n");');
+add('    if (!program || !source) return [];', '    process.stderr.write("TSNAV program="+Boolean(program)+" source="+Boolean(source)+" sourceCount="+(program?.getSourceFiles().length??0)+"\\n");');
+add('    if (!compiler.isIdentifier(token) || token.text !== symbol) return [];', '    process.stderr.write("TSNAV identifier="+compiler.isIdentifier(token)+" correct="+(compiler.isIdentifier(token)&&token.text===symbol)+"\\n");');
+add('    const spanKey = (file: string, span: ts.TextSpan)', '    process.stderr.write("TSNAV symbolResolved="+Boolean(resolved)+"\\n");');
+add('    const seen = new Set<string>();', '    process.stderr.write("TSNAV rawHits="+(raw?.length??0)+"\\n");');
+s=s.replace('  } catch {\n    return [];','  } catch (error) {\n    const cause=error as Error & {code?:string};\n    const safeMessage = !cause.code && /^(Unsupported source file|Indirect source path|Source path changed during snapshot|Source changed during snapshot)\\./.test(cause.message) ? cause.message : "";\n    process.stderr.write("TSNAV exception "+cause.name+" code="+(cause.code??"")+" "+safeMessage+"\\n");\n    return [];');
+fs.writeFileSync(file,s);
