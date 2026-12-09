@@ -1,0 +1,47 @@
+name: Post-ranking snippet evidence
+on:
+  push:
+    branches: ['benchmark/postrank-snippets-dec10*']
+    paths: ['.github/workflows/postrank-snippet-bench.yml', '.benchmark/postrank-dec10/**']
+permissions:
+  contents: read
+jobs:
+  windows-paired:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    env:
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+      ONNXRUNTIME_NODE_INSTALL_CUDA: skip
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
+      - name: Build and fetch pinned public test corpus
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          npm ci --onnxruntime-node-install-cuda=skip --no-audit --no-fund
+          npm run build
+          $corpus = Join-Path $env:RUNNER_TEMP 'ce-express'
+          git clone --no-checkout --depth 1 --branch v5.1.0 https://github.com/expressjs/express.git $corpus
+          git -C $corpus checkout --detach cd7d4397c398a3f3ecadeaf9ef6ac1377bd414c4
+      - name: Assess delivered snippets and ranking parity
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $corpus = Join-Path $env:RUNNER_TEMP 'ce-express'
+          $out = Join-Path $env:RUNNER_TEMP 'ce-postrank-summary.json'
+          node .benchmark/postrank-dec10/snippet-eval.mjs . .benchmark/postrank-dec10/fixture.json $corpus $out 2
+      - name: Save scored observations
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: postrank-snippet-summary
+          path: ${{runner.temp}}/ce-postrank-summary.json
+          if-no-files-found: warn
+          retention-days: 7
