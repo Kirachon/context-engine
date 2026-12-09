@@ -1,0 +1,42 @@
+name: TypeScript navigation holdout
+on:
+  push:
+    branches: ['benchmark/typescript-navigation-freshness-dec10']
+permissions:
+  contents: read
+jobs:
+  navigation:
+    name: Navigation holdout (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    env:
+      CONTEXT_ENGINE_OFFLINE_ONLY: '1'
+      CE_RETRIEVAL_PROVIDER: local_native
+      ONNXRUNTIME_NODE_INSTALL_CUDA: skip
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: reduxjs/redux
+          ref: 50b010210df25c470386f7e39a9389a4a77b3842
+          path: .holdout-redux
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - run: node scripts/bench-experiments/typescript-navigation-holdout.mjs .holdout-redux
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: typescript-navigation-${{ matrix.os }}
+          path: typescript-navigation-report.json
+          if-no-files-found: ignore
