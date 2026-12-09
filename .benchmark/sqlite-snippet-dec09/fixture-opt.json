@@ -1,0 +1,662 @@
+{
+  "schema_version": 2,
+  "generated_for": "context-engine-public-retrieval-pilot",
+  "holdout": {
+    "enabled": true,
+    "default_dataset_id": "public_flask",
+    "datasets": {
+      "public_flask": {
+        "description": "Public retrieval pilot pinned to 2c1b30d0503cfb064f1cb252e6614a06915a362a; minimum judged paths, not exhaustive.",
+        "cases": [
+          {
+            "id": "F01",
+            "family": "exact",
+            "query": "Locate SecureCookieSessionInterface defined?",
+            "judgments": [
+              {
+                "path": "src/flask/sessions.py",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "F02",
+            "family": "exact",
+            "query": "Find definition of RequestContext.",
+            "judgments": [
+              {
+                "path": "src/flask/ctx.py",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "F03",
+            "family": "exact",
+            "query": "Locate Flask.create_url_adapter.",
+            "judgments": [
+              {
+                "path": "src/flask/app.py",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "F04",
+            "family": "exact",
+            "query": "Find DefaultJSONProvider.",
+            "judgments": [
+              {
+                "path": "src/flask/json/provider.py",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "F05",
+            "family": "exact",
+            "query": "Find FlaskClient.session_transaction.",
+            "judgments": [
+              {
+                "path": "src/flask/testing.py",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "F06",
+            "family": "behavior",
+            "query": "How does cookie session signing accept earlier secret keys after a rotation?",
+            "judgments": [
+              {
+                "path": "src/flask/sessions.py",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "F07",
+            "family": "behavior",
+            "query": "How does reading a session cause a response to vary by Cookie?",
+            "judgments": [
+              {
+                "path": "src/flask/sessions.py",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "F08",
+            "family": "behavior",
+            "query": "How does a view keep request context alive while a response generator yields?",
+            "judgments": [
+              {
+                "path": "src/flask/helpers.py",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "F09",
+            "family": "behavior",
+            "query": "Where are child blueprint route prefixes combined with parent prefixes?",
+            "judgments": [
+              {
+                "path": "src/flask/sansio/blueprints.py",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "F10",
+            "family": "behavior",
+            "query": "Where are Python dates converted to HTTP-date strings for JSON output?",
+            "judgments": [
+              {
+                "path": "src/flask/json/provider.py",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "F11",
+            "family": "cross-file",
+            "query": "Find rotating secret keys for signed sessions and the test that checks old cookies still work.",
+            "judgments": [
+              {
+                "path": "src/flask/sessions.py",
+                "grade": 3
+              },
+              {
+                "path": "tests/test_basic.py",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "F12",
+            "family": "cross-file",
+            "query": "Find nested blueprint registration and the test for its child route.",
+            "judgments": [
+              {
+                "path": "src/flask/sansio/blueprints.py",
+                "grade": 3
+              },
+              {
+                "path": "tests/test_blueprints.py",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "F13",
+            "family": "cross-file",
+            "query": "Find streaming wrapper and tests that exercise access to the request during streaming.",
+            "judgments": [
+              {
+                "path": "src/flask/helpers.py",
+                "grade": 3
+              },
+              {
+                "path": "tests/test_helpers.py",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "F14",
+            "family": "cross-file",
+            "query": "Find test client's session transaction and tests that modify a client session.",
+            "judgments": [
+              {
+                "path": "src/flask/testing.py",
+                "grade": 3
+              },
+              {
+                "path": "tests/test_testing.py",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "F15",
+            "family": "cross-file",
+            "query": "Find default date serializer and tests that check its datetime JSON output.",
+            "judgments": [
+              {
+                "path": "src/flask/json/provider.py",
+                "grade": 3
+              },
+              {
+                "path": "tests/test_json.py",
+                "grade": 3
+              }
+            ]
+          }
+        ]
+      },
+      "public_zod": {
+        "description": "Public retrieval pilot pinned to 4063e802d539d04182fc3e66a543ae6d1ba5658e; minimum judged paths, not exhaustive.",
+        "cases": [
+          {
+            "id": "Z01",
+            "family": "exact",
+            "query": "Find implementation of flattenError.",
+            "judgments": [
+              {
+                "path": "packages/zod/src/v4/core/errors.ts",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "Z02",
+            "family": "exact",
+            "query": "Locate the JSONSchemaGenerator class.",
+            "judgments": [
+              {
+                "path": "packages/zod/src/v4/core/to-json-schema.ts",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "Z03",
+            "family": "exact",
+            "query": "Find core export _safeParseAsync.",
+            "judgments": [
+              {
+                "path": "packages/zod/src/v4/core/parse.ts",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "Z04",
+            "family": "exact",
+            "query": "Find public strictObject factory.",
+            "judgments": [
+              {
+                "path": "packages/zod/src/v4/classic/schemas.ts",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "Z05",
+            "family": "exact",
+            "query": "Find runtime constructor $ZodPrefault.",
+            "judgments": [
+              {
+                "path": "packages/zod/src/v4/core/schemas.ts",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "Z06",
+            "family": "behavior",
+            "query": "How does parsing an ordinary object drop unknown keys but a strict object reports them?",
+            "judgments": [
+              {
+                "path": "packages/zod/src/v4/core/schemas.ts",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "Z07",
+            "family": "behavior",
+            "query": "How does an undefined input return a default immediately instead of parsing the default value?",
+            "judgments": [
+              {
+                "path": "packages/zod/src/v4/core/schemas.ts",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "Z08",
+            "family": "behavior",
+            "query": "Locate a discriminated union allowed to try the other options when a tag has no match?",
+            "judgments": [
+              {
+                "path": "packages/zod/src/v4/core/schemas.ts",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "Z09",
+            "family": "behavior",
+            "query": "How does object JSON Schema generation decide whether to forbid additional properties?",
+            "judgments": [
+              {
+                "path": "packages/zod/src/v4/core/to-json-schema.ts",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "Z10",
+            "family": "behavior",
+            "query": "How does an asynchronous safe parse return a failed result containing a validation error?",
+            "judgments": [
+              {
+                "path": "packages/zod/src/v4/core/parse.ts",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "Z11",
+            "family": "cross-file",
+            "query": "Find unknown-key handling plus tests that cover stripping versus strict rejection.",
+            "judgments": [
+              {
+                "path": "packages/zod/src/v4/core/schemas.ts",
+                "grade": 3
+              },
+              {
+                "path": "packages/zod/src/v4/classic/tests/object.test.ts",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "Z12",
+            "family": "cross-file",
+            "query": "Find default and prefault handling and tests covering how they interact when nested.",
+            "judgments": [
+              {
+                "path": "packages/zod/src/v4/core/schemas.ts",
+                "grade": 3
+              },
+              {
+                "path": "packages/zod/src/v4/classic/tests/default.test.ts",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "Z13",
+            "family": "cross-file",
+            "query": "Find discriminator fallback logic and its test for an invalid discriminator value.",
+            "judgments": [
+              {
+                "path": "packages/zod/src/v4/core/schemas.ts",
+                "grade": 3
+              },
+              {
+                "path": "packages/zod/src/v4/classic/tests/discriminated-unions.test.ts",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "Z14",
+            "family": "cross-file",
+            "query": "Find where object JSON Schema emits additionalProperties and the tests that snapshot it.",
+            "judgments": [
+              {
+                "path": "packages/zod/src/v4/core/to-json-schema.ts",
+                "grade": 3
+              },
+              {
+                "path": "packages/zod/src/v4/classic/tests/to-json-schema.test.ts",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "Z15",
+            "family": "cross-file",
+            "query": "Find asynchronous safe parse and the tests that check successful and failed values.",
+            "judgments": [
+              {
+                "path": "packages/zod/src/v4/core/parse.ts",
+                "grade": 3
+              },
+              {
+                "path": "packages/zod/src/v4/classic/tests/async-parsing.test.ts",
+                "grade": 3
+              }
+            ]
+          }
+        ]
+      },
+      "public_express": {
+        "cases": [
+          {
+            "id": "E01",
+            "family": "same-file",
+            "query": "Where does Express response send calculate byte length and skip the body on a HEAD request?",
+            "anchors": [
+              {
+                "path": "lib/response.js",
+                "token": "len = Buffer.byteLength(chunk, encoding)"
+              },
+              {
+                "path": "lib/response.js",
+                "token": "if (req.method === 'HEAD')"
+              }
+            ],
+            "judgments": [
+              {
+                "path": "lib/response.js",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "E02",
+            "family": "same-file",
+            "query": "How do clearCookie and cookie convert expiry and maxAge on the response?",
+            "anchors": [
+              {
+                "path": "lib/response.js",
+                "token": "delete opts.maxAge"
+              },
+              {
+                "path": "lib/response.js",
+                "token": "opts.maxAge = Math.floor(maxAge / 1000)"
+              }
+            ],
+            "judgments": [
+              {
+                "path": "lib/response.js",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "E03",
+            "family": "same-file",
+            "query": "How do Express location and redirect encode the Location header and render HTML safely?",
+            "anchors": [
+              {
+                "path": "lib/response.js",
+                "token": "this.set('Location', encodeUrl(url))"
+              },
+              {
+                "path": "lib/response.js",
+                "token": "var u = escapeHtml(address)"
+              }
+            ],
+            "judgments": [
+              {
+                "path": "lib/response.js",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "E04",
+            "family": "same-file",
+            "query": "How do Express request protocol and ips use trust proxy to read forwarded protocol and reverse the address chain?",
+            "anchors": [
+              {
+                "path": "lib/request.js",
+                "token": "this.get('X-Forwarded-Proto') || proto"
+              },
+              {
+                "path": "lib/request.js",
+                "token": "addrs.reverse().pop()"
+              }
+            ],
+            "judgments": [
+              {
+                "path": "lib/request.js",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "E05",
+            "family": "same-file",
+            "query": "Where does Express handle IPv6 hostnames and only allow GET and HEAD for freshness validation?",
+            "anchors": [
+              {
+                "path": "lib/request.js",
+                "token": "host.indexOf(']') + 1"
+              },
+              {
+                "path": "lib/request.js",
+                "token": "if ('GET' !== method && 'HEAD' !== method) return false"
+              }
+            ],
+            "judgments": [
+              {
+                "path": "lib/request.js",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "E06",
+            "family": "same-file",
+            "query": "Where does app set compile trust proxy and app render read the view cache setting?",
+            "anchors": [
+              {
+                "path": "lib/application.js",
+                "token": "this.set('trust proxy fn', compileTrust(val))"
+              },
+              {
+                "path": "lib/application.js",
+                "token": "renderOptions.cache = this.enabled('view cache')"
+              }
+            ],
+            "judgments": [
+              {
+                "path": "lib/application.js",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "E07",
+            "family": "same-file",
+            "query": "Where does Express compileETag choose strong ETags and compileTrust implement a numeric hop count?",
+            "anchors": [
+              {
+                "path": "lib/utils.js",
+                "token": "fn = exports.etag"
+              },
+              {
+                "path": "lib/utils.js",
+                "token": "return function(a, i){ return i < val }"
+              }
+            ],
+            "judgments": [
+              {
+                "path": "lib/utils.js",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "E08",
+            "family": "same-file",
+            "query": "How does Express sendFile enforce an absolute path and pass the app etag setting to its streaming implementation?",
+            "anchors": [
+              {
+                "path": "lib/response.js",
+                "token": "if (!opts.root && !pathIsAbsolute(path))"
+              },
+              {
+                "path": "lib/response.js",
+                "token": "opts.etag = this.app.enabled('etag')"
+              }
+            ],
+            "judgments": [
+              {
+                "path": "lib/response.js",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "E09",
+            "family": "cross-file",
+            "query": "Where does Express set select compileQueryParser and how does the compiler handle the extended setting?",
+            "anchors": [
+              {
+                "path": "lib/application.js",
+                "token": "this.set('query parser fn', compileQueryParser(val))"
+              },
+              {
+                "path": "lib/utils.js",
+                "token": "fn = parseExtendedQueryString"
+              }
+            ],
+            "judgments": [
+              {
+                "path": "lib/application.js",
+                "grade": 3
+              },
+              {
+                "path": "lib/utils.js",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "E10",
+            "family": "cross-file",
+            "query": "How does Express res.send choose 304 for a fresh request and where does req.fresh compare response ETag?",
+            "anchors": [
+              {
+                "path": "lib/response.js",
+                "token": "if (req.fresh) this.status(304)"
+              },
+              {
+                "path": "lib/request.js",
+                "token": "'etag': res.get('ETag')"
+              }
+            ],
+            "judgments": [
+              {
+                "path": "lib/response.js",
+                "grade": 3
+              },
+              {
+                "path": "lib/request.js",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "E11",
+            "family": "cross-file",
+            "query": "How does Express set trust proxy and how does req.protocol read X-Forwarded-Proto?",
+            "anchors": [
+              {
+                "path": "lib/application.js",
+                "token": "this.set('trust proxy fn', compileTrust(val))"
+              },
+              {
+                "path": "lib/request.js",
+                "token": "this.get('X-Forwarded-Proto') || proto"
+              }
+            ],
+            "judgments": [
+              {
+                "path": "lib/application.js",
+                "grade": 3
+              },
+              {
+                "path": "lib/request.js",
+                "grade": 3
+              }
+            ]
+          },
+          {
+            "id": "E12",
+            "family": "cross-file",
+            "query": "How does Express configure the etag function and use it to generate the header when sending a response?",
+            "anchors": [
+              {
+                "path": "lib/application.js",
+                "token": "this.set('etag fn', compileETag(val))"
+              },
+              {
+                "path": "lib/response.js",
+                "token": "etag = etagFn(chunk, encoding)"
+              }
+            ],
+            "judgments": [
+              {
+                "path": "lib/application.js",
+                "grade": 3
+              },
+              {
+                "path": "lib/response.js",
+                "grade": 3
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

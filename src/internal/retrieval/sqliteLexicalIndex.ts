@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import { createRequire } from 'module';
 import * as path from 'path';
+import { featureEnabled } from '../../config/features.js';
 import type { SearchResult } from '../../mcp/serviceClient.js';
 import {
   buildIndexStateWorkspaceFingerprint,
@@ -16,6 +17,12 @@ import {
   type ChunkParser,
   type ChunkRecord,
 } from './chunking.js';
+import {
+  buildRankedSqliteMatch,
+  rankSqliteCandidates,
+  type RankedSqliteOptions,
+  type RankedSqliteRow,
+} from './sqliteLexicalRanking.js';
 import { resolveCanonicalWorkspacePathSet } from './discoveryAdapter.js';
 import {
   computeExactMatchBoost,
@@ -145,7 +152,7 @@ export interface WorkspaceSqliteLexicalIndexChange {
   path: string;
 }
 
-export interface SqliteLexicalSearchOptions {
+export interface SqliteLexicalSearchOptions extends RankedSqliteOptions {
   bypassCache?: boolean;
 }
 
@@ -860,10 +867,11 @@ export function createWorkspaceLexicalSearchIndex(
     }
   };
 
-  const search = async (query: string, topK: number, _options?: SqliteLexicalSearchOptions): Promise<SearchResult[]> => {
+  const search = async (query: string, topK: number, options?: SqliteLexicalSearchOptions): Promise<SearchResult[]> => {
     const normalizedQuery = query.trim();
     if (!normalizedQuery) return [];
 
+    const match = featureEnabled('retrieval_sqlite_ranking_v1') ? buildRankedSqliteMatch(normalizedQuery) : null;
     const runSearch = async (): Promise<SearchResult[]> => {
       const db = await ensureDb();
       if (!initialized) {
@@ -871,6 +879,37 @@ export function createWorkspaceLexicalSearchIndex(
       }
 
       const limit = clampTopK(topK);
+      if (match) {
+        const excludeArtifacts = options?.codeIntent && !options.opsEvidenceIntent && !options.includeArtifacts;
+        const statement = db.prepare(
+          `SELECT rowid AS row_id, path, chunk_id, lines, bm25(lexical_fts) AS score
+           FROM lexical_fts WHERE lexical_fts MATCH ?${excludeArtifacts ? " AND lower(path) NOT LIKE 'artifacts/%'" : ''}
+           ORDER BY score, rowid LIMIT ?`
+        );
+        const pool = Math.min(500, limit * 10);
+        const exact = statement.all(match.all, pool) as RankedSqliteRow[];
+        const broad = match.all !== match.any && new Set(exact.map(row => row.path)).size < limit
+          ? statement.all(match.any, pool) as RankedSqliteRow[]
+          : [];
+        const retrievedAt = new Date().toISOString();
+        // Do not hydrate source text for candidates discarded by ranking.
+        const readChunk = db.prepare('SELECT content FROM lexical_fts WHERE rowid = ?');
+        return rankSqliteCandidates(normalizedQuery, match.termCount, exact, broad, limit, options).flatMap(({ row, rank }) => {
+          const chunk = readChunk.get(row.row_id) as { content?: string } | undefined;
+          if (typeof chunk?.content !== 'string' || !chunk.content) return [];
+          const score = Math.max(0, Math.min(1, rank));
+          return [{
+            path: row.path,
+            chunkId: row.chunk_id,
+            lines: row.lines,
+            content: chunk.content,
+            matchType: 'keyword' as const,
+            score,
+            relevanceScore: score,
+            retrievedAt,
+          }];
+        });
+      }
       const statement = db.prepare(
         `SELECT path, chunk_id, lines, content, snippet(lexical_fts, 3, '', '', ' … ', 16) AS snippet, bm25(lexical_fts) AS score\n       FROM lexical_fts\n       WHERE lexical_fts MATCH ?\n       ORDER BY score\n       LIMIT ?`
       );

@@ -61,6 +61,7 @@ describeSqlite('sqlite lexical index', () => {
 
   afterEach(() => {
     FEATURE_FLAGS.hash_normalize_eol = false;
+    FEATURE_FLAGS.retrieval_sqlite_ranking_v1 = false;
     delete process.env[RETRIEVAL_DISCOVERY_MANIFEST_DISABLED_ENV_VAR];
     activeIndex?.clearCache?.();
     activeIndex = null;
@@ -350,6 +351,30 @@ describeSqlite('sqlite lexical index', () => {
     } finally {
       check.close();
     }
+  });
+
+  it('keeps legacy queries stable and serves full chunks only on the opted-in path', async () => {
+    workspacePath = createTempWorkspace();
+    const before = 'export const alpha = "needle";';
+    const after = 'export const exactEvidence = 123;';
+    const file = ['// beginning', before, ...Array(22).fill('const x = 123;'), after].join('\n');
+    writeWorkspaceFile(workspacePath, 'src/alpha.ts', file);
+    writeWorkspaceFile(workspacePath, 'src/beta.ts', 'export const beta = "other";');
+    activeIndex = createWorkspaceSqliteLexicalIndex({ workspacePath });
+    await activeIndex.refresh();
+
+    const sameResult = async (query: string) =>
+      (await activeIndex!.search(query, 5)).map(({ retrievedAt: _, ...result }) => result);
+    const original = await sameResult('needle OR other');
+    expect(original.map(item => item.path)).toEqual(expect.arrayContaining(['src/alpha.ts', 'src/beta.ts']));
+    expect(await sameResult('needle absenttoken')).toEqual([]);
+
+    FEATURE_FLAGS.retrieval_sqlite_ranking_v1 = true;
+    expect(await sameResult('needle OR other')).toEqual(original);
+    const results = await sameResult('needle absenttoken');
+    expect(results[0]).toMatchObject({ path: 'src/alpha.ts' });
+    expect(results[0].content).toContain(before);
+    expect(results[0].content).toContain(after);
   });
 
   it('leaves a valid but locked database intact on initialization failure, then retries normally', async () => {

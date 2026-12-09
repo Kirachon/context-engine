@@ -1,0 +1,55 @@
+name: SQLite ranking and snippet holdout
+on:
+  push:
+    branches: ['benchmark/sqlite-snippet-dec09*']
+    paths: ['.github/workflows/context-sqlite-snippet-benchmark.yml', '.benchmark/sqlite-snippet-dec09/**']
+permissions:
+  contents: read
+jobs:
+  windows-ab:
+    runs-on: windows-2025
+    timeout-minutes: 40
+    env:
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+      ONNXRUNTIME_NODE_INSTALL_CUDA: skip
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
+      - name: Install dependencies and prepare pinned corpora
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $root = Join-Path $env:RUNNER_TEMP 'ce-holdout'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          git clone --no-checkout --depth 1 --branch 3.1.2 https://github.com/pallets/flask.git "$root/flask"
+          git -C "$root/flask" checkout --detach 2c1b30d0503cfb064f1cb252e6614a06915a362a
+          git clone --no-checkout --depth 1 --branch v4.1.13 https://github.com/colinhacks/zod.git "$root/zod"
+          git -C "$root/zod" checkout --detach 4063e802d539d04182fc3e66a543ae6d1ba5658e
+          git clone --no-checkout --depth 1 --branch v5.1.0 https://github.com/expressjs/express.git "$root/express"
+          git -C "$root/express" checkout --detach cd7d4397c398a3f3ecadeaf9ef6ac1377bd414c4
+          npm ci --onnxruntime-node-install-cuda=skip --no-audit --no-fund
+          npm run build
+          npm test -- --runInBand tests/internal/retrieval/sqliteLexicalRanking.test.ts tests/internal/retrieval/sqliteLexicalIndex.test.ts tests/mcp/scopedKeywordRefill.test.ts tests/config/features.test.ts
+      - name: Compare flag off vs on
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $root = Join-Path $env:RUNNER_TEMP 'ce-holdout'
+          $repo = $env:GITHUB_WORKSPACE
+          Copy-Item .benchmark/sqlite-snippet-dec09/bench.ts scripts/.bench-opt.ts
+          node .benchmark/sqlite-snippet-dec09/runner.cjs "$root/results" "$repo" "$repo" "$root/flask" "$root/zod" "$root/express"
+      - name: Save scored observations
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: context-engine-sqlite-holdout
+          path: |
+            ${{ runner.temp }}/ce-holdout/results/*.json
+            ${{ runner.temp }}/ce-holdout/results/*.log
+          retention-days: 7
