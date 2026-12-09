@@ -1216,12 +1216,11 @@ class SearchQueue {
 
 /** Default directories to always exclude - organized by category */
 const DEFAULT_EXCLUDED_DIRS = new Set([
-  // === Package/Dependency Directories ===
+  // === Dependency Directories (packages/ can contain monorepo source) ===
   'node_modules',
   'vendor',          // Go, PHP, Ruby
   'Pods',            // iOS/CocoaPods
   '.pub-cache',      // Dart pub cache
-  'packages',        // Some package managers
 
   // === Build Output Directories ===
   'dist',

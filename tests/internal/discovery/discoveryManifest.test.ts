@@ -50,6 +50,19 @@ describe('discoveryManifest', () => {
     expect(manifest.manifest_version).toBe(1);
   });
 
+  it('discovers source under packages without scanning dependencies or generated files', async () => {
+    const workspacePath = createTempWorkspace();
+    writeFile(workspacePath, '.gitignore', '/packages/generated/\n');
+    writeFile(workspacePath, 'packages/web/src/index.ts', 'export const web = 1;\n');
+    writeFile(workspacePath, 'packages/web/node_modules/dep/index.js', 'module.exports = {};\n');
+    writeFile(workspacePath, 'packages/web/dist/index.js', 'console.log(1);\n');
+    writeFile(workspacePath, 'packages/generated/index.ts', 'export const generated = true;\n');
+
+    const manifest = await produceDiscoveryManifest({ workspacePath });
+    expect(manifest.files.map((entry) => entry.path).filter((file) => file.startsWith('packages/')))
+      .toEqual(['packages/web/src/index.ts']);
+  });
+
   it('honors negation to re-include a file excluded by an earlier pattern', async () => {
     const workspacePath = createTempWorkspace();
     writeFile(workspacePath, '.gitignore', ['*.log', '!keep.log'].join('\n'));
