@@ -121,6 +121,8 @@ import type {
 // ============================================================================
 
 export interface SearchResult {
+  /** Independently ranged source evidence; never participates in ranking. */
+  related_snippets?: Array<{ lines: string; content: string }>;
   path: string;
   content: string;
   score?: number;

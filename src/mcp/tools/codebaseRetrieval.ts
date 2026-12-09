@@ -6,6 +6,7 @@
  */
 
 import { ContextServiceClient } from '../serviceClient.js';
+import { hasVerifiedRelatedSnippets } from '../../internal/retrieval/postRankSnippets.js';
 import { internalRetrieveCode } from '../../internal/handlers/retrieval.js';
 import { internalIndexStatus } from '../../internal/handlers/utilities.js';
 import { featureEnabled } from '../../config/features.js';
@@ -41,6 +42,7 @@ export interface CodebaseRetrievalArgs {
 }
 
 export interface CodebaseRetrievalResult {
+  related_snippets?: Array<{ lines: string; content: string }>;
   file: string;
   content?: string;
   preview?: string;
@@ -378,6 +380,7 @@ function buildExplainabilityEnvelope(traceCandidate: TraceCandidate): CodebaseRe
 export function buildCodebaseRetrievalStructuredContent(params: {
   normalizedQuery: string;
   searchResults: Array<{
+    related_snippets?: Array<{ lines: string; content: string }>;
     path: string;
     content: string;
     lines?: string;
@@ -417,7 +420,7 @@ export function buildCodebaseRetrievalStructuredContent(params: {
     const traceCandidate = r as unknown as TraceCandidate;
     const snippet = useCompactPreview
       ? { preview: r.content.slice(0, 240) }
-      : { content: r.content };
+      : { content: r.content, ...(hasVerifiedRelatedSnippets(r) && r.related_snippets ? { related_snippets: r.related_snippets } : {}) };
     return {
       file: r.path,
       ...snippet,
@@ -510,6 +513,7 @@ export async function handleCodebaseRetrieval(
     perQueryTopK: Math.min(50, top_k * profileSettings.perQueryMultiplier),
     maxVariants: profileSettings.maxVariants,
     maxOutputLength: top_k * profileSettings.maxOutputLengthPerResult,
+    ...(useCompactPreview ? { expandSnippets: false as const } : {}),
     enableExpansion: profileSettings.enableExpansion,
     enableDense: denseEnabled,
     denseWeight,

@@ -223,6 +223,24 @@ export function normalizeDiscoveryPath(relativePath: string): string {
 }
 
 export function compileIgnoreRules(options: IgnoreCompilerOptions): CompiledIgnoreRules {
+  return compileRules(options, readIgnoreFile);
+}
+
+/** Use an explicitly verified snapshot; never reopen policy files or treat a failed read as absent. */
+export function compileIgnoreRulesFromContents(
+  options: IgnoreCompilerOptions,
+  contents: ReadonlyMap<string, string>
+): CompiledIgnoreRules {
+  return compileRules(options, (_root, name) => {
+    const text = contents.get(name);
+    if (text === undefined) throw new Error('Incomplete ignore policy snapshot');
+    return parseIgnoreFileContent(text);
+  });
+}
+
+function compileRules(
+  options: IgnoreCompilerOptions, readRules: (root: string, name: string) => string[]
+): CompiledIgnoreRules {
   const workspacePath = options.workspacePath;
 
   const excludedDirectoryNames = new Set<string>([
@@ -242,7 +260,7 @@ export function compileIgnoreRules(options: IgnoreCompilerOptions): CompiledIgno
     if (rule) rules.push(rule);
   }
 
-  const gitignoreLines = readIgnoreFile(workspacePath, GITIGNORE_FILE_NAME);
+  const gitignoreLines = readRules(workspacePath, GITIGNORE_FILE_NAME);
   fileSources.push({ name: GITIGNORE_FILE_NAME, lines: gitignoreLines });
   for (const rawPattern of gitignoreLines) {
     const rule = compileRule(rawPattern, GITIGNORE_FILE_NAME);
@@ -254,7 +272,7 @@ export function compileIgnoreRules(options: IgnoreCompilerOptions): CompiledIgno
     ...(options.extraIgnoreFileNames ?? []),
   ];
   for (const ignoreFileName of contextIgnoreFileNames) {
-    const lines = readIgnoreFile(workspacePath, ignoreFileName);
+    const lines = readRules(workspacePath, ignoreFileName);
     fileSources.push({ name: ignoreFileName, lines });
     for (const rawPattern of lines) {
       const rule = compileRule(rawPattern, ignoreFileName);

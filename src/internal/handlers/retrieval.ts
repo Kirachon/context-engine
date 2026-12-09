@@ -2,6 +2,7 @@ import type { ContextServiceClient } from '../../mcp/serviceClient.js';
 import { featureEnabled } from '../../config/features.js';
 import { normalizePathScopeInput } from '../../mcp/tooling/pathScope.js';
 import { retrieve } from '../retrieval/retrieve.js';
+import { expandRankedSnippets } from '../retrieval/postRankSnippets.js';
 import { createRetrievalFlowContext, finalizeRetrievalFlow, noteRetrievalStage } from '../retrieval/flow.js';
 import {
   computeQualityWarnings,
@@ -78,8 +79,9 @@ function buildRetrieveCacheKey(
     includePaths: options?.includePaths,
     excludePaths: options?.excludePaths,
   });
+  const { expandSnippets: _presentationOnly, ...rankingOptions } = options ?? {};
   const stableOptions = stableValue({
-    ...(options ?? {}),
+    ...rankingOptions,
     includePaths: normalizedScope.includePaths,
     excludePaths: normalizedScope.excludePaths,
   });
@@ -353,8 +355,17 @@ export async function internalRetrieveCode(
     };
   };
 
+  // Only the unexpanded ranking belongs in the memo. Re-check current
+  // source, scope and budget on every presentation, including memo hits.
+  const present = async (raw: InternalRetrieveResult): Promise<InternalRetrieveResult> => {
+    if (options?.expandSnippets === false || !featureEnabled('retrieval_snippet_expansion_v1') ||
+        featureEnabled('rollout_kill_switch')) return raw;
+    const results = await expandRankedSnippets(query, raw.results, serviceClient, normalizedOptions);
+    return results === raw.results ? raw : { ...raw, results };
+  };
+
   if (normalizedOptions?.bypassCache) {
-    return resolveResultWithOptionalFallback();
+    return present(await resolveResultWithOptionalFallback());
   }
 
   const cache = getInternalCache();
@@ -392,14 +403,14 @@ export async function internalRetrieveCode(
       rerankFallbackReason: cachedRerankFallbackReason,
     });
     emitQualityWarnings(cacheQualityWarnings);
-    return {
+    return present({
       ...cached,
       flow: finalizeRetrievalFlow(cacheFlow, {
         cacheHit: true,
         cacheKeyVersion: RETRIEVE_CACHE_KEY_VERSION,
         qualityWarnings: cacheQualityWarnings,
       }),
-    };
+    });
   }
 
   const output = await resolveResultWithOptionalFallback();
@@ -411,5 +422,5 @@ export async function internalRetrieveCode(
   if (options?.signal?.aborted !== true) {
     cache.set(cacheKey, stripFlowMetadata(output));
   }
-  return output;
+  return present(output);
 }

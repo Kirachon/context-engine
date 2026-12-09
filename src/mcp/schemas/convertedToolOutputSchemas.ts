@@ -556,6 +556,10 @@ const codebaseRetrievalResultSchema: JsonSchema = {
   properties: {
     file: { type: 'string' },
     content: { type: 'string' },
+    related_snippets: { type: 'array', maxItems: 2, items: {
+      type: 'object', additionalProperties: false, required: ['lines', 'content'],
+      properties: { lines: { type: 'string' }, content: { type: 'string' } },
+    } },
     preview: { type: 'string' },
     score: { type: 'number' },
     lines: { type: 'string' },

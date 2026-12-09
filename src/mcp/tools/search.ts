@@ -130,6 +130,7 @@ export async function handleSemanticSearch(
     timeoutMs: effectiveTimeoutMs,
     bypassCache: bypass_cache,
     maxOutputLength: top_k * profileSettings.maxOutputLengthPerResult,
+    expandSnippets: false as const, // semantic_search formats compact previews only
     enableExpansion: profileSettings.enableExpansion,
     enableDense: denseEnabled,
     denseWeight,

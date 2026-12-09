@@ -42,7 +42,10 @@ export type RankingGateDecision = {
   };
 };
 
-export type InternalRetrieveOptions = RetrievalOptions;
+export type InternalRetrieveOptions = RetrievalOptions & {
+  /** Presentation only: compact previews opt out before any extra file I/O. */
+  expandSnippets?: false;
+};
 
 export interface InternalRetrieveResult {
   query: string;

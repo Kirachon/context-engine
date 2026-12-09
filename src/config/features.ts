@@ -47,6 +47,8 @@ export interface FeatureFlags {
   retrieval_declaration_routing_v1: boolean;
   /** Enable SQLite FTS5 lexical search backend for keyword fallback. */
   retrieval_sqlite_fts5_v1: boolean;
+  /** Expand verified source snippets after ranking, never during selection. */
+  retrieval_snippet_expansion_v1: boolean;
   /** Enable LanceDB-backed vector search backend for the MVP vector path. */
   retrieval_lancedb_v1: boolean;
   /** Enable local transformer embeddings for vector-backed retrieval paths. */
@@ -82,6 +84,7 @@ const FEATURE_FLAG_ENV_VARS = {
   retrieval_chunk_search_v1: 'CE_RETRIEVAL_CHUNK_SEARCH_V1',
   retrieval_declaration_routing_v1: 'CE_RETRIEVAL_DECLARATION_ROUTING_V1',
   retrieval_sqlite_fts5_v1: 'CE_RETRIEVAL_SQLITE_FTS5_V1',
+  retrieval_snippet_expansion_v1: 'CE_RETRIEVAL_SNIPPET_EXPANSION_V1',
   retrieval_lancedb_v1: 'CE_RETRIEVAL_LANCEDB_V1',
   retrieval_transformer_embeddings_v1: 'CE_RETRIEVAL_TRANSFORMER_EMBEDDINGS_V1',
   retrieval_cross_encoder_rerank_v1: 'CE_RETRIEVAL_CROSS_ENCODER_RERANK_V1',
