@@ -167,7 +167,7 @@ export class JsonIndexStateStore {
     }
   }
 
-  save(data: IndexStateSaveInput): void {
+  save(data: IndexStateSaveInput, options?: { throwOnError?: boolean }): void {
     const p = this.getPath();
     const tmp = `${p}.tmp`;
     const payload: IndexStateFile = {
@@ -192,12 +192,13 @@ export class JsonIndexStateStore {
     try {
       fs.writeFileSync(tmp, JSON.stringify(payload), 'utf-8');
       fs.renameSync(tmp, p);
-    } catch {
+    } catch (error) {
       try {
         if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
       } catch {
         // ignore
       }
+      if (options?.throwOnError) throw error;
     }
   }
 }

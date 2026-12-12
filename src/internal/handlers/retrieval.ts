@@ -21,6 +21,7 @@ import type {
   RetrievalRerankGateState,
 } from './types.js';
 import { getInternalCache } from './performance.js';
+import { watchedScope } from '../discovery/watchedPolicy.js';
 
 const RETRIEVE_CACHE_KEY_VERSION = 'v2';
 
@@ -358,7 +359,9 @@ export async function internalRetrieveCode(
   }
 
   const cache = getInternalCache();
-  const cacheKey = buildRetrieveCacheKey(query, serviceClient, normalizedOptions);
+  const scope = watchedScope(serviceClient);
+  const key = buildRetrieveCacheKey(query, serviceClient, normalizedOptions);
+  const cacheKey = scope ? JSON.stringify([scope, key]) : key;
   const cached = cache.get<InternalRetrieveResult>(cacheKey);
   if (cached) {
     const cacheFlow = createRetrievalFlowContext(query, {
@@ -408,7 +411,7 @@ export async function internalRetrieveCode(
   // an aborted signal is only a narrow tail race -- but skip the cache
   // publication defensively rather than rely solely on that upstream
   // rejection.
-  if (options?.signal?.aborted !== true) {
+  if (options?.signal?.aborted !== true && scope === watchedScope(serviceClient)) {
     cache.set(cacheKey, stripFlowMetadata(output));
   }
   return output;

@@ -19,8 +19,9 @@ export interface WatcherChangeFilter {
 
 export interface WatcherOptions {
   debounceMs?: number;      // Default: 500ms
-  ignored?: (string | RegExp)[]; // Patterns to ignore (passed to chokidar)
+  ignored?: (string | RegExp)[] | ((filePath: string) => boolean); // Chokidar patterns or workspace-relative predicate
   persistent?: boolean;     // Keep process alive
+  followSymlinks?: boolean; // Chokidar default: true
   maxBatchSize?: number;    // Default: 100
   changeFilter?: WatcherChangeFilter;
 }

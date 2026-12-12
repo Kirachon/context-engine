@@ -150,8 +150,15 @@ function parseIgnoreFileContent(content: string): string[] {
     .filter((line) => line.length > 0 && !line.startsWith('#'));
 }
 
-function readIgnoreFile(workspacePath: string, fileName: string): string[] {
+function readIgnoreFile(workspacePath: string, fileName: string, strict: boolean): string[] {
   const filePath = path.join(workspacePath, fileName);
+  if (strict) {
+    // An unreadable file is not equivalent to an intentional rule removal.
+    const entry = fs.lstatSync(filePath, { throwIfNoEntry: false });
+    if (!entry) return [];
+    if (!entry.isFile()) throw new Error('Expected a regular ignore file: ' + fileName);
+    return parseIgnoreFileContent(fs.readFileSync(filePath, 'utf-8'));
+  }
   try {
     if (!fs.existsSync(filePath)) return [];
     return parseIgnoreFileContent(fs.readFileSync(filePath, 'utf-8'));
@@ -222,7 +229,10 @@ export function normalizeDiscoveryPath(relativePath: string): string {
   return relativePath.replace(/\\/g, '/').trim();
 }
 
-export function compileIgnoreRules(options: IgnoreCompilerOptions): CompiledIgnoreRules {
+export function compileIgnoreRules(
+  options: IgnoreCompilerOptions,
+  readMode: 'best-effort' | 'strict' = 'best-effort'
+): CompiledIgnoreRules {
   const workspacePath = options.workspacePath;
 
   const excludedDirectoryNames = new Set<string>([
@@ -242,7 +252,7 @@ export function compileIgnoreRules(options: IgnoreCompilerOptions): CompiledIgno
     if (rule) rules.push(rule);
   }
 
-  const gitignoreLines = readIgnoreFile(workspacePath, GITIGNORE_FILE_NAME);
+  const gitignoreLines = readIgnoreFile(workspacePath, GITIGNORE_FILE_NAME, readMode === 'strict');
   fileSources.push({ name: GITIGNORE_FILE_NAME, lines: gitignoreLines });
   for (const rawPattern of gitignoreLines) {
     const rule = compileRule(rawPattern, GITIGNORE_FILE_NAME);
@@ -254,7 +264,7 @@ export function compileIgnoreRules(options: IgnoreCompilerOptions): CompiledIgno
     ...(options.extraIgnoreFileNames ?? []),
   ];
   for (const ignoreFileName of contextIgnoreFileNames) {
-    const lines = readIgnoreFile(workspacePath, ignoreFileName);
+    const lines = readIgnoreFile(workspacePath, ignoreFileName, readMode === 'strict');
     fileSources.push({ name: ignoreFileName, lines });
     for (const rawPattern of lines) {
       const rule = compileRule(rawPattern, ignoreFileName);

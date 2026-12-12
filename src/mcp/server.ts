@@ -18,6 +18,7 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { normalizeIgnoredPatterns } from '../watcher/ignoreRules.js';
+import { openWatchedPolicy } from '../internal/discovery/watchedPolicy.js';
 import { createWatcherDiscoveryAdapter, isWatcherDiscoveryManifestDisabled } from '../watcher/discoveryAdapter.js';
 
 import { initializeContextPackStore } from '../context/contextPackStore.js';
@@ -49,6 +50,7 @@ export class ContextEngineMCPServer {
   private isShuttingDown = false;
   private workspacePath: string;
   private fileWatcher?: FileWatcher;
+  private releaseWatchedPolicy?: () => void;
   private enableWatcher: boolean;
   private runtimeToolCount = 0;
   private rootsManager: RootsManager;
@@ -151,6 +153,18 @@ export class ContextEngineMCPServer {
     }
 
     try {
+      const policy = openWatchedPolicy(this.serviceClient);
+      if (policy) {
+        this.releaseWatchedPolicy = policy.release;
+        this.fileWatcher = new FileWatcher(workspacePath, { onBatch: policy.onBatch }, {
+          debounceMs: options?.watchDebounceMs ?? 500,
+          ignored: policy.ignored,
+          followSymlinks: false,
+          changeFilter: policy.changeFilter,
+        });
+        this.fileWatcher.start();
+        return;
+      }
       const discoveryAdapter = await createWatcherDiscoveryAdapter(workspacePath);
       const changeFilter: WatcherChangeFilter = {
         applyBatch: async (changes) => {
@@ -181,6 +195,8 @@ export class ContextEngineMCPServer {
       );
       this.fileWatcher.start();
     } catch (error) {
+      this.releaseWatchedPolicy?.();
+      this.releaseWatchedPolicy = undefined;
       console.error('[watcher] Failed to initialize canonical discovery adapter, watcher disabled:', error);
     }
   }
@@ -262,15 +278,18 @@ export class ContextEngineMCPServer {
     console.error(`Shutting down MCP server (${reason})...`);
 
     try {
-      this.serviceClient.clearCache();
-
-      if (this.fileWatcher) {
-        await this.fileWatcher.stop();
+      // A watched refresh validates its scope at commit. Do not retire that
+      // scope while the final batch is still building the replacement.
+      try {
+        await this.fileWatcher?.stop();
+      } finally {
+        this.serviceClient.clearCache();
       }
-
       await this.server.close();
       console.error('Server shutdown complete');
     } finally {
+      this.releaseWatchedPolicy?.();
+      this.releaseWatchedPolicy = undefined;
       this.isShuttingDown = false;
     }
   }
