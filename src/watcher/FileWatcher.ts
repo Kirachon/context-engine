@@ -27,6 +27,7 @@ export class FileWatcher {
       debounceMs: options?.debounceMs ?? 500,
       ignored: options?.ignored ?? [],
       persistent: options?.persistent ?? false,
+      followSymlinks: options?.followSymlinks ?? true,
       maxBatchSize: options?.maxBatchSize ?? 100,
     };
     this.changeFilter = options?.changeFilter;
@@ -38,6 +39,7 @@ export class FileWatcher {
     this.watcher = chokidar.watch(this.root, {
       ignoreInitial: true,
       persistent: this.options.persistent,
+      followSymlinks: this.options.followSymlinks,
       ignored: this.options.ignored,
       awaitWriteFinish: {
         stabilityThreshold: 200,
@@ -55,12 +57,14 @@ export class FileWatcher {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
-    // Flush any pending changes before closing to avoid losing events.
-    await this.requestFlush();
+    // Stop admitting OS events before draining. A running flush can start
+    // a queued successor; keep its owner alive until both have settled.
     if (this.watcher) {
       await this.watcher.close();
       this.watcher = null;
     }
+    while (this.flushInFlight) await this.flushInFlight;
+    await this.requestFlush();
   }
 
   /**
