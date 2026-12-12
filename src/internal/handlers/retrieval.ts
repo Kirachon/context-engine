@@ -1,6 +1,7 @@
 import type { ContextServiceClient } from '../../mcp/serviceClient.js';
 import { featureEnabled } from '../../config/features.js';
 import { normalizePathScopeInput } from '../../mcp/tooling/pathScope.js';
+import { handlerMemoScope } from '../cache/handlerMemoScope.js';
 import { retrieve } from '../retrieval/retrieve.js';
 import { createRetrievalFlowContext, finalizeRetrievalFlow, noteRetrievalStage } from '../retrieval/flow.js';
 import {
@@ -71,7 +72,7 @@ function stableValue(input: unknown): unknown {
 
 function buildRetrieveCacheKey(
   query: string,
-  serviceClient: ContextServiceClient,
+  scope: number,
   options?: InternalRetrieveOptions
 ): string {
   const normalizedScope = normalizePathScopeInput({
@@ -83,11 +84,7 @@ function buildRetrieveCacheKey(
     includePaths: normalizedScope.includePaths,
     excludePaths: normalizedScope.excludePaths,
   });
-  const workspaceScope =
-    typeof (serviceClient as { getWorkspacePath?: unknown }).getWorkspacePath === 'function'
-      ? (serviceClient as { getWorkspacePath: () => string }).getWorkspacePath()
-      : 'unknown-workspace';
-  return `retrieve:${RETRIEVE_CACHE_KEY_VERSION}:${workspaceScope}:${query}:${JSON.stringify(stableOptions)}`;
+  return `retrieve:${RETRIEVE_CACHE_KEY_VERSION}:${JSON.stringify([scope, query, stableOptions])}`;
 }
 
 function stripFlowMetadata(result: InternalRetrieveResult): InternalRetrieveResult {
@@ -358,7 +355,8 @@ export async function internalRetrieveCode(
   }
 
   const cache = getInternalCache();
-  const cacheKey = buildRetrieveCacheKey(query, serviceClient, normalizedOptions);
+  const scope = handlerMemoScope(serviceClient);
+  const cacheKey = buildRetrieveCacheKey(query, scope, normalizedOptions);
   const cached = cache.get<InternalRetrieveResult>(cacheKey);
   if (cached) {
     const cacheFlow = createRetrievalFlowContext(query, {
@@ -408,7 +406,7 @@ export async function internalRetrieveCode(
   // an aborted signal is only a narrow tail race -- but skip the cache
   // publication defensively rather than rely solely on that upstream
   // rejection.
-  if (options?.signal?.aborted !== true) {
+  if (options?.signal?.aborted !== true && handlerMemoScope(serviceClient) === scope) {
     cache.set(cacheKey, stripFlowMetadata(output));
   }
   return output;

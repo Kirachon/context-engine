@@ -1,5 +1,6 @@
 import type { ContextBundle, ContextOptions, ContextServiceClient, SearchResult } from '../../mcp/serviceClient.js';
 import { normalizePathScopeInput } from '../../mcp/tooling/pathScope.js';
+import { handlerMemoScope } from '../cache/handlerMemoScope.js';
 import { getInternalCache } from './performance.js';
 
 function normalizeContextOptionsForCache(options: ContextOptions): ContextOptions {
@@ -36,15 +37,16 @@ export async function internalContextBundle(
   }
 
   const cache = getInternalCache();
+  const scope = handlerMemoScope(serviceClient);
   const normalizedOptions = normalizeContextOptionsForCache(options ?? {});
-  const cacheKey = `context:${query}:${JSON.stringify(normalizedOptions)}`;
+  const cacheKey = `context:${JSON.stringify([scope, query, normalizedOptions])}`;
   const cached = cache.get<ContextBundle>(cacheKey);
   if (cached) {
     return cached;
   }
 
   const bundle = await serviceClient.getContextForPrompt(query, options);
-  cache.set(cacheKey, bundle);
+  if (handlerMemoScope(serviceClient) === scope) cache.set(cacheKey, bundle);
   return bundle;
 }
 
