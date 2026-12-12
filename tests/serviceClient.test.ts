@@ -1309,6 +1309,49 @@ describe('ContextServiceClient', () => {
       fs.rmSync(tempDir, { recursive: true, force: true });
     });
 
+    it.each([
+      {
+        example: 'leading LF blanks',
+        source: '\n \t\n\n  const probe = 1;\n\n',
+        content: 'const probe = 1;',
+        lines: '4-4',
+      },
+      {
+        example: 'CRLF blanks around a multiline snippet',
+        source: '\r\n\r\n\t// probe\r\nconst next = 2;\r\n \r\n',
+        content: '// probe\r\nconst next = 2;',
+        lines: '3-4',
+      },
+      {
+        example: 'a window starting on a newline far into the file',
+        // The 200 characters before the match are all whitespace.
+        source: 'x'.repeat(300) + '\n\n' + ' '.repeat(198) + 'probe\nnext',
+        content: 'probe\nnext',
+        lines: '3-4',
+      },
+      {
+        example: 'a mid-line window without whitespace to trim',
+        source: 'header\n' + 'x'.repeat(300) + 'probe',
+        content: 'x'.repeat(200) + 'probe',
+        lines: '2-2',
+      },
+    ])('reports the visible fallback lines for $example, including cache hits', async ({ source, content, lines }) => {
+      FEATURE_FLAGS.retrieval_chunk_search_v1 = false;
+      FEATURE_FLAGS.retrieval_sqlite_fts5_v1 = false;
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ctx-keyword-lines-'));
+      try {
+        fs.writeFileSync(path.join(root, 'sample.ts'), source);
+        const subject = new ContextServiceClient(root);
+        const cold = await subject.localKeywordSearch('probe', 1);
+        const warm = await subject.localKeywordSearch('probe', 1);
+        expect(subject.getCacheStats().hits).toBe(1);
+        expect(warm).toEqual(cold);
+        expect(cold).toMatchObject([{ path: 'sample.ts', matchType: 'keyword', content, lines }]);
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    });
+
     it('should return non-declaration symbol references from local reference search', async () => {
       const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ctx-symbol-references-'));
       fs.mkdirSync(path.join(tempDir, 'src'), { recursive: true });

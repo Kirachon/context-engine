@@ -6272,7 +6272,8 @@ export class ContextServiceClient {
 
             const snippetStart = Math.max(0, matchIndex - 200);
             const snippetEnd = Math.min(content.length, matchIndex + 400);
-            const snippet = content.substring(snippetStart, snippetEnd).trim();
+            const leftTrimmed = content.substring(snippetStart, snippetEnd).trimStart();
+            const snippet = leftTrimmed.trimEnd();
             if (!snippet) return null;
 
             const normalizedPath = candidate.filePath.replace(/\\/g, '/').toLowerCase();
@@ -6319,7 +6320,9 @@ export class ContextServiceClient {
               }
             }
 
-            const startLine = content.slice(0, snippetStart).split('\n').length;
+            // The window may start on blank lines that are absent from the returned snippet.
+            const visibleStart = snippetEnd - leftTrimmed.length;
+            const startLine = content.slice(0, visibleStart).split('\n').length;
             const endLine = startLine + Math.max(0, snippet.split('\n').length - 1);
 
             return {
