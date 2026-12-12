@@ -66,6 +66,7 @@ import {
   type IndexStateLoadMetadata,
 } from './indexStateStore.js';
 import { isMemorySuggestionPath, MEMORY_SUGGESTIONS_DIR, MemorySuggestionStore } from './memorySuggestionStore.js';
+import { invalidateHandlerMemos } from '../internal/cache/handlerMemoScope.js';
 import { filterDefaultMemories } from './memoryQuarantine.js';
 import { resolveAIProviderId } from '../ai/providers/factory.js';
 import type { AIProvider, AIProviderId } from '../ai/providers/types.js';
@@ -2174,6 +2175,7 @@ export class ContextServiceClient {
   }
 
   setRootsManager(rootsManager: RootsManager | null): void {
+    invalidateHandlerMemos(this);
     this.rootsManager = rootsManager;
     clearSharedFallbackFileListCache(this.workspacePath);
     this.fallbackDiscoverFilesCache = null;
@@ -3006,6 +3008,7 @@ export class ContextServiceClient {
    * Clear the search cache
    */
   clearCache(): void {
+    invalidateHandlerMemos(this);
     this.searchCache.clear();
     this.semanticSearchCacheGeneration += 1;
     this.semanticSearchInFlight.clear();
@@ -3332,6 +3335,7 @@ export class ContextServiceClient {
   }
 
   private handleIncompatibleChunkIndex(details: ChunkIndexInvalidationNotice): void {
+    invalidateHandlerMemos(this);
     this.invalidatePersistentContextCacheArtifacts();
 
     const statePath = this.getReadableStateFilePath();
@@ -3698,6 +3702,7 @@ export class ContextServiceClient {
       console.error('[ContextServiceClient] Commit cache feature flag not enabled (set REACTIVE_COMMIT_CACHE=true)');
       return;
     }
+    if (this.currentCommitHash !== commitHash) invalidateHandlerMemos(this);
     this.commitCacheEnabled = true;
     this.currentCommitHash = commitHash;
     console.error(`[ContextServiceClient] Commit cache enabled for ${commitHash.substring(0, 12)}`);
@@ -3708,6 +3713,7 @@ export class ContextServiceClient {
    */
   disableCommitCache(): void {
     if (this.commitCacheEnabled) {
+      invalidateHandlerMemos(this);
       console.error('[ContextServiceClient] Commit cache disabled');
     }
     this.commitCacheEnabled = false;
@@ -3830,6 +3836,7 @@ export class ContextServiceClient {
     }
 
     const prefix = commitHash.substring(0, 12);
+    if (this.currentCommitHash?.startsWith(prefix)) invalidateHandlerMemos(this);
     let invalidated = 0;
 
     for (const key of this.searchCache.keys()) {
@@ -4411,6 +4418,9 @@ export class ContextServiceClient {
     await this.refreshLexicalSqliteSearchEngine(
       Array.from(latestByPath.entries()).map(([path, type]) => ({ path, type }))
     );
+    // A read can refill a handler memo after the initial clear but before
+    // the watcher refresh has published the new index.
+    invalidateHandlerMemos(this);
   }
 
   /**
