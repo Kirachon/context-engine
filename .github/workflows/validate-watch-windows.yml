@@ -1,0 +1,53 @@
+name: Disposable Windows watcher validation
+
+on:
+  push:
+    branches:
+      - test/windows-ignore-refresh-trial
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'Kirachon/context-engine' && github.ref == 'refs/heads/test/windows-ignore-refresh-trial' && github.event.deleted == false
+    runs-on: windows-2022
+    timeout-minutes: 15
+    env:
+      CONTEXT_ENGINE_OFFLINE_ONLY: '1'
+      CE_RETRIEVAL_PROVIDER: local_native
+      CE_AUTO_INDEX_ON_STARTUP: 'false'
+    steps:
+      - name: Check out only the validation harness at the triggering commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          path: validation
+          persist-credentials: false
+          sparse-checkout: tests/watcher/windows-watch-smoke.mjs
+          sparse-checkout-cone-mode: false
+      - name: Check out the unmodified merged engine
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: 6f2cdf33d5ae0e4493349042be4af8b98fa7484f
+          path: engine
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22.x'
+          package-manager-cache: false
+      - name: Install locked dependencies without lifecycle scripts
+        working-directory: engine
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Build the pinned engine
+        working-directory: engine
+        run: npm run build
+      - name: Run real Windows filesystem and MCP stdio checks
+        working-directory: engine
+        run: node ../validation/tests/watcher/windows-watch-smoke.mjs
+      - name: Run deterministic watcher regressions
+        working-directory: engine
+        run: npm test -- --runInBand tests/watcher/policyRefresh.test.ts
+      - name: Confirm no tracked engine files changed
+        working-directory: engine
+        run: git diff --exit-code HEAD --
