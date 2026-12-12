@@ -127,7 +127,9 @@ describe('FileWatcher', () => {
         discoveryWatcher.handleEvent('add', path.join(workspacePath, 'debug.md'));
         discoveryWatcher.handleEvent('add', path.join(workspacePath, 'node_modules', 'pkg', 'index.js'));
 
-        await new Promise((resolve) => setTimeout(resolve, 150));
+        // Drain the queued events through the real async filter and onBatch.
+        // Debounce timing is covered separately with fake timers.
+        await discoveryWatcher.stop();
 
         expect(onBatch).toHaveBeenCalledTimes(1);
         const batch = onBatch.mock.calls[0][0] as FileChange[];
