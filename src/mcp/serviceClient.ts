@@ -110,7 +110,11 @@ import {
   ServiceClientRuntimeAccess,
 } from './serviceClientRuntimeAccess.js';
 import { ServiceClientRetrievalAccess } from './serviceClientRetrievalAccess.js';
-import { getConfiguredShadowCompareState } from './serviceClientRetrievalRuntime.js';
+import {
+  getConfiguredShadowCompareState,
+  keywordFallbackOptions,
+  type ServiceClientRetrievalSearchOptions,
+} from './serviceClientRetrievalRuntime.js';
 import type {
   RetrievalProvider,
   RetrievalProviderId,
@@ -1680,14 +1684,40 @@ interface ChunkIndexInvalidationNotice {
 
 interface KeywordFallbackSearchInFlightRequest {
   generation: number;
+  signal?: AbortSignal;
   shouldCache: boolean;
   promise: Promise<SearchResult[]>;
 }
 
 interface SemanticSearchInFlightRequest {
   generation: number;
-  shouldCache: boolean;
+  subscribers?: SearchSubscribers;
   promise: Promise<SearchResult[]>;
+}
+
+// A provider request belongs to every caller sharing it. An unsignalled
+// caller stays interested until completion; a shared signal counts once.
+class SearchSubscribers {
+  private readonly controller = new AbortController();
+  private readonly signals = new Set<AbortSignal | undefined>();
+  readonly signal = this.controller.signal;
+
+  private readonly onAbort = () => {
+    for (const signal of this.signals) {
+      if (!signal?.aborted) return;
+    }
+    this.controller.abort();
+  };
+
+  add(signal?: AbortSignal): void {
+    this.signals.add(signal);
+    signal?.addEventListener('abort', this.onAbort, { once: true });
+  }
+
+  dispose(): void {
+    for (const signal of this.signals) signal?.removeEventListener('abort', this.onAbort);
+    this.signals.clear();
+  }
 }
 
 // ============================================================================
@@ -1999,7 +2029,7 @@ export class ContextServiceClient {
     return files;
   }
 
-  private async getFallbackSearchFileContent(filePath: string, bypassCache: boolean): Promise<string> {
+  private async getFallbackSearchFileContent(filePath: string, bypassCache: boolean, signal?: AbortSignal): Promise<string> {
     const workspacePath = path.resolve(this.workspacePath);
     const candidatePath = path.resolve(this.workspacePath, filePath);
 
@@ -2024,7 +2054,9 @@ export class ContextServiceClient {
     }
 
     const content = await this.getFile(filePath);
-    if (!bypassCache) {
+    // A cancelled read can finish after its replacement and see the new
+    // file's timestamp while still holding the old bytes.
+    if (!bypassCache && !signal?.aborted) {
       try {
         const fullPath = this.validateFilePath(filePath);
         const safeFullPath = resolveRealPathInsideWorkspace(this.workspacePath, fullPath);
@@ -3721,22 +3753,6 @@ export class ContextServiceClient {
     });
   }
 
-  /**
-   * @deprecated Prefer calling `getCommitAwareCacheKey` directly with a
-   * `maxOutputLength` argument. Retained as a thin alias so the in-flight
-   * dedup key and the memory/persistent cache key are guaranteed to be
-   * derived from the exact same identity.
-   */
-  private getSemanticSearchInFlightKey(
-    query: string,
-    topK: number,
-    providerId: RetrievalProviderId,
-    maxOutputLength?: number,
-    scope?: PathScopeOptions
-  ): string {
-    return this.getCommitAwareCacheKey(query, topK, providerId, scope, maxOutputLength);
-  }
-
   private getKeywordFallbackSearchCacheKey(query: string, topK: number, scope?: PathScopeOptions): string {
     const baseKey = `keyword:${query}:${topK}:${this.getPathScopeCacheFragment(scope)}`;
     if (this.commitCacheEnabled && this.currentCommitHash) {
@@ -4514,6 +4530,7 @@ export class ContextServiceClient {
       signal?: AbortSignal;
     }
   ): Promise<SearchResult[]> {
+    options?.signal?.throwIfAborted();
     const metricsStart = Date.now();
     const debugSearch = process.env.CE_DEBUG_SEARCH === 'true';
     const bypassCache = options?.bypassCache ?? false;
@@ -4584,17 +4601,15 @@ export class ContextServiceClient {
       }
     }
 
-    const inFlightKey = this.getSemanticSearchInFlightKey(
-      query,
-      topK,
-      retrievalProvider,
-      options?.maxOutputLength,
-      normalizedScope
-    );
+    // A normal request can read a warm keyword fallback; a bypass cannot.
+    const inFlightKey = bypassCache ? `bypass:${memoryCacheKey}` : memoryCacheKey;
     const inFlightRequest = this.semanticSearchInFlight.get(inFlightKey);
     if (inFlightRequest) {
-      if (inFlightRequest.generation === this.semanticSearchCacheGeneration) {
-        inFlightRequest.shouldCache = inFlightRequest.shouldCache || !bypassCache;
+      if (
+        inFlightRequest.generation === this.semanticSearchCacheGeneration &&
+        !inFlightRequest.subscribers?.signal.aborted
+      ) {
+        inFlightRequest.subscribers?.add(options?.signal);
         this.cacheHits++;
         incCounter(
           'context_engine_semantic_search_total',
@@ -4616,31 +4631,32 @@ export class ContextServiceClient {
     }
 
     const currentSearchGeneration = this.semanticSearchCacheGeneration;
+    // Without an owner signal the first caller cannot cancel this work.
+    const subscribers = options?.signal ? new SearchSubscribers() : undefined;
+    subscribers?.add(options?.signal);
+    const providerOptions = subscribers ? { ...options, signal: subscribers.signal } : options;
     const sharedRequest: SemanticSearchInFlightRequest = {
       generation: currentSearchGeneration,
-      shouldCache: !bypassCache,
+      subscribers,
       promise: Promise.resolve().then(async () => {
         try {
+          providerOptions?.signal?.throwIfAborted();
           const searchResults = this.filterSearchResultsByScope(
-            await this.retrievalProvider.search(query, topK, options),
+            await this.retrievalProvider.search(query, topK, providerOptions),
             normalizedScope
           );
 
           if (
             sharedRequest.generation === this.semanticSearchCacheGeneration &&
-            sharedRequest.shouldCache &&
-            options?.signal?.aborted !== true
+            !bypassCache &&
+            !providerOptions?.signal?.aborted
           ) {
-            // Cache results. R1b: the aborted check above only suppresses
-            // publication for the call that actually created this shared
-            // request -- other in-flight callers that share this promise
-            // via cache-dedup are unaffected and unaware of this signal.
             this.setCachedSearch(memoryCacheKey, searchResults);
             if (persistentCacheKey) {
               this.setPersistentSearch(persistentCacheKey, searchResults);
             }
           }
-          this.maybeRunRetrievalShadowCompare(query, topK, searchResults);
+          if (!providerOptions?.signal?.aborted) this.maybeRunRetrievalShadowCompare(query, topK, searchResults);
           this.cacheMisses++;
           incCounter(
             'context_engine_semantic_search_total',
@@ -4656,6 +4672,7 @@ export class ContextServiceClient {
           );
           return searchResults;
         } catch (error) {
+          if (providerOptions?.signal?.aborted) throw error;
           console.error(formatScopedLog('Search failed:'), error);
           this.cacheMisses++;
           incCounter(
@@ -4671,15 +4688,13 @@ export class ContextServiceClient {
             { help: 'semanticSearch end-to-end duration in seconds (includes cache hits).' }
           );
           try {
-            return await this.keywordFallbackSearch(query, topK, {
-              bypassCache,
-              includePaths: normalizedScope?.includePaths,
-              excludePaths: normalizedScope?.excludePaths,
-            });
-          } catch {
+            return await this.keywordFallbackSearch(query, topK, keywordFallbackOptions(providerOptions));
+          } catch (fallbackError) {
+            if (providerOptions?.signal?.aborted) throw fallbackError;
             return [];
           }
         } finally {
+          subscribers?.dispose();
           if (this.semanticSearchInFlight.get(inFlightKey) === sharedRequest) {
             this.semanticSearchInFlight.delete(inFlightKey);
           }
@@ -4700,13 +4715,7 @@ export class ContextServiceClient {
   private async searchWithProviderRuntime(
     query: string,
     topK: number,
-    options?: {
-      bypassCache?: boolean;
-      maxOutputLength?: number;
-      priority?: 'interactive' | 'background';
-        includePaths?: string[];
-        excludePaths?: string[];
-      }
+    options?: ServiceClientRetrievalSearchOptions
   ): Promise<SearchResult[]> {
     return this.retrievalAccess.searchWithProviderRuntime(query, topK, options);
   }
@@ -5975,7 +5984,11 @@ export class ContextServiceClient {
       }
 
       const inFlightRequest = this.keywordFallbackSearchInFlight.get(cacheKey);
-      if (inFlightRequest && inFlightRequest.generation === this.keywordFallbackSearchCacheGeneration) {
+      if (
+        inFlightRequest &&
+        inFlightRequest.generation === this.keywordFallbackSearchCacheGeneration &&
+        !inFlightRequest.signal?.aborted
+      ) {
         inFlightRequest.shouldCache = inFlightRequest.shouldCache || !bypassCache;
         this.cacheHits++;
         return inFlightRequest.promise;
@@ -6243,7 +6256,7 @@ export class ContextServiceClient {
           candidate: { filePath: string; score: number }
         ): Promise<(SearchResult & { __score: number }) | null> => {
           try {
-            const content = await this.getFallbackSearchFileContent(candidate.filePath, bypassCache);
+            const content = await this.getFallbackSearchFileContent(candidate.filePath, bypassCache, options?.signal);
             const lowerContent = content.toLowerCase();
             let matchIndex = lowerContent.indexOf(normalizedQuery);
             if (matchIndex === -1) {
@@ -6377,6 +6390,7 @@ export class ContextServiceClient {
     const currentGeneration = this.keywordFallbackSearchCacheGeneration;
     const sharedRequest: KeywordFallbackSearchInFlightRequest = {
       generation: currentGeneration,
+      signal: options?.signal,
       shouldCache: !bypassCache,
       promise: Promise.resolve().then(async () => {
         let fileResults: SearchResult[];

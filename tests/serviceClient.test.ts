@@ -411,6 +411,186 @@ describe('ContextServiceClient', () => {
       expect(setCacheSpy).toHaveBeenCalledTimes(1);
     });
 
+    it.each(['offline', 'unparseable', 'failure'])(
+      'keeps scope and bypassCache on the %s keyword path after a file edit',
+      async (route) => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ctx-bypass-edit-'));
+        try {
+          if (route === 'offline') process.env.CONTEXT_ENGINE_OFFLINE_ONLY = '1';
+          const subject = new ContextServiceClient(root);
+          const ask = jest.spyOn(subject, 'searchAndAsk').mockResolvedValue('unparseable payload');
+          if (route === 'failure') {
+            // Abort-shaped provider errors are still failures if the caller has not cancelled.
+            ask.mockRejectedValue(Object.assign(new Error('provider stopped'), { name: 'AbortError' }));
+          }
+          fs.mkdirSync(path.join(root, 'src'));
+          const file = path.join(root, 'src', 'visible.ts');
+          fs.writeFileSync(file, '// fresh probe OLD');
+          fs.writeFileSync(path.join(root, 'src', 'omit.ts'), '// fresh probe OMIT');
+          fs.writeFileSync(path.join(root, 'outside.ts'), '// fresh probe OUTSIDE');
+          const scope = { includePaths: ['src/**'], excludePaths: ['src/omit.ts'] };
+          const warm = await subject.localKeywordSearch('fresh probe', 5, scope);
+          expect(warm[0]?.content).toContain('OLD');
+          fs.writeFileSync(file, '// fresh probe NEW VALUE');
+          const results = await subject.semanticSearch('fresh probe', 5, { ...scope, bypassCache: true });
+          expect(results).toEqual([
+            expect.objectContaining({ path: 'src/visible.ts', content: expect.stringContaining('NEW VALUE') }),
+          ]);
+          expect(ask).toHaveBeenCalledTimes(route === 'offline' ? 0 : 1);
+        } finally {
+          fs.rmSync(root, { recursive: true, force: true });
+        }
+      }
+    );
+
+    it.each(['offline', 'unparseable', 'failure'])(
+      'does not publish %s fallback results after cancellation during a scan',
+      async (route) => {
+        if (route === 'offline') process.env.CONTEXT_ENGINE_OFFLINE_ONLY = '1';
+        const controller = new AbortController();
+        const ask = jest.spyOn(client, 'searchAndAsk').mockResolvedValue('unparseable payload');
+        if (route === 'failure') ask.mockRejectedValue(new Error('offline provider'));
+        jest.spyOn(client as any, 'getCachedFallbackFiles').mockResolvedValue(['src/abort.ts']);
+        const read = jest.spyOn(client, 'getFile').mockImplementation(async () => {
+          controller.abort();
+          return '// stop probe';
+        });
+        const keywordWrite = jest.spyOn(client as any, 'setCachedKeywordFallbackSearch');
+        const semanticWrite = jest.spyOn(client as any, 'setCachedSearch');
+        await client.semanticSearch('stop probe', 5, { signal: controller.signal });
+        expect(read).toHaveBeenCalledTimes(1);
+        expect(keywordWrite).not.toHaveBeenCalled();
+        expect(semanticWrite).not.toHaveBeenCalled();
+      }
+    );
+
+    it('does not start another scan when the provider rejects after caller cancellation', async () => {
+      const controller = new AbortController();
+      const failure = new Error('cancelled during provider lookup');
+      jest.spyOn((client as any).retrievalProvider, 'search').mockImplementation(async () => {
+        controller.abort();
+        throw failure;
+      });
+      const scan = jest.spyOn(client as any, 'keywordFallbackSearch').mockResolvedValue([]);
+      await expect(client.semanticSearch('cancel provider', 3, { signal: controller.signal }))
+        .rejects.toBe(failure);
+      expect(scan).not.toHaveBeenCalled();
+    });
+
+    it.each(['first', 'second'])('keeps a shared search alive when the %s caller cancels', async (cancel) => {
+      const first = new AbortController();
+      const second = new AbortController();
+      const search = jest.fn(async (_query: string, _topK: number, options: { signal: AbortSignal }) => {
+        (cancel === 'first' ? first : second).abort();
+        options.signal.throwIfAborted();
+        return [{ path: 'src/live.ts', content: 'live' }];
+      });
+      (client as any).retrievalProvider = { id: 'local_native', search };
+      const scan = jest.spyOn(client as any, 'keywordFallbackSearch').mockResolvedValue([]);
+      const owner = client.semanticSearch('live sibling probe', 3, { signal: first.signal });
+      const sibling = client.semanticSearch('live sibling probe', 3, { signal: second.signal });
+      await Promise.allSettled([owner, sibling]);
+      await expect(cancel === 'first' ? sibling : owner).resolves.toEqual([expect.objectContaining({ path: 'src/live.ts' })]);
+      await expect(client.semanticSearch('live sibling probe', 3)).resolves.toHaveLength(1);
+      expect(search).toHaveBeenCalledTimes(1);
+      expect(scan).not.toHaveBeenCalled();
+    });
+
+    it('detaches a fully cancelled group and lets a replacement survive its late failure', async () => {
+      const first = new AbortController();
+      const second = new AbortController();
+      let groupSignal!: AbortSignal;
+      let rejectOld!: (reason: Error) => void;
+      let finishFresh!: (rows: SearchResult[]) => void;
+      const search = jest.fn((_q: string, _k: number, options?: { signal?: AbortSignal }) =>
+        new Promise<SearchResult[]>((resolve, reject) => {
+          if (options?.signal) {
+            groupSignal = options.signal;
+            rejectOld = reject;
+          } else {
+            finishFresh = resolve;
+          }
+        })
+      );
+      (client as any).retrievalProvider = { id: 'local_native', search };
+      const scan = jest.spyOn(client as any, 'keywordFallbackSearch').mockResolvedValue([]);
+      const write = jest.spyOn(client as any, 'setCachedSearch');
+      const query = 'replace cancelled group';
+      const old = Promise.allSettled([
+        client.semanticSearch(query, 3, { signal: first.signal }),
+        client.semanticSearch(query, 3, { signal: second.signal }),
+      ]);
+      await Promise.resolve();
+      first.abort();
+      expect(groupSignal.aborted).toBe(false);
+      second.abort();
+      expect(groupSignal.aborted).toBe(true);
+      const fresh = client.semanticSearch(query, 3);
+      rejectOld(new Error('late cancellation'));
+      expect((await old).map((r) => r.status)).toEqual(['rejected', 'rejected']);
+      expect(scan).not.toHaveBeenCalled();
+      expect(write).not.toHaveBeenCalled();
+      const joined = client.semanticSearch(query, 3);
+      finishFresh([{ path: 'src/fresh.ts', content: 'fresh' }]);
+      expect((await Promise.all([fresh, joined])).map(rows => rows[0]?.content)).toEqual(['fresh', 'fresh']);
+      expect(search).toHaveBeenCalledTimes(2);
+      expect(write).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not let a new offline request join an abandoned keyword read or cache its stale text', async () => {
+      process.env.CONTEXT_ENGINE_OFFLINE_ONLY = '1';
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ctx-abandoned-read-'));
+      let release!: () => void;
+      const blocked = new Promise<void>(resolve => { release = resolve; });
+      try {
+        const file = path.join(root, 'probe.ts');
+        fs.writeFileSync(file, '// late probe OLD');
+        const subject = new ContextServiceClient(root);
+        const read = subject.getFile.bind(subject);
+        let started!: () => void;
+        const reading = new Promise<void>(resolve => { started = resolve; });
+        const reads = jest.spyOn(subject, 'getFile').mockImplementationOnce(async (filePath) => {
+          const stale = await read(filePath);
+          started();
+          await blocked;
+          return stale;
+        });
+        const controller = new AbortController();
+        const abandoned = subject.semanticSearch('late probe', 3, { signal: controller.signal });
+        await reading;
+        controller.abort();
+        fs.writeFileSync(file, '// late probe FRESH TEXT');
+        const replacement = subject.semanticSearch('late probe', 3);
+        await new Promise(resolve => setImmediate(resolve));
+        expect(reads).toHaveBeenCalledTimes(2);
+        const latest = await replacement;
+        release();
+        await abandoned;
+        expect(latest[0]?.content).toContain('FRESH TEXT');
+        expect((await subject.semanticSearch('late probe', 3))[0]?.content).toContain('FRESH TEXT');
+        // A different query bypasses both result caches and tests the shared file-content entry.
+        expect((await subject.localKeywordSearch('fresh text', 3))[0]?.content).toContain('FRESH TEXT');
+      } finally {
+        release();
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it('does not let a bypass request join a cache-eligible in-flight fallback', async () => {
+      const scan = jest.spyOn(client as any, 'keywordFallbackSearch').mockImplementation(
+        async (...args: unknown[]) => [{
+          path: 'src/probe.ts', content: (args[2] as { bypassCache?: boolean }).bypassCache ? 'fresh' : 'warm',
+        }]
+      );
+      process.env.CONTEXT_ENGINE_OFFLINE_ONLY = '1';
+      const [normal, fresh] = await Promise.all([
+        client.semanticSearch('policy probe', 3),
+        client.semanticSearch('policy probe', 3, { bypassCache: true }),
+      ]);
+      expect([normal[0]?.content, fresh[0]?.content]).toEqual(['warm', 'fresh']);
+      expect(scan).toHaveBeenCalledTimes(2);
+    });
+
     it('should route index lifecycle methods through active retrieval provider instance', async () => {
       const indexWorkspace = jest.fn(async () => ({ indexed: 2, skipped: 0, errors: [], duration: 1 }));
       const indexFiles = jest.fn(async (_paths: string[]) => ({ indexed: 1, skipped: 0, errors: [], duration: 1 }));

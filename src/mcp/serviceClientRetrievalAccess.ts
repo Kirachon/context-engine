@@ -1,5 +1,4 @@
 import type {
-  RetrievalProvider,
   RetrievalProviderCallbacks,
   RetrievalProviderId,
 } from '../retrieval/providers/types.js';
@@ -15,24 +14,16 @@ import {
   buildRetrievalArtifactMetadata,
   buildRetrievalProviderCallbacks,
   buildRetrievalRuntimeMetadata,
+  keywordFallbackOptions,
   runProviderSemanticRuntime,
   type ServiceClientRetrievalSearchOptions,
+  type ServiceClientSemanticRuntimeBindings,
 } from './serviceClientRetrievalRuntime.js';
 
-export interface ServiceClientRetrievalAccessOptions {
+export interface ServiceClientRetrievalAccessOptions extends ServiceClientSemanticRuntimeBindings {
   retrievalProviderId: RetrievalProviderId;
   workspacePath: string;
   getIndexFingerprint: () => string;
-  searchAndAsk: (
-    searchQuery: string,
-    prompt?: string,
-    options?: { timeoutMs?: number; priority?: 'interactive' | 'background'; signal?: AbortSignal }
-  ) => Promise<string>;
-  keywordFallbackSearch: (
-    query: string,
-    topK: number,
-    options?: { includePaths?: string[]; excludePaths?: string[] }
-  ) => Promise<SearchResult[]>;
   indexWorkspaceLocalNativeFallback: () => Promise<IndexResult>;
   indexFilesLocalNativeFallback: (filePaths: string[]) => Promise<IndexResult>;
   clearIndexWithProviderRuntime: (options?: { localNative?: boolean }) => Promise<void>;
@@ -80,24 +71,9 @@ export class ServiceClientRetrievalAccess {
       // Offline CI must exercise the local-native index directly. The semantic
       // wrapper is allowed to call searchAndAsk for online local-native flows,
       // but that path is intentionally blocked when offline mode is enforced.
-      return this.options.keywordFallbackSearch(query, topK, {
-        includePaths: options?.includePaths,
-        excludePaths: options?.excludePaths,
-      });
+      return this.options.keywordFallbackSearch(query, topK, keywordFallbackOptions(options));
     }
 
-    return runProviderSemanticRuntime(query, topK, options, {
-      searchAndAsk: (searchQuery, prompt, runtimeOptions) =>
-        this.options.searchAndAsk(searchQuery, prompt, {
-          timeoutMs: runtimeOptions?.timeoutMs,
-          priority: options?.priority === 'background' ? 'background' : 'interactive',
-          signal: runtimeOptions?.signal,
-        }),
-      keywordFallbackSearch: (fallbackQuery, fallbackTopK) =>
-        this.options.keywordFallbackSearch(fallbackQuery, fallbackTopK, {
-          includePaths: options?.includePaths,
-          excludePaths: options?.excludePaths,
-        }),
-    }) as Promise<SearchResult[]>;
+    return runProviderSemanticRuntime(query, topK, options, this.options);
   }
 }

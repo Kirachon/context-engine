@@ -22,6 +22,7 @@ type MockSearchResult = {
 
 type MockServiceClient = {
   getIndexStatus: ReturnType<typeof jest.fn>;
+  getGraphNavigationSnapshot: ReturnType<typeof jest.fn>;
   indexWorkspace: ReturnType<typeof jest.fn>;
   indexWorkspaceInBackground: ReturnType<typeof jest.fn>;
   semanticSearch: ReturnType<typeof jest.fn>;
@@ -52,6 +53,13 @@ function createMockServiceClient(): MockServiceClient {
   ];
 
   return {
+    // This two-file fixture has no graph, even when another suite has
+    // generated graph artifacts in the repository used as the workspace.
+    getGraphNavigationSnapshot: jest.fn(async () => ({
+      payload: null,
+      snapshot: null,
+      fallbackReason: 'graph_missing' as const,
+    })),
     getIndexStatus: jest.fn(() => ({
       workspace: '/tmp/workspace',
       lastIndexed: '2026-04-10T00:00:00.000Z',

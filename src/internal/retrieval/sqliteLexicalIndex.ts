@@ -738,12 +738,6 @@ export function createWorkspaceLexicalSearchIndex(
   ): Promise<SqliteLexicalIndexRefreshStats> => {
     const runApply = async (): Promise<SqliteLexicalIndexRefreshStats> => {
       const db = await ensureDb();
-      const existingFiles = loadExistingFileMap(db);
-      // R3b2: gate incremental add/change events against the canonical R3a
-      // manifest too, so an ineligible path can never be indexed through
-      // this incremental path even when the caller's own upstream
-      // eligibility gate (e.g. a disabled watcher adapter) is bypassed.
-      const canonicalPaths = await resolveCanonicalWorkspacePathSet({ workspacePath });
       const latestByPath = new Map<string, WorkspaceSqliteLexicalIndexChange['type']>();
       for (const change of changes) {
         if (!change || typeof change.path !== 'string') {
@@ -771,6 +765,11 @@ export function createWorkspaceLexicalSearchIndex(
         };
       }
 
+      // Only surviving adds/changes can introduce paths. Deletions need no
+      // workspace walk; mixed batches still resolve membership before any write.
+      const hasUpserts = [...latestByPath.values()].some((type) => type !== 'unlink');
+      const canonicalPaths = hasUpserts ? await resolveCanonicalWorkspacePathSet({ workspacePath }) : null;
+      const existingFiles = loadExistingFileMap(db);
       const indexedAtIso = new Date().toISOString();
       let refreshedFiles = 0;
       let reusedFiles = 0;
