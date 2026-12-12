@@ -2,14 +2,20 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { createRequire } from 'node:module';
-import { afterEach, describe, expect, it } from '@jest/globals';
+import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import { FEATURE_FLAGS } from '../../../src/config/features.js';
 import { hashIndexStateContent } from '../../../src/mcp/indexStateStore.js';
-import {
-  createWorkspaceSqliteLexicalIndex,
-  type WorkspaceSqliteLexicalIndex,
-} from '../../../src/internal/retrieval/sqliteLexicalIndex.js';
-import { RETRIEVAL_DISCOVERY_MANIFEST_DISABLED_ENV_VAR } from '../../../src/internal/retrieval/discoveryAdapter.js';
+import type { WorkspaceSqliteLexicalIndex } from '../../../src/internal/retrieval/sqliteLexicalIndex.js';
+import * as discovery from '../../../src/internal/retrieval/discoveryAdapter.js';
+
+// Count discovery requests even when a warm manifest would hide the filesystem walk.
+const resolvePaths = jest.fn(discovery.resolveCanonicalWorkspacePathSet);
+jest.unstable_mockModule('../../../src/internal/retrieval/discoveryAdapter.js', () => ({
+  ...discovery,
+  resolveCanonicalWorkspacePathSet: resolvePaths,
+}));
+const { createWorkspaceSqliteLexicalIndex } = await import('../../../src/internal/retrieval/sqliteLexicalIndex.js');
+const { RETRIEVAL_DISCOVERY_MANIFEST_DISABLED_ENV_VAR } = discovery;
 
 function createTempWorkspace(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'ctx-lexical-index-'));
@@ -60,6 +66,7 @@ describeSqlite('sqlite lexical index', () => {
   let activeIndex: WorkspaceSqliteLexicalIndex | null = null;
 
   afterEach(() => {
+    resolvePaths.mockClear();
     FEATURE_FLAGS.hash_normalize_eol = false;
     delete process.env[RETRIEVAL_DISCOVERY_MANIFEST_DISABLED_ENV_VAR];
     activeIndex?.clearCache?.();
@@ -395,6 +402,59 @@ describeSqlite('sqlite lexical index', () => {
   });
 
   describe('R3b2: canonical discovery manifest binding', () => {
+    it('skips discovery for empty, rejected and coalesced delete-only batches', async () => {
+      workspacePath = createTempWorkspace();
+      writeWorkspaceFile(workspacePath, 'src/gone.ts', 'export const gone = "needle";');
+      writeWorkspaceFile(workspacePath, 'src/keep.ts', 'export const keep = "needle";');
+      const index = createWorkspaceSqliteLexicalIndex({ workspacePath });
+      activeIndex = index;
+      await index.refresh();
+      resolvePaths.mockClear();
+
+      expect(await index.applyWorkspaceChanges?.([])).toMatchObject({ totalFiles: 2, wroteIndex: false });
+      expect(await index.applyWorkspaceChanges?.([
+        { type: 'add', path: '  ' },
+        { type: 'change', path: '../rejected.ts' },
+      ])).toMatchObject({ totalFiles: 2, wroteIndex: false });
+      const stats = await index.applyWorkspaceChanges?.([
+        { type: 'add', path: 'src\\gone.ts' },
+        { type: 'change', path: 'src/gone.ts' },
+        { type: 'unlink', path: 'src/gone.ts' },
+        { type: 'unlink', path: 'src/unknown.ts' },
+      ]);
+      expect(resolvePaths).not.toHaveBeenCalled();
+      expect(stats).toMatchObject({ removedFiles: 1, refreshedFiles: 0, totalFiles: 1, wroteIndex: true });
+      expect((await index.search('needle', 5)).map((hit) => hit.path)).toEqual(['src/keep.ts']);
+    });
+
+    it('checks canonical membership once for mixed and unlink-then-add batches', async () => {
+      workspacePath = createTempWorkspace();
+      writeWorkspaceFile(workspacePath, 'src/gone.ts', 'export const gone = "needle";');
+      const index = createWorkspaceSqliteLexicalIndex({ workspacePath });
+      activeIndex = index;
+      await index.refresh();
+      resolvePaths.mockClear();
+
+      writeWorkspaceFile(workspacePath, 'vendor/pkg.ts', 'export const vendored = "needle";');
+      writeWorkspaceFile(workspacePath, 'src/keep.ts', 'export const keep = "needle";');
+      const mixed = await index.applyWorkspaceChanges?.([
+        { type: 'unlink', path: 'src/gone.ts' },
+        { type: 'change', path: 'vendor/pkg.ts' },
+        { type: 'change', path: 'src/keep.ts' },
+      ]);
+      expect(resolvePaths).toHaveBeenCalledTimes(1);
+      expect(mixed).toMatchObject({ removedFiles: 1, refreshedFiles: 1, totalFiles: 1 });
+
+      resolvePaths.mockClear();
+      const replaced = await index.applyWorkspaceChanges?.([
+        { type: 'unlink', path: 'vendor/pkg.ts' },
+        { type: 'add', path: 'vendor/pkg.ts' },
+      ]);
+      expect(resolvePaths).toHaveBeenCalledTimes(1);
+      expect(replaced).toMatchObject({ refreshedFiles: 0, totalFiles: 1, wroteIndex: false });
+      expect((await index.search('needle', 5)).map((hit) => hit.path)).toEqual(['src/keep.ts']);
+    });
+
     it('never indexes a path outside the canonical source set via the empty-state fallback walk', async () => {
       workspacePath = createTempWorkspace();
       writeWorkspaceFile(workspacePath, 'src/real.ts', 'export const real = "needle target";');

@@ -1,0 +1,457 @@
+{
+  "codebase_retrieval": {
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": {"type": "string"},
+        "top_k": {"type": "number", "default": 10},
+        "profile": {"type": "string", "enum": ["balanced", "fast", "rich"]},
+        "response_version": {"type": "string", "enum": ["v1", "v2"], "default": "v1"},
+        "compact": {"type": "boolean", "default": false},
+        "include_paths": {"type": "array", "items": {"type": "string"}},
+        "exclude_paths": {"type": "array", "items": {"type": "string"}}
+      },
+      "required": ["query"]
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["file", "reason", "score", "trace"],
+            "properties": {
+              "file": {"type": "string"},
+              "content": {"type": "string"},
+              "preview": {"type": "string"},
+              "score": {"type": "number"},
+              "lines": {"type": "string"},
+              "reason": {"type": "string"},
+              "trace": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["match_type", "source_stage"],
+                "properties": {
+                  "match_type": {"type": "string", "enum": ["dense", "hybrid", "keyword", "lexical", "semantic"]},
+                  "source_stage": {"type": "string", "enum": ["dense", "hybrid", "keyword", "lexical", "semantic"]},
+                  "query_variant": {"type": "string"},
+                  "variant_index": {"type": "number"}
+                }
+              },
+              "provenance": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["graph_status", "neighbor_paths", "seed_symbols", "selection_basis"],
+                "properties": {
+                  "graph_status": {
+                    "type": "string",
+                    "enum": ["degraded", "empty", "ready", "rebuild_required", "stale", "unavailable"]
+                  },
+                  "graph_degraded_reason": {"type": ["null", "string"]},
+                  "seed_symbols": {"type": "array", "items": {"type": "string"}},
+                  "neighbor_paths": {"type": "array", "items": {"type": "string"}},
+                  "selection_basis": {"type": "array", "items": {"type": "string"}}
+                }
+              },
+              "explainability": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["score_breakdown", "selected_because"],
+                "properties": {
+                  "selected_because": {"type": "array", "items": {"type": "string"}},
+                  "score_breakdown": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["base_score", "combined_score", "graph_score"],
+                    "properties": {
+                      "base_score": {"type": "number"},
+                      "graph_score": {"type": "number"},
+                      "combined_score": {"type": "number"},
+                      "semantic_score": {"type": "number"},
+                      "lexical_score": {"type": "number"},
+                      "dense_score": {"type": "number"},
+                      "fused_score": {"type": "number"}
+                    }
+                  },
+                  "graph_signals": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["kind", "value", "weight"],
+                      "properties": {
+                        "kind": {"type": "string"},
+                        "value": {"type": "string"},
+                        "weight": {"type": "number"}
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "metadata": {
+          "type": "object",
+          "additionalProperties": true,
+          "required": [
+            "filteredPathsCount",
+            "filtersApplied",
+            "lastIndexed",
+            "queryTimeMs",
+            "secondPassUsed",
+            "totalResults",
+            "workspace"
+          ],
+          "properties": {
+            "workspace": {"type": "string"},
+            "lastIndexed": {"type": ["null", "string"]},
+            "queryTimeMs": {"type": "number"},
+            "totalResults": {"type": "integer"},
+            "indexStatus": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "status": {"type": "string", "enum": ["error", "idle", "indexing"]},
+                "fileCount": {"type": "integer"},
+                "isStale": {"type": "boolean"},
+                "lastError": {"type": "string"}
+              }
+            },
+            "freshnessWarning": {"type": "string"},
+            "filtersApplied": {"type": "array", "items": {"type": "string"}},
+            "filteredPathsCount": {"type": "integer"},
+            "secondPassUsed": {"type": "boolean"},
+            "responseVersion": {"type": "string", "enum": ["v2"]},
+            "providerResolution": {"type": "string"},
+            "query_mode": {"type": "string", "enum": ["hybrid", "keyword", "semantic"]},
+            "hybrid_components": {"type": "array", "items": {"type": "string", "enum": ["dense", "keyword", "semantic"]}},
+            "quality_guard_state": {"type": "string", "enum": ["disabled", "enabled"]},
+            "fallback_state": {"type": "string", "enum": ["active", "inactive"]},
+            "fallback_reason": {
+              "type": "string",
+              "enum": [
+                "none",
+                "provider_failure",
+                "quality_guard",
+                "rerank_error",
+                "rerank_timeout",
+                "second_pass"
+              ]
+            },
+            "path_filters": {
+              "type": ["null", "object"],
+              "additionalProperties": false,
+              "required": [
+                "filter_reasons",
+                "filter_receipts",
+                "filtered_paths_count",
+                "filters_applied",
+                "second_pass_used"
+              ],
+              "properties": {
+                "filters_applied": {"type": "array", "items": {"type": "string"}},
+                "filter_reasons": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "deprioritize_docs",
+                      "deprioritize_json",
+                      "exclude_artifacts",
+                      "exclude_docs",
+                      "exclude_json",
+                      "other",
+                      "scope_chunk",
+                      "scope_exclude_paths",
+                      "scope_include_paths",
+                      "scope_lexical"
+                    ]
+                  }
+                },
+                "filter_receipts": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["label", "reason"],
+                    "properties": {"reason": {"type": "string"}, "label": {"type": "string"}}
+                  }
+                },
+                "filtered_paths_count": {"type": "integer"},
+                "second_pass_used": {"type": "boolean"}
+              }
+            },
+            "ranking_diagnostics": {"type": "object", "additionalProperties": true}
+          }
+        }
+      },
+      "required": ["metadata", "results"],
+      "additionalProperties": false
+    }
+  },
+  "semantic_search": {
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": {"type": "string"},
+        "top_k": {"type": "number", "default": 10},
+        "mode": {"type": "string", "default": "fast", "enum": ["deep", "fast"]},
+        "profile": {"type": "string", "enum": ["balanced", "fast", "rich"]},
+        "bypass_cache": {"type": "boolean", "default": false},
+        "timeout_ms": {"type": "number", "default": 0},
+        "include_paths": {"type": "array", "items": {"type": "string"}},
+        "exclude_paths": {"type": "array", "items": {"type": "string"}}
+      },
+      "required": ["query"]
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "schema_version": {"type": "integer", "const": 1},
+        "query": {"type": "string"},
+        "result_count": {"type": "integer"},
+        "empty": {"type": "boolean"},
+        "signal_summary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["fallback_state", "hybrid_components", "quality_guard_state", "query_mode"],
+          "properties": {
+            "query_mode": {"type": "string", "enum": ["hybrid", "keyword", "semantic"]},
+            "hybrid_components": {"type": "array", "items": {"type": "string", "enum": ["dense", "keyword", "semantic"]}},
+            "quality_guard_state": {"type": "string", "enum": ["disabled", "enabled"]},
+            "fallback_state": {"type": "string", "enum": ["active", "inactive"]}
+          }
+        },
+        "freshness_warning": {"type": ["null", "string"]},
+        "fallback_diagnostics": {
+          "type": ["null", "object"],
+          "additionalProperties": false,
+          "required": ["filtered_paths_count", "filters_applied", "second_pass_used"],
+          "properties": {
+            "filters_applied": {"type": "array", "items": {"type": "string"}},
+            "filtered_paths_count": {"type": "integer"},
+            "second_pass_used": {"type": "boolean"}
+          }
+        },
+        "ranking_diagnostics": {"type": ["null", "object"], "additionalProperties": true},
+        "file_groups": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "relevance_indicator", "snippets", "top_relevance"],
+            "properties": {
+              "path": {"type": "string"},
+              "top_relevance": {"type": "number"},
+              "relevance_indicator": {"type": "string"},
+              "snippets": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["content", "preview", "trace"],
+                  "properties": {
+                    "lines": {"type": "string"},
+                    "relevance_score": {"type": "number"},
+                    "trace": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["match_type", "source_stage"],
+                      "properties": {
+                        "match_type": {
+                          "type": "string",
+                          "enum": ["dense", "hybrid", "keyword", "lexical", "semantic"]
+                        },
+                        "source_stage": {
+                          "type": "string",
+                          "enum": ["dense", "hybrid", "keyword", "lexical", "semantic"]
+                        },
+                        "query_variant": {"type": "string"},
+                        "variant_index": {"type": "number"}
+                      }
+                    },
+                    "content": {"type": "string"},
+                    "preview": {"type": "string"}
+                  }
+                }
+              }
+            }
+          }
+        },
+        "audit_rows": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["file_path", "match_type"],
+            "properties": {
+              "file_path": {"type": "string"},
+              "score": {"type": "number"},
+              "match_type": {"type": "string"},
+              "retrieved_at": {"type": "string"}
+            }
+          }
+        }
+      },
+      "required": [
+        "audit_rows",
+        "empty",
+        "fallback_diagnostics",
+        "file_groups",
+        "freshness_warning",
+        "query",
+        "ranking_diagnostics",
+        "result_count",
+        "schema_version",
+        "signal_summary"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "symbol_search": {
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {"type": "string"},
+        "top_k": {"type": "number", "default": 10},
+        "bypass_cache": {"type": "boolean", "default": false},
+        "include_paths": {"type": "array", "items": {"type": "string"}},
+        "exclude_paths": {"type": "array", "items": {"type": "string"}}
+      },
+      "required": ["symbol"]
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "schema_version": {"type": "integer", "const": 1},
+        "symbol": {"type": "string"},
+        "top_k": {"type": "integer"},
+        "results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "required": ["content", "path"],
+            "properties": {
+              "path": {"type": "string"},
+              "content": {"type": "string"},
+              "lines": {"type": "string"},
+              "relevanceScore": {"type": "number"},
+              "matchType": {"type": "string"},
+              "retrievedAt": {"type": "string"}
+            }
+          }
+        },
+        "freshness_warning": {"type": ["null", "string"]},
+        "diagnostics": {
+          "type": ["null", "object"],
+          "additionalProperties": true,
+          "required": ["backend", "fallback_reason", "graph_degraded_reason", "graph_status"],
+          "properties": {
+            "backend": {"type": "string"},
+            "graph_status": {"type": "string"},
+            "graph_degraded_reason": {"type": ["null", "string"]},
+            "fallback_reason": {"type": ["null", "string"]}
+          }
+        }
+      },
+      "required": ["diagnostics", "freshness_warning", "results", "schema_version", "symbol", "top_k"],
+      "additionalProperties": false
+    }
+  },
+  "symbol_definition": {
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {"type": "string"},
+        "workspacePath": {"type": "string"},
+        "language_hint": {"type": "string"},
+        "bypass_cache": {"type": "boolean", "default": false},
+        "include_paths": {"type": "array", "items": {"type": "string"}},
+        "exclude_paths": {"type": "array", "items": {"type": "string"}}
+      },
+      "required": ["symbol"]
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "schema_version": {"type": "integer", "const": 1},
+        "symbol": {"type": "string"},
+        "found": {"type": "boolean"},
+        "file": {"type": "string"},
+        "line": {"type": "integer"},
+        "column": {"type": ["integer", "null"]},
+        "kind": {"type": "string"},
+        "score": {"type": "number"},
+        "snippet": {"type": "string"},
+        "diagnostics": {
+          "type": ["null", "object"],
+          "additionalProperties": true,
+          "required": ["backend", "fallback_reason", "graph_degraded_reason", "graph_status"],
+          "properties": {
+            "backend": {"type": "string"},
+            "graph_status": {"type": "string"},
+            "graph_degraded_reason": {"type": ["null", "string"]},
+            "fallback_reason": {"type": ["null", "string"]}
+          }
+        }
+      },
+      "required": ["diagnostics", "found", "schema_version", "symbol"],
+      "additionalProperties": false
+    }
+  },
+  "symbol_references": {
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {"type": "string"},
+        "top_k": {"type": "number", "default": 10},
+        "bypass_cache": {"type": "boolean", "default": false},
+        "include_paths": {"type": "array", "items": {"type": "string"}},
+        "exclude_paths": {"type": "array", "items": {"type": "string"}}
+      },
+      "required": ["symbol"]
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "schema_version": {"type": "integer", "const": 1},
+        "symbol": {"type": "string"},
+        "top_k": {"type": "integer"},
+        "results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "required": ["content", "path"],
+            "properties": {
+              "path": {"type": "string"},
+              "content": {"type": "string"},
+              "lines": {"type": "string"},
+              "relevanceScore": {"type": "number"},
+              "matchType": {"type": "string"},
+              "retrievedAt": {"type": "string"}
+            }
+          }
+        },
+        "freshness_warning": {"type": ["null", "string"]},
+        "diagnostics": {
+          "type": ["null", "object"],
+          "additionalProperties": true,
+          "required": ["backend", "fallback_reason", "graph_degraded_reason", "graph_status"],
+          "properties": {
+            "backend": {"type": "string"},
+            "graph_status": {"type": "string"},
+            "graph_degraded_reason": {"type": ["null", "string"]},
+            "fallback_reason": {"type": ["null", "string"]}
+          }
+        }
+      },
+      "required": ["diagnostics", "freshness_warning", "results", "schema_version", "symbol", "top_k"],
+      "additionalProperties": false
+    }
+  }
+}

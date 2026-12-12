@@ -35,6 +35,16 @@ export interface ServiceClientRetrievalSearchOptions {
   signal?: AbortSignal;
 }
 
+type KeywordFallbackOptions = Pick<
+  ServiceClientRetrievalSearchOptions, 'includePaths' | 'excludePaths' | 'bypassCache' | 'signal'
+>;
+
+/** Offline, unparseable and failed providers must all honor the same search policy. */
+export function keywordFallbackOptions(options: ServiceClientRetrievalSearchOptions = {}): KeywordFallbackOptions {
+  const { includePaths, excludePaths, bypassCache, signal } = options;
+  return { includePaths, excludePaths, bypassCache, signal };
+}
+
 export type ServiceClientRetrievalRuntimeMetadata = RetrievalRuntimeMetadata;
 export type ServiceClientRetrievalArtifactObservability = RetrievalArtifactObservability;
 
@@ -68,7 +78,7 @@ export interface ServiceClientSemanticRuntimeBindings {
   keywordFallbackSearch: (
     query: string,
     topK: number,
-    options?: { includePaths?: string[]; excludePaths?: string[] }
+    options?: KeywordFallbackOptions
   ) => Promise<SearchResult[]>;
 }
 
@@ -182,9 +192,6 @@ export async function runProviderSemanticRuntime(
         signal: runtimeOptions?.signal,
       }),
     keywordFallbackSearch: (fallbackQuery, fallbackTopK) =>
-      bindings.keywordFallbackSearch(fallbackQuery, fallbackTopK, {
-        includePaths: options?.includePaths,
-        excludePaths: options?.excludePaths,
-      }),
+      bindings.keywordFallbackSearch(fallbackQuery, fallbackTopK, keywordFallbackOptions(options)),
   });
 }

@@ -59,6 +59,8 @@ export async function searchWithSemanticRuntime(
   // good docs or setup instructions.
   if (isOperationalDocsQuery(normalizedQuery)) {
     const keywordResults = await resolveFallback();
+    // An abort during this await predates the provider's abort listener.
+    if (options?.signal?.aborted) throw createAbortError('Semantic search runtime aborted.');
     if (keywordResults.length > 0) {
       return keywordResults;
     }

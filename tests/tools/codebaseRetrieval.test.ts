@@ -418,6 +418,18 @@ describe('codebase_retrieval Tool', () => {
     expect(parsed.metadata.secondPassUsed).toBe(false);
   });
 
+  it('does not turn caller cancellation into a provider failure receipt', async () => {
+    const controller = new AbortController();
+    mockServiceClient.semanticSearch.mockImplementation(async () => {
+      await Promise.resolve(); // Cancel after the fanout attached its rejection handler.
+      controller.abort();
+      throw new Error('provider was interrupted');
+    });
+    await expect(handleCodebaseRetrieval({ query: 'stop before receipt' }, mockServiceClient, controller.signal))
+      .rejects.toThrow(/abort|interrupt/i);
+    expect(mockServiceClient.getLastSearchDiagnostics).not.toHaveBeenCalled();
+  });
+
   it('returns a structured empty payload when retrieval backend rejects', async () => {
     mockServiceClient.semanticSearch.mockRejectedValue(
       new Error('Offline mode enforced (CONTEXT_ENGINE_OFFLINE_ONLY=1)')

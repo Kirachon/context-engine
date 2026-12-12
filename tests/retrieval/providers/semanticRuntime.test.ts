@@ -84,6 +84,20 @@ describe('semanticRuntime helpers', () => {
     });
   });
 
+  it('does not start the provider after cancellation during the local docs lookup', async () => {
+    const controller = new AbortController();
+    const searchAndAsk = jest.fn(async () => '[]');
+    const result = searchWithSemanticRuntime('how to install', 3, { signal: controller.signal }, {
+      searchAndAsk,
+      keywordFallbackSearch: async () => {
+        controller.abort();
+        return [];
+      },
+    });
+    await expect(result).rejects.toMatchObject({ name: 'AbortError' });
+    expect(searchAndAsk).not.toHaveBeenCalled();
+  });
+
   it('falls back to keyword search when provider payload is unparseable', async () => {
     const fallbackResults: SearchResult[] = [
       {

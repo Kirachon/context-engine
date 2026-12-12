@@ -536,11 +536,13 @@ export async function handleCodebaseRetrieval(
     rankingDiagnostics = retrieval.rankingDiagnostics
       ? (retrieval.rankingDiagnostics as RankingDiagnostics)
       : undefined;
-  } catch {
+  } catch (error) {
+    if (signal?.aborted) throw error;
     providerFailed = true;
     searchResults = [];
   }
 
+  signal?.throwIfAborted();
   const status = internalIndexStatus(serviceClient);
   // Provider/runtime failures may be swallowed into empty results by lower layers;
   // treat an unhealthy index + empty payload as an explicit provider failure receipt.
