@@ -24,6 +24,9 @@ import { Worker } from 'worker_threads';
 import type { WorkerMessage } from '../worker/messages.js';
 import { featureEnabled } from '../config/features.js';
 import { envInt, envMs } from '../config/env.js';
+import { resetWatchedScope, watchedPolicy, watchedScope } from '../internal/discovery/watchedPolicy.js';
+import { checkPathEligibility } from '../internal/discovery/discoveryManifest.js';
+import type { CompiledIgnoreRules } from '../internal/discovery/ignoreCompiler.js';
 import { incCounter, observeDurationMs, setGauge } from '../metrics/metrics.js';
 import { formatRequestLogPrefix } from '../telemetry/requestContext.js';
 import { assertPathInsideWorkspace, resolveRealPathInsideWorkspace } from '../workspace/pathValidation.js';
@@ -1826,7 +1829,9 @@ export class ContextServiceClient {
     cachedAt: number;
     files: string[];
   } | null = null;
-  private fallbackDiscoverFilesInFlight: Promise<string[]> | null = null;
+  private fallbackDiscoverFilesInFlight: {
+    cacheKey: string; scope?: string; request: Promise<string[]>;
+  } | null = null;
   private keywordFallbackSearchCacheGeneration = 0;
   private keywordFallbackSearchCache: Map<string, CacheEntry<SearchResult[]>> = new Map();
   private keywordFallbackSearchInFlight: Map<string, KeywordFallbackSearchInFlightRequest> = new Map();
@@ -1932,11 +1937,9 @@ export class ContextServiceClient {
 
   private getPathScopeCacheFragment(scope?: PathScopeOptions): string {
     const normalizedScope = this.normalizePathScopeOptions(scope);
-    if (!normalizedScope) {
-      return 'scope=unscoped';
-    }
-
-    return `scope=${serializeNormalizedPathScope(normalizedScope)}`;
+    const key = normalizedScope ? `scope=${serializeNormalizedPathScope(normalizedScope)}` : 'scope=unscoped';
+    const policy = watchedScope(this);
+    return policy ? `${key}:watch=${policy}` : key;
   }
 
   private pathMatchesScope(filePath: string, scope?: PathScopeOptions): boolean {
@@ -1960,6 +1963,8 @@ export class ContextServiceClient {
   }
 
   private getFallbackDiscoverFilesCacheKey(): string {
+    const policy = watchedPolicy(this);
+    if (policy) return JSON.stringify([policy.revision, this.rootsManager?.getAllowedRootsForPolicy() ?? null]);
     if (!this.rootsManager?.isEnforcementActive()) {
       return this.workspacePath;
     }
@@ -1971,13 +1976,15 @@ export class ContextServiceClient {
   private async getCachedFallbackFiles(options?: { bypassCache?: boolean }): Promise<string[]> {
     const bypassCache = options?.bypassCache === true;
     const cacheKey = this.getFallbackDiscoverFilesCacheKey();
+    const scope = watchedScope(this);
     const now = Date.now();
     const cached = this.fallbackDiscoverFilesCache;
     if (
       !bypassCache
-      && this.fallbackDiscoverFilesInFlight
+      && this.fallbackDiscoverFilesInFlight?.cacheKey === cacheKey
+      && this.fallbackDiscoverFilesInFlight.scope === scope
     ) {
-      return this.fallbackDiscoverFilesInFlight;
+      return this.fallbackDiscoverFilesInFlight.request;
     }
     if (
       !bypassCache
@@ -2003,19 +2010,21 @@ export class ContextServiceClient {
 
     const fetchFiles = this.discoverWorkspaceFiles();
     if (!bypassCache) {
-      this.fallbackDiscoverFilesInFlight = fetchFiles;
+      this.fallbackDiscoverFilesInFlight = { cacheKey, scope, request: fetchFiles };
     }
 
     let files: string[];
+    let publish = false;
     try {
       files = await fetchFiles;
     } finally {
-      if (!bypassCache) {
+      if (this.fallbackDiscoverFilesInFlight?.request === fetchFiles) {
         this.fallbackDiscoverFilesInFlight = null;
+        publish = scope === watchedScope(this) && cacheKey === this.getFallbackDiscoverFilesCacheKey();
       }
     }
 
-    if (!bypassCache) {
+    if (publish) {
       const sharedCacheEntry = {
         workspacePath: path.resolve(this.workspacePath),
         cacheKey,
@@ -2032,6 +2041,7 @@ export class ContextServiceClient {
   private async getFallbackSearchFileContent(filePath: string, bypassCache: boolean, signal?: AbortSignal): Promise<string> {
     const workspacePath = path.resolve(this.workspacePath);
     const candidatePath = path.resolve(this.workspacePath, filePath);
+    const scope = watchedScope(this);
 
     if (!bypassCache) {
       const cached = sharedFallbackFileContentCache.get(candidatePath);
@@ -2056,7 +2066,7 @@ export class ContextServiceClient {
     const content = await this.getFile(filePath);
     // A cancelled read can finish after its replacement and see the new
     // file's timestamp while still holding the old bytes.
-    if (!bypassCache && !signal?.aborted) {
+    if (!bypassCache && !signal?.aborted && scope === watchedScope(this)) {
       try {
         const fullPath = this.validateFilePath(filePath);
         const safeFullPath = resolveRealPathInsideWorkspace(this.workspacePath, fullPath);
@@ -2174,6 +2184,7 @@ export class ContextServiceClient {
   }
 
   setRootsManager(rootsManager: RootsManager | null): void {
+    resetWatchedScope(this);
     this.rootsManager = rootsManager;
     clearSharedFallbackFileListCache(this.workspacePath);
     this.fallbackDiscoverFilesCache = null;
@@ -2208,7 +2219,9 @@ export class ContextServiceClient {
     return this.computeAgeIsStale(lastIndexed);
   }
 
-  private discoverFilesSync(dirPath: string, relativeTo: string = this.workspacePath): string[] {
+  private discoverFilesSync(
+    dirPath: string, relativeTo: string = this.workspacePath, rules = watchedPolicy(this)?.rules
+  ): string[] {
     const files: string[] = [];
     try {
       const entries = fs.readdirSync(dirPath, { withFileTypes: true });
@@ -2222,11 +2235,11 @@ export class ContextServiceClient {
         if (entry.isDirectory() && DEFAULT_EXCLUDED_DIRS.has(entry.name)) {
           continue;
         }
-        if (this.shouldIgnorePath(relativePath)) {
+        if (this.shouldIgnorePath(relativePath, entry.isDirectory(), rules)) {
           continue;
         }
         if (entry.isDirectory()) {
-          files.push(...this.discoverFilesSync(fullPath, relativeTo));
+          files.push(...this.discoverFilesSync(fullPath, relativeTo, rules));
         } else if (entry.isFile() && this.shouldIndexFile(entry.name)) {
           files.push(relativePath);
         }
@@ -2238,11 +2251,13 @@ export class ContextServiceClient {
   }
 
   private discoverWorkspaceFilesSync(): string[] {
-    this.loadIgnorePatterns();
+    const rules = watchedPolicy(this)?.rules;
+    if (!rules) this.loadIgnorePatterns();
     const indexingRoots = this.rootsManager?.getIndexingRoots() ?? [this.workspacePath];
     const discovered = new Set<string>();
     for (const indexingRoot of indexingRoots) {
-      for (const filePath of this.discoverFilesSync(indexingRoot, this.workspacePath)) {
+      if (rules && !this.isWatchedRootAllowed(indexingRoot, rules)) continue;
+      for (const filePath of this.discoverFilesSync(indexingRoot, this.workspacePath, rules)) {
         discovered.add(filePath);
       }
     }
@@ -2493,13 +2508,20 @@ export class ContextServiceClient {
    * - Patterns ending with / only match directories
    * - Other patterns match anywhere in the path
    */
-  private shouldIgnorePath(relativePath: string): boolean {
+  private shouldIgnorePath(
+    relativePath: string, directory = false, rules?: CompiledIgnoreRules
+  ): boolean {
     // Normalize path separators
     const normalizedPath = relativePath.replace(/\\/g, '/');
     if (isMemorySuggestionPath(normalizedPath)) {
       return true;
     }
     const fileName = path.basename(normalizedPath);
+    if (rules) {
+      return (directory && rules.isDirectoryNameExcluded(fileName)) ||
+        rules.isHiddenEntryExcluded(fileName) ||
+        rules.matchesIgnoreRule(normalizedPath, directory ? 'directory' : 'file');
+    }
 
     for (const rawPattern of this.ignorePatterns) {
       let pattern = rawPattern;
@@ -2767,9 +2789,10 @@ export class ContextServiceClient {
   /**
    * Recursively discover all indexable files in a directory
    */
-  private async discoverFiles(dirPath: string, relativeTo: string = dirPath): Promise<string[]> {
-    // Load ignore patterns on first call
-    this.loadIgnorePatterns();
+  private async discoverFiles(
+    dirPath: string, relativeTo: string = dirPath, rules?: CompiledIgnoreRules
+  ): Promise<string[]> {
+    if (!rules) this.loadIgnorePatterns();
 
     const debugIndex = process.env.CE_DEBUG_INDEX === 'true';
 
@@ -2796,7 +2819,7 @@ export class ContextServiceClient {
         }
 
         // Check against loaded ignore patterns
-        if (this.shouldIgnorePath(relativePath)) {
+        if (this.shouldIgnorePath(relativePath, entry.isDirectory(), rules)) {
           if (debugIndex) {
             console.error(`Skipping ignored path: ${relativePath}`);
           }
@@ -2804,13 +2827,14 @@ export class ContextServiceClient {
         }
 
         if (entry.isDirectory()) {
-          const subFiles = await this.discoverFiles(fullPath, relativeTo);
+          const subFiles = await this.discoverFiles(fullPath, relativeTo, rules);
           files.push(...subFiles);
         } else if (entry.isFile() && this.shouldIndexFile(entry.name)) {
           files.push(relativePath);
         }
       }
     } catch (error) {
+      if (rules) throw error; // Never publish a partial watched discovery as a complete corpus.
       const fsError = error as NodeJS.ErrnoException;
       if (fsError?.code === 'ENOENT') {
         if (debugIndex) {
@@ -2828,12 +2852,29 @@ export class ContextServiceClient {
     return this.rootsManager?.filterAllowedRelativePaths(paths) ?? paths;
   }
 
-  private async discoverWorkspaceFiles(): Promise<string[]> {
+  // A subroot skips the normal walk of its ancestors. Check those segments
+  // explicitly so a narrowed root cannot re-enable an ignored directory.
+  private isWatchedRootAllowed(root: string, rules: CompiledIgnoreRules): boolean {
+    const relative = path.relative(this.workspacePath, root);
+    if (!relative) return true;
+    if (relative.startsWith('..') || path.isAbsolute(relative)) return false;
+    let dir = '';
+    for (const segment of relative.split(path.sep)) {
+      dir = path.join(dir, segment);
+      if (segment.startsWith('.') || this.shouldIgnorePath(dir, true, rules)) return false;
+      const stat = fs.lstatSync(path.join(this.workspacePath, dir));
+      if (!stat.isDirectory()) return false;
+    }
+    return true;
+  }
+
+  private async discoverWorkspaceFiles(rules = watchedPolicy(this)?.rules): Promise<string[]> {
     const indexingRoots = this.rootsManager?.getIndexingRoots() ?? [this.workspacePath];
     const discovered = new Set<string>();
 
     for (const indexingRoot of indexingRoots) {
-      const files = await this.discoverFiles(indexingRoot, this.workspacePath);
+      if (rules && !this.isWatchedRootAllowed(indexingRoot, rules)) continue;
+      const files = await this.discoverFiles(indexingRoot, this.workspacePath, rules);
       for (const filePath of files) {
         discovered.add(filePath);
       }
@@ -3006,6 +3047,7 @@ export class ContextServiceClient {
    * Clear the search cache
    */
   clearCache(): void {
+    resetWatchedScope(this);
     this.searchCache.clear();
     this.semanticSearchCacheGeneration += 1;
     this.semanticSearchInFlight.clear();
@@ -3698,6 +3740,7 @@ export class ContextServiceClient {
       console.error('[ContextServiceClient] Commit cache feature flag not enabled (set REACTIVE_COMMIT_CACHE=true)');
       return;
     }
+    resetWatchedScope(this);
     this.commitCacheEnabled = true;
     this.currentCommitHash = commitHash;
     console.error(`[ContextServiceClient] Commit cache enabled for ${commitHash.substring(0, 12)}`);
@@ -3710,6 +3753,7 @@ export class ContextServiceClient {
     if (this.commitCacheEnabled) {
       console.error('[ContextServiceClient] Commit cache disabled');
     }
+    resetWatchedScope(this);
     this.commitCacheEnabled = false;
     this.currentCommitHash = null;
   }
@@ -3888,12 +3932,15 @@ export class ContextServiceClient {
     }
   }
 
-  private async indexWorkspaceLocalNativeFallback(): Promise<IndexResult> {
+  private async indexWorkspaceLocalNativeFallback(refreshRules = false): Promise<IndexResult> {
     const startTime = Date.now();
-    this.loadIgnorePatterns();
-    const filePaths = await this.discoverWorkspaceFiles();
+    const policy = watchedPolicy(this);
+    const scope = watchedScope(this);
+    const rules = refreshRules ? policy?.readRules() : policy?.rules;
+    if (!rules) this.loadIgnorePatterns();
+    const filePaths = await this.discoverWorkspaceFiles(rules);
     const indexedAtIso = new Date().toISOString();
-    if (filePaths.length === 0) {
+    if (!rules && filePaths.length === 0) {
       this.updateIndexStatus({
         status: 'error',
         lastError: 'No indexable files found',
@@ -3915,11 +3962,13 @@ export class ContextServiceClient {
     let unchangedSkipped = 0;
     const skipReasons: Partial<Record<IndexSkipReason, number>> = {};
     const fileOutcomes: Partial<Record<IndexFileOutcome, number>> = {};
-    const skipUnchanged = Boolean(store) && featureEnabled('skip_unchanged_indexing');
+    const skipUnchanged = Boolean(store) && (refreshRules || featureEnabled('skip_unchanged_indexing'));
 
     for (const relativePath of filePaths) {
+      if (rules) resolveRealPathInsideWorkspace(this.workspacePath, this.validateFilePath(relativePath));
       const readResult = await this.readFileContentsAsync(relativePath);
       if (readResult.content === null) {
+        if (rules && readResult.outcome === 'read_error') throw new Error('Incomplete watched file read');
         skipped += 1;
         skipReasons[readResult.skipReason] = (skipReasons[readResult.skipReason] ?? 0) + 1;
         fileOutcomes[readResult.outcome] = (fileOutcomes[readResult.outcome] ?? 0) + 1;
@@ -3949,6 +3998,9 @@ export class ContextServiceClient {
       }
     }
 
+    if (policy && (scope !== watchedScope(this) || policy.readRules().ruleFingerprint !== rules?.ruleFingerprint)) {
+      throw new Error('Watcher scope or rule files changed during discovery');
+    }
     if (store) {
       store.save({
         version: typeof prior?.version === 'number' ? prior.version + 1 : 2,
@@ -3957,8 +4009,11 @@ export class ContextServiceClient {
         feature_flags_snapshot: this.getCurrentIndexStateFeatureFlagsSnapshot(),
         generation_fingerprint: computeIndexGenerationFingerprint(nextFiles),
         files: nextFiles,
-      });
+      }, { throwOnError: Boolean(policy) });
     }
+    // No await between the last validation, atomic state replace and the
+    // in-process revision swap. Search continues on the prior rules until here.
+    if (policy && rules) policy.publish(rules);
 
     await finalizeLocalNativeIndexLifecycle({
       indexedAtIso,
@@ -3992,7 +4047,10 @@ export class ContextServiceClient {
 
   private async indexFilesLocalNativeFallback(filePaths: string[]): Promise<IndexResult> {
     const startTime = Date.now();
-    this.loadIgnorePatterns();
+    const policy = watchedPolicy(this);
+    const rules = policy?.rules;
+    const scope = watchedScope(this);
+    if (!rules) this.loadIgnorePatterns();
     const uniquePaths = Array.from(new Set(filePaths));
     const normalizedPaths: string[] = [];
     let skipped = 0;
@@ -4009,7 +4067,11 @@ export class ContextServiceClient {
         fileOutcomes.invalid_path = (fileOutcomes.invalid_path ?? 0) + 1;
         continue;
       }
-      if (this.shouldIgnorePath(relativePath) || !this.shouldIndexFile(relativePath)) {
+      const ignored = rules
+        ? !this.isWatchedRootAllowed(path.dirname(path.join(this.workspacePath, relativePath)), rules) ||
+          !(await checkPathEligibility(this.workspacePath, relativePath, rules)).eligible
+        : this.shouldIgnorePath(relativePath);
+      if (ignored || !this.shouldIndexFile(relativePath)) {
         skipped += 1;
         skipReasons.ignored_or_unsupported = (skipReasons.ignored_or_unsupported ?? 0) + 1;
         fileOutcomes.ignored_or_unsupported = (fileOutcomes.ignored_or_unsupported ?? 0) + 1;
@@ -4039,8 +4101,10 @@ export class ContextServiceClient {
     let indexed = 0;
 
     for (const relativePath of normalizedPaths) {
+      if (rules) resolveRealPathInsideWorkspace(this.workspacePath, this.validateFilePath(relativePath));
       const readResult = await this.readFileContentsAsync(relativePath);
       if (readResult.content === null) {
+        if (rules && readResult.outcome === 'read_error') throw new Error('Incomplete watched file read');
         skipped += 1;
         skipReasons[readResult.skipReason] = (skipReasons[readResult.skipReason] ?? 0) + 1;
         fileOutcomes[readResult.outcome] = (fileOutcomes[readResult.outcome] ?? 0) + 1;
@@ -4060,6 +4124,7 @@ export class ContextServiceClient {
       }
     }
 
+    if (scope !== watchedScope(this)) throw new Error('Watcher scope changed during update');
     if (store && prior) {
       store.save({
         version: typeof prior.version === 'number' ? prior.version + 1 : 2,
@@ -4068,8 +4133,9 @@ export class ContextServiceClient {
         feature_flags_snapshot: this.getCurrentIndexStateFeatureFlagsSnapshot(),
         generation_fingerprint: computeIndexGenerationFingerprint(nextFiles),
         files: nextFiles,
-      });
+      }, { throwOnError: Boolean(policy) });
     }
+    if (policy && rules) policy.publish(rules);
 
     await finalizeLocalNativeIndexLifecycle({
       indexedAtIso,
@@ -4108,7 +4174,8 @@ export class ContextServiceClient {
    * Index the workspace directory via the active retrieval provider.
    */
   async indexWorkspace(): Promise<IndexResult> {
-    return this.retrievalProvider.indexWorkspace();
+    const policy = watchedPolicy(this);
+    return policy ? policy.serialize(() => this.retrievalProvider.indexWorkspace()) : this.retrievalProvider.indexWorkspace();
   }
 
   /**
@@ -4359,7 +4426,9 @@ export class ContextServiceClient {
    * Incrementally index a list of file paths (relative to workspace)
    */
   async indexFiles(filePaths: string[]): Promise<IndexResult> {
-    return this.retrievalProvider.indexFiles(this.filterPathsByClientRoots(filePaths));
+    const write = () => this.retrievalProvider.indexFiles(this.filterPathsByClientRoots(filePaths));
+    const policy = watchedPolicy(this);
+    return policy ? policy.serialize(write) : write();
   }
 
   /**
@@ -4371,6 +4440,20 @@ export class ContextServiceClient {
       return;
     }
 
+    const policy = watchedPolicy(this);
+    if (policy) {
+      return policy.serialize(async () => {
+        if (policy.isRefresh(changes)) {
+          await this.indexWorkspaceLocalNativeFallback(true);
+        } else {
+          await this.applyIncrementalChanges(changes);
+        }
+      });
+    }
+    return this.applyIncrementalChanges(changes);
+  }
+
+  private async applyIncrementalChanges(changes: WorkspaceFileChange[]): Promise<void> {
     const latestByPath = new Map<string, WorkspaceFileChange['type']>();
     for (const change of changes) {
       if (!change || typeof change.path !== 'string') {
@@ -4401,11 +4484,14 @@ export class ContextServiceClient {
     }
 
     if (deletedPaths.length > 0) {
-      await this.pruneDeletedIndexEntries(deletedPaths);
+      const policy = watchedPolicy(this);
+      await this.pruneDeletedIndexEntries(policy ? this.filterPathsByClientRoots(deletedPaths) : deletedPaths);
+      if (policy) policy.publish(policy.rules);
     }
 
     if (upsertPaths.length > 0) {
-      await this.indexFiles(upsertPaths);
+      if (watchedPolicy(this)) await this.retrievalProvider.indexFiles(this.filterPathsByClientRoots(upsertPaths));
+      else await this.indexFiles(upsertPaths);
     }
 
     await this.refreshLexicalSqliteSearchEngine(
@@ -4417,6 +4503,13 @@ export class ContextServiceClient {
    * Clear index state and caches
    */
   async clearIndex(): Promise<void> {
+    const policy = watchedPolicy(this);
+    if (policy) {
+      return policy.serialize(async () => {
+        await this.retrievalProvider.clearIndex();
+        policy.publish(policy.rules);
+      });
+    }
     await this.retrievalProvider.clearIndex();
   }
 
@@ -4541,6 +4634,7 @@ export class ContextServiceClient {
     // Use commit-aware cache key when reactive mode is enabled. maxOutputLength is
     // result-affecting (it truncates/limits returned content) so it MUST be part of
     // the identity here, not just the in-flight dedup key -- see SemanticSearchCacheIdentity.
+    const watchScope = watchedScope(this);
     const memoryCacheKey = this.getCommitAwareCacheKey(
       query,
       topK,
@@ -4648,6 +4742,7 @@ export class ContextServiceClient {
 
           if (
             sharedRequest.generation === this.semanticSearchCacheGeneration &&
+            watchScope === watchedScope(this) &&
             !bypassCache &&
             !providerOptions?.signal?.aborted
           ) {
@@ -5975,6 +6070,7 @@ export class ContextServiceClient {
   ): Promise<SearchResult[]> {
     const bypassCache = options?.bypassCache === true;
     const normalizedScope = this.normalizePathScopeOptions(options);
+    const watchScope = watchedScope(this);
     const cacheKey = this.getKeywordFallbackSearchCacheKey(query, topK, normalizedScope);
     if (!bypassCache) {
       const cached = this.getCachedKeywordFallbackSearch(cacheKey);
@@ -6409,6 +6505,7 @@ export class ContextServiceClient {
           : fileResults;
         if (
           sharedRequest.generation === this.keywordFallbackSearchCacheGeneration &&
+          watchScope === watchedScope(this) &&
           sharedRequest.shouldCache &&
           options?.signal?.aborted !== true
         ) {
@@ -6591,6 +6688,9 @@ export class ContextServiceClient {
           const testPath = resolvedPath + ext;
           if (!existingPaths.has(testPath)) {
             try {
+              const rules = watchedPolicy(this)?.rules;
+              if (rules && (!this.isWatchedRootAllowed(path.dirname(path.join(this.workspacePath, testPath)), rules) ||
+                  !(await checkPathEligibility(this.workspacePath, testPath, rules)).eligible)) continue;
               await this.getFile(testPath);
               relatedFiles.push(testPath);
               break;
@@ -6909,7 +7009,9 @@ export class ContextServiceClient {
     const normalizedScope = this.normalizePathScopeOptions({ includePaths, excludePaths });
     const serializedExternalSources = serializeExternalSourcesForCache(externalSources);
 
+    const watchScope = watchedScope(this);
     const normalizedCacheOptions = {
+      watchScope,
       maxFiles,
       tokenBudget,
       includeRelated,
@@ -7300,7 +7402,7 @@ export class ContextServiceClient {
       },
     };
 
-    if (!bypassCache && persistentCacheKey) {
+    if (!bypassCache && persistentCacheKey && watchScope === watchedScope(this)) {
       this.setPersistentContextBundle(persistentCacheKey, bundle);
     }
     incCounter(
