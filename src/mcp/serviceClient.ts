@@ -700,7 +700,7 @@ export interface SearchDiagnostics {
   second_pass_used: boolean;
 }
 
-export type SymbolNavigationBackend = 'graph' | 'heuristic_fallback';
+export type SymbolNavigationBackend = 'graph' | 'heuristic_fallback' | 'typescript';
 
 export type SymbolNavigationFallbackReason =
   | GraphDegradedReason
@@ -709,6 +709,7 @@ export type SymbolNavigationFallbackReason =
   | 'graph_reference_not_found'
   | 'graph_call_edge_not_found'
   | 'graph_scope_filtered'
+  | 'typescript_position_unresolved'
   | null;
 
 export interface SymbolNavigationDiagnostics {

@@ -224,6 +224,16 @@
         "pull_request"
       ],
       "job_condition": "github.event_name == 'pull_request'"
+    },
+    "typescript-navigation-build": {
+      "workflow": ".github/workflows/typescript-symbol-navigation.yml",
+      "job": "navigation",
+      "step_index": 3,
+      "step_name": null,
+      "entrypoint_script": "build",
+      "events": [
+        "pull_request"
+      ]
     }
   },
   "gates": [
@@ -262,7 +272,8 @@
         { "execution": "review-build", "invocation": "direct" },
         { "execution": "test-compatibility-build", "invocation": "direct" },
         { "execution": "test-quality-build", "invocation": "direct" },
-        { "execution": "test-suite-build", "invocation": "direct" }
+        { "execution": "test-suite-build", "invocation": "direct" },
+        { "execution": "typescript-navigation-build", "invocation": "direct" }
       ],
       "external_enforcement": { "status": "not-verified", "receipt": null }
     },

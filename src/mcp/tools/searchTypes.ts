@@ -5,6 +5,8 @@
 import type { RankingDiagnostics } from '../../internal/handlers/types.js';
 import type { SymbolNavigationDiagnostics } from '../serviceClient.js';
 
+import type { SymbolLocation } from '../tooling/typescriptSymbolNavigation.js';
+
 export type { SymbolNavigationDiagnostics };
 
 export interface SemanticSearchArgs {
@@ -32,6 +34,7 @@ export interface SymbolSearchArgs {
 
 export interface SymbolReferencesArgs {
   symbol: string;
+  location?: SymbolLocation;
   top_k?: number;
   bypass_cache?: boolean;
   include_paths?: string[];
@@ -40,6 +43,7 @@ export interface SymbolReferencesArgs {
 
 export interface SymbolDefinitionArgs {
   symbol: string;
+  location?: SymbolLocation;
   workspacePath?: string;
   language_hint?: string;
   bypass_cache?: boolean;
@@ -62,6 +66,8 @@ export type SymbolRankedResultItem = {
   path: string;
   content: string;
   lines?: string;
+  line?: number;
+  column?: number;
   relevanceScore?: number;
   matchType?: string;
   retrievedAt?: string;

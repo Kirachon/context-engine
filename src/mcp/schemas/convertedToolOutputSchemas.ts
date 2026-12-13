@@ -302,6 +302,8 @@ const symbolSearchResultItemSchema: JsonSchema = {
     path: { type: 'string' },
     content: { type: 'string' },
     lines: { type: 'string' },
+    line: { type: 'integer', minimum: 1 },
+    column: { type: 'integer', minimum: 1 },
     relevanceScore: { type: 'number' },
     matchType: { type: 'string' },
     retrievedAt: { type: 'string' },

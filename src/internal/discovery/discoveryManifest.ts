@@ -109,7 +109,8 @@ async function walkDirectory(
   absoluteDirPath: string,
   relativeDirPath: string,
   ignoreRules: CompiledIgnoreRules,
-  results: Map<string, string>
+  visitFile: (absolutePath: string, relativePath: string) => Promise<void>,
+  onEntry?: () => void
 ): Promise<void> {
   let entries: fs.Dirent[];
   try {
@@ -121,6 +122,7 @@ async function walkDirectory(
   entries.sort((left, right) => left.name.localeCompare(right.name));
 
   for (const entry of entries) {
+    onEntry?.();
     const absoluteEntryPath = path.join(absoluteDirPath, entry.name);
     const relativeEntryPath = relativeDirPath ? `${relativeDirPath}/${entry.name}` : entry.name;
 
@@ -150,7 +152,7 @@ async function walkDirectory(
       if (isDirectorySegmentExcluded(ignoreRules, relativeEntryPath, entry.name)) {
         continue;
       }
-      await walkDirectory(absoluteEntryPath, relativeEntryPath, ignoreRules, results);
+      await walkDirectory(absoluteEntryPath, relativeEntryPath, ignoreRules, visitFile, onEntry);
       continue;
     }
 
@@ -161,11 +163,7 @@ async function walkDirectory(
       if (!isEligibleFileName(entry.name)) {
         continue;
       }
-      const hash = await hashFileContent(absoluteEntryPath);
-      if (hash === null) {
-        continue;
-      }
-      results.set(relativeEntryPath, hash);
+      await visitFile(absoluteEntryPath, relativeEntryPath);
     }
   }
 }
@@ -196,7 +194,10 @@ export async function runFullDiscovery(options: RunDiscoveryOptions): Promise<Di
   const results = new Map<string, string>();
   for (const absoluteRoot of absoluteRoots) {
     const relativeRootPath = normalizeRootLabel(workspacePath, absoluteRoot);
-    await walkDirectory(absoluteRoot, relativeRootPath === '.' ? '' : relativeRootPath, ignoreRules, results);
+    await walkDirectory(absoluteRoot, relativeRootPath === '.' ? '' : relativeRootPath, ignoreRules, async (absolute, relative) => {
+      const hash = await hashFileContent(absolute);
+      if (hash !== null) results.set(relative, hash);
+    });
   }
 
   const files = [...results.entries()]
@@ -206,6 +207,29 @@ export async function runFullDiscovery(options: RunDiscoveryOptions): Promise<Di
   const roots = [...new Set(absoluteRoots.map((root) => normalizeRootLabel(workspacePath, root)))].sort();
 
   return { ignoreRules, roots, files };
+}
+
+/** Visit eligible files without reading content; the caller owns read limits and access checks. */
+export async function visitEligibleWorkspaceFiles(
+  options: RunDiscoveryOptions,
+  visitFile: (absolutePath: string, relativePath: string) => Promise<void>,
+  maxEntries: number
+): Promise<void> {
+  const workspacePath = path.resolve(options.workspacePath);
+  const ignoreRules = compileIgnoreRules({ workspacePath, ...options.ignore });
+  let count = 0;
+  for (const root of resolveIndexingRoots(workspacePath, options.indexingRoots)) {
+    const relative = normalizeRootLabel(workspacePath, root);
+    if (relative === '..' || relative.startsWith('../') || path.isAbsolute(relative)) continue;
+    let ancestor = '';
+    if (relative !== '.' && relative.split('/').some(segment => {
+      ancestor = ancestor ? `${ancestor}/${segment}` : segment;
+      return isDirectorySegmentExcluded(ignoreRules, ancestor, segment);
+    })) continue;
+    await walkDirectory(root, relative === '.' ? '' : relative, ignoreRules, visitFile, () => {
+      if (++count > maxEntries) throw new Error('Discovery entry limit exceeded.');
+    });
+  }
 }
 
 export function buildSchemaFingerprint(): string {
