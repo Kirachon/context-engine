@@ -286,6 +286,17 @@ describe('codebase_retrieval Tool', () => {
     );
   });
 
+  it('does not label keyword-only results as semantic matches', async () => {
+    mockServiceClient.semanticSearch.mockResolvedValue([
+      { path: 'src/offline.ts', content: 'code', relevanceScore: 0.5, matchType: 'keyword' },
+    ]);
+
+    const result = await handleCodebaseRetrieval({ query: 'offline' }, mockServiceClient as any);
+    expect(JSON.parse(toolText(result)).results[0]).toMatchObject({
+      reason: 'Keyword match for: "offline"',
+    });
+  });
+
   it('surfaces additive explainability and provenance receipts when retrieval returns graph-aware metadata', async () => {
     const mockResults: SearchResult[] = [
       {

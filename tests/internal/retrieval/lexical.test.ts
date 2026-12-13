@@ -22,6 +22,32 @@ describe('scoreLexicalCandidates', () => {
     expect(results[0].combinedScore).toBeDefined();
   });
 
+  it('preserves term counts, word boundaries, literal dots, and mixed-case scoring', () => {
+    const query = 'auth.v2 login login';
+    const inputs = [
+      'login login login',
+      'auth.v2 login',
+      'AUTH.V2 AUTH.V2',
+      'authXv2 auth.login',
+      'authXv2',
+      'login',
+      'prelogin',
+    ];
+    const results = scoreLexicalCandidates(
+      inputs.map((content, index) => ({ path: `src/${index}.ts`, content })),
+      { query, queryVariant: query, variantIndex: 0, variantWeight: 1 }
+    );
+
+    // Repeated terms should contribute without carrying counts across tokens;
+    // "prelogin" gets a substring boost but is not a standalone "login" hit.
+    expect(results.map((result) => result.path)).toEqual([
+      'src/1.ts', 'src/2.ts', 'src/0.ts', 'src/5.ts', 'src/3.ts', 'src/6.ts', 'src/4.ts',
+    ]);
+    expect(results[0].lexicalScore).toBe(1);
+    expect(results[2].lexicalScore).toBeCloseTo(0.4973120351811022, 12);
+    expect(results[6].lexicalScore).toBe(0);
+  });
+
   it('returns deterministic metadata for tie-break fields', () => {
     const [result] = scoreLexicalCandidates(
       [{ path: 'src/api/user.ts', content: 'user endpoint', lines: '22-30' }],
