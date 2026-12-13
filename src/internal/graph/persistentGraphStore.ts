@@ -890,6 +890,23 @@ function validatePayload(
     && Array.isArray(payload.call_edges);
 }
 
+// Graph data is a JSON tree of mostly flat records. Copy its containers
+// directly so each reader still gets an isolated snapshot without allocating
+// and reparsing the entire graph as a string on every search.
+function copyGraphData<T>(value: T): T {
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(copyGraphData) as T;
+
+  const copy = { ...value };
+  for (const key in copy) {
+    const field = copy[key];
+    if (field !== null && typeof field === 'object' && Object.hasOwn(copy, key)) {
+      copy[key] = copyGraphData(field);
+    }
+  }
+  return copy;
+}
+
 export function createWorkspacePersistentGraphStore(
   options: WorkspaceGraphStoreOptions
 ): WorkspacePersistentGraphStore {
@@ -1246,7 +1263,7 @@ export function createWorkspacePersistentGraphStore(
     refresh,
     hydrate,
     getSnapshot: () => ({ ...snapshot }),
-    getGraph: () => (payloadCache ? JSON.parse(JSON.stringify(payloadCache)) as GraphPayloadFile : null),
+    getGraph: () => copyGraphData(payloadCache),
     clear,
   };
 }

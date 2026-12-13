@@ -85,6 +85,34 @@ describe('persistentGraphStore', () => {
     expect(stripTimestamp(secondRefresh.metadata)).toEqual(stripTimestamp(firstRefresh.metadata));
   });
 
+  it('isolates graph readers across mutation, reload, refresh and clear', async () => {
+    const workspacePath = createTempWorkspace('ctx-graph-isolation-');
+    const source = path.join(workspacePath, 'main.ts');
+    fs.writeFileSync(source, 'export function alpha() { return 1; }', 'utf8');
+    const store = createStore(workspacePath);
+    await store.refresh();
+
+    const first = store.getGraph()!;
+    const second = store.getGraph()!;
+    expect(first.symbols[0].name).toBe('alpha');
+    first.symbols[0].name = 'changed';
+    first.files.length = 0;
+    expect(second.symbols[0].name).toBe('alpha');
+    expect(second.files).toHaveLength(1);
+    expect(store.getGraph()).toEqual(second);
+
+    const reloaded = createStore(workspacePath);
+    expect((await reloaded.refresh()).loaded_from_disk).toBe(true);
+    expect(reloaded.getGraph()).toEqual(second);
+    fs.writeFileSync(source, 'export function beta() { return 2; }', 'utf8');
+    await reloaded.refresh();
+    expect(reloaded.getGraph()?.symbols[0].name).toBe('beta');
+    expect(second.symbols[0].name).toBe('alpha');
+    await reloaded.clear();
+    expect(reloaded.getGraph()).toBeNull();
+    expect(second.symbols[0].name).toBe('alpha');
+  });
+
   it('rebuilds idempotently on unchanged files', async () => {
     const workspacePath = createTempWorkspace('ctx-graph-idempotent-');
     fs.mkdirSync(path.join(workspacePath, 'src'), { recursive: true });
