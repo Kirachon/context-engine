@@ -2268,7 +2268,8 @@ export class ContextServiceClient {
         }
       }
     } catch {
-      // Best-effort freshness scan; ignore transient FS errors.
+      // A partial list cannot prove that an indexed subtree was deleted.
+      throw new Error('Incomplete workspace directory scan.');
     }
     return files;
   }
@@ -2312,18 +2313,24 @@ export class ContextServiceClient {
       return;
     }
 
-    let indexedState: IndexStateFile;
-    try {
-      indexedState = this.indexStateForActiveProvider(store.loadWithMetadata());
-    } catch {
+    // A failed read cannot establish a new generation or any file deltas.
+    // Keep the last known index, but never certify a partial scan as fresh.
+    const markIncomplete = () => {
+      if (this.indexStatus.currentGenerationFingerprint != null) this.invalidateFallbackCorpusCache();
       this.indexStatus = {
         ...this.indexStatus,
         isStale: true,
-        staleCauses: ageIsStale
-          ? (this.indexStatus.lastIndexed ? ['age', 'generation_changed'] : ['unindexed'])
-          : ['generation_changed'],
+        currentGenerationFingerprint: null,
+        staleCauses: ageIsStale ? (this.indexStatus.lastIndexed ? ['age'] : ['unindexed']) : undefined,
       };
-      return;
+    };
+    let indexedState: IndexStateFile;
+    let eligibleFiles: string[];
+    try {
+      indexedState = this.indexStateForActiveProvider(store.loadWithMetadata());
+      eligibleFiles = this.discoverWorkspaceFilesSync();
+    } catch {
+      return markIncomplete();
     }
 
     const indexedFiles: Record<string, { hash: string }> = {};
@@ -2332,20 +2339,9 @@ export class ContextServiceClient {
       indexedFiles[normalizedPath] = { hash: entry.hash };
     }
     const currentFiles: Record<string, { hash: string }> = {};
-    const eligibleFiles = this.discoverWorkspaceFilesSync();
     for (const relativePath of eligibleFiles) {
       const result = this.readFileContents(relativePath);
-      if (result.outcome === 'read_error') {
-        if (this.indexStatus.currentGenerationFingerprint != null) this.invalidateFallbackCorpusCache();
-        // A missing read is not an intentional exclusion or proof of deletion.
-        this.indexStatus = {
-          ...this.indexStatus,
-          isStale: true,
-          staleCauses: ageIsStale ? ['age', 'generation_changed'] : ['generation_changed'],
-          currentGenerationFingerprint: null,
-        };
-        return;
-      }
+      if (result.outcome === 'read_error') return markIncomplete();
       if (result.content !== null) {
         currentFiles[relativePath.replace(/\\/g, '/')] = { hash: this.hashContent(result.content) };
       }
@@ -2829,7 +2825,7 @@ export class ContextServiceClient {
    * Recursively discover all indexable files in a directory
    */
   private async discoverFiles(
-    dirPath: string, relativeTo: string = dirPath, rules?: CompiledIgnoreRules
+    dirPath: string, relativeTo: string = dirPath, rules?: CompiledIgnoreRules, requireComplete = false
   ): Promise<string[]> {
     if (!rules) this.loadIgnorePatterns();
 
@@ -2866,14 +2862,19 @@ export class ContextServiceClient {
         }
 
         if (entry.isDirectory()) {
-          const subFiles = await this.discoverFiles(fullPath, relativeTo, rules);
+          const subFiles = await this.discoverFiles(fullPath, relativeTo, rules, requireComplete);
           files.push(...subFiles);
         } else if (entry.isFile() && this.shouldIndexFile(entry.name)) {
           files.push(relativePath);
         }
       }
     } catch (error) {
-      if (rules) throw error; // Never publish a partial watched discovery as a complete corpus.
+      // Search can use a reachable subset. A rebuild must not publish it
+      // as a complete corpus, even if a directory vanished mid-walk.
+      if (requireComplete) {
+        throw new Error('Workspace rebuild could not list every directory. The previous index was preserved.');
+      }
+      if (rules) throw error;
       const fsError = error as NodeJS.ErrnoException;
       if (fsError?.code === 'ENOENT') {
         if (debugIndex) {
@@ -2907,13 +2908,15 @@ export class ContextServiceClient {
     return true;
   }
 
-  private async discoverWorkspaceFiles(rules = watchedPolicy(this)?.rules): Promise<string[]> {
+  private async discoverWorkspaceFiles(
+    rules = watchedPolicy(this)?.rules, requireComplete = false
+  ): Promise<string[]> {
     const indexingRoots = this.rootsManager?.getIndexingRoots() ?? [this.workspacePath];
     const discovered = new Set<string>();
 
     for (const indexingRoot of indexingRoots) {
       if (rules && !this.isWatchedRootAllowed(indexingRoot, rules)) continue;
-      const files = await this.discoverFiles(indexingRoot, this.workspacePath, rules);
+      const files = await this.discoverFiles(indexingRoot, this.workspacePath, rules, requireComplete);
       for (const filePath of files) {
         discovered.add(filePath);
       }
@@ -4008,7 +4011,7 @@ export class ContextServiceClient {
     const store = this.getIndexStateStore();
     const expectedRevision = store?.revision();
     const prior = store ? this.indexStateForActiveProvider(store.loadWithMetadata()) : null;
-    const filePaths = await this.discoverWorkspaceFiles(rules);
+    const filePaths = await this.discoverWorkspaceFiles(rules, true);
     checkCancelled();
     const indexedAtIso = new Date().toISOString();
     if (!rules && filePaths.length === 0) {

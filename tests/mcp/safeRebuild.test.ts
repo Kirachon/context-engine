@@ -72,6 +72,70 @@ describe('safe local full rebuild publication', () => {
     expect(pathsOnDisk()).toEqual(['first.ts']);
   });
 
+  it.each([
+    { code: 'EIO', persisted: true },
+    { code: 'ENOENT', persisted: true },
+    { code: 'EIO', persisted: false },
+  ])('does not publish a partial directory walk ($code, store=$persisted)', async ({ code, persisted }) => {
+    FEATURE_FLAGS.index_state_store = persisted;
+    const nested = path.join(root, 'nested');
+    fs.mkdirSync(nested);
+    fs.writeFileSync(path.join(nested, 'second.ts'), 'export const nestedValue = 2;\n');
+    expect((await client.indexWorkspace({ force: true })).indexed).toBe(2);
+    const artifacts = () => fs.readdirSync(root).sort()
+      .filter(name => name.startsWith('.context-engine-') && fs.statSync(path.join(root, name)).isFile())
+      .map(name => [name, fs.readFileSync(path.join(root, name), 'utf8')]);
+    const before = artifacts();
+    const list = fs.promises.readdir;
+    const fault = jest.spyOn(fs.promises, 'readdir').mockImplementation((...args) => {
+      if (args[0] === nested) {
+        return Promise.reject(Object.assign(new Error('temporary listing failure'), { code }));
+      }
+      return Reflect.apply(list, fs.promises, args);
+    });
+    const failed = await client.indexWorkspace({ force: true });
+    expect(failed.errors).toEqual([expect.stringMatching(/could not list every directory/i)]);
+    expect(failed.indexed).toBe(0);
+    expect(artifacts()).toEqual(before);
+    expect(client.getIndexStatus().status).toBe('error');
+    // A search may use the reachable part of a workspace. Only publication
+    // of a new, supposedly complete generation must fail.
+    client.clearCache();
+    const hits = await client.localKeywordSearch('BaselineValue', 5, { bypassCache: true });
+    expect(hits.map(hit => hit.path)).toContain('first.ts');
+    fault.mockRestore();
+    expect(await client.indexWorkspace({ force: true })).toMatchObject({ errors: [], indexed: 2 });
+    expect(client.getIndexStatus().isStale).toBe(false);
+  });
+
+  it('does not classify a failed status scan as an observed deletion', async () => {
+    const nested = path.join(root, 'nested');
+    fs.mkdirSync(nested);
+    fs.writeFileSync(path.join(nested, 'second.ts'), 'export const nestedValue = 2;\n');
+    await client.indexWorkspace();
+    const healthy = client.getIndexStatus();
+    expect(healthy.isStale).toBe(false);
+    const subject = client as any;
+    const walk = subject.discoverFilesSync.bind(client);
+    const fault = jest.spyOn(subject, 'discoverFilesSync').mockImplementation((...args: unknown[]) => {
+      if (args[0] === nested) throw new Error('temporary listing failure');
+      return walk(...args);
+    });
+    const status = client.getIndexStatus();
+    expect(status).toMatchObject({
+      isStale: true, currentGenerationFingerprint: null,
+      indexedGenerationFingerprint: healthy.indexedGenerationFingerprint,
+    });
+    expect(status.staleCauses ?? []).toEqual([]);
+    fault.mockRestore();
+    expect(client.getIndexStatus().isStale).toBe(false);
+    fs.unlinkSync(path.join(nested, 'second.ts'));
+    fs.rmdirSync(nested);
+    expect(client.getIndexStatus().staleCauses).toContain('files_deleted');
+    expect((await client.indexWorkspace({ force: true })).indexed).toBe(1);
+    expect(pathsOnDisk()).toEqual(['first.ts']);
+  });
+
   it('retains the existing state if the replacement cannot be published', async () => {
     fs.writeFileSync(path.join(root, 'new.ts'), 'export const ReplacementValue = true;\n');
     const revision = JsonIndexStateStore.prototype.revision;
