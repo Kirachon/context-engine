@@ -2,6 +2,7 @@ import { describe, expect, it } from '@jest/globals';
 import {
   evaluateIndexFreshness,
   evaluateStartupAutoIndex,
+  getIndexFreshnessWarning,
 } from '../../src/mcp/tooling/indexFreshness.js';
 import type { IndexStatus } from '../../src/mcp/serviceClient.js';
 
@@ -40,6 +41,16 @@ describe('indexFreshness helpers', () => {
     }));
 
     expect(freshness.code).toBe('stale');
+  });
+
+  it('does not present an incomplete freshness check as a confirmed file change', () => {
+    const status = createStatus({ isStale: true, freshnessCheckIncomplete: true });
+    const freshness = evaluateIndexFreshness(status);
+    expect(freshness.code).toBe('stale');
+    expect(freshness.summary).toContain('Could not verify');
+    expect(freshness.guidance[0]).toContain('index_status');
+    expect(getIndexFreshnessWarning(status)).toContain('the check did not finish');
+    expect(getIndexFreshnessWarning(status)).not.toContain('until reindexing succeeds');
   });
 
   it('classifies indexing status correctly', () => {

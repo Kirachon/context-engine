@@ -48,6 +48,18 @@ export function evaluateIndexFreshness(status: IndexStatus): IndexFreshnessInfo 
     };
   }
 
+  if (status.isStale && status.freshnessCheckIncomplete) {
+    return {
+      code: 'stale',
+      severity: 'warning',
+      summary: 'Could not verify whether the saved index is current. The check did not finish.',
+      guidance: [
+        'Check that the workspace and saved index files are readable, then run `index_status` again.',
+        'Rebuild only if a complete check reports changes or the saved index is unusable.',
+      ],
+    };
+  }
+
   if (status.isStale) {
     const causes = status.staleCauses?.filter((cause) => cause !== 'age' && cause !== 'unindexed') ?? [];
     const causeSuffix =
@@ -87,6 +99,10 @@ export function getIndexFreshnessWarning(
   const { prefix = '', subject = 'Results' } = options;
   const reasons: string[] = [];
   const freshness = evaluateIndexFreshness(status);
+
+  if (freshness.code === 'stale' && status.freshnessCheckIncomplete) {
+    return `${prefix}Index freshness warning: the check did not finish. ${subject} may be incomplete or outdated. Check file access and run index_status again.`;
+  }
 
   if (freshness.code === 'error') {
     reasons.push(`index status is error${status.lastError ? ` (${status.lastError})` : ''}`);

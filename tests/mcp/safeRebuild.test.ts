@@ -123,12 +123,13 @@ describe('safe local full rebuild publication', () => {
     });
     const status = client.getIndexStatus();
     expect(status).toMatchObject({
-      isStale: true, currentGenerationFingerprint: null,
+      isStale: true, freshnessCheckIncomplete: true, currentGenerationFingerprint: null,
       indexedGenerationFingerprint: healthy.indexedGenerationFingerprint,
     });
     expect(status.staleCauses ?? []).toEqual([]);
     fault.mockRestore();
     expect(client.getIndexStatus().isStale).toBe(false);
+    expect(client.getIndexStatus().freshnessCheckIncomplete).toBeUndefined();
     fs.unlinkSync(path.join(nested, 'second.ts'));
     fs.rmdirSync(nested);
     expect(client.getIndexStatus().staleCauses).toContain('files_deleted');
