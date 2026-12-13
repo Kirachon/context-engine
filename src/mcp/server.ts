@@ -100,12 +100,12 @@ export class ContextEngineMCPServer {
         ) => Promise<void>;
       }
     ).applyWorkspaceChanges;
-    if (typeof workspaceChangeApi === 'function') {
-      await workspaceChangeApi.call(this.serviceClient, changes);
-      return;
-    }
-
     try {
+      // Both paths are called from the watcher's fire-and-forget timer.
+      if (typeof workspaceChangeApi === 'function') {
+        await workspaceChangeApi.call(this.serviceClient, changes);
+        return;
+      }
       const paths = changes.filter((c) => c.type !== 'unlink').map((c) => c.path);
       if (paths.length === 0) {
         return;
