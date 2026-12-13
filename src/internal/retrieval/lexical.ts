@@ -6,22 +6,6 @@ import {
   tokenizeSearchInput,
 } from './searchHeuristics.js';
 
-function tokenize(input: string): string[] {
-  return input
-    .toLowerCase()
-    .split(/[^a-z0-9_./-]+/g)
-    .map((token) => token.trim())
-    .filter(Boolean);
-}
-
-function termFrequency(text: string, token: string): number {
-  if (!text) return 0;
-  const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const regex = new RegExp(`\\b${escaped}\\b`, 'gi');
-  const matches = text.match(regex);
-  return matches ? matches.length : 0;
-}
-
 function parseLineStart(lines?: string): number {
   if (!lines) return Number.MAX_SAFE_INTEGER;
   const match = lines.match(/(\d+)/);
@@ -60,34 +44,35 @@ export function scoreLexicalCandidates(
 
   const docs = results.map((result) => {
     const body = `${result.path}\n${result.content ?? ''}`.toLowerCase();
-    const length = Math.max(1, tokenize(body).length);
-    return { result, body, length };
+    const length = body.match(/[a-z0-9_./-]+/g)?.length ?? 1;
+    return { result, body, length, tf: 0, bm25: 0 };
   });
   const avgDocLength = docs.reduce((sum, doc) => sum + doc.length, 0) / docs.length;
   const k1 = 1.2;
   const b = 0.75;
 
-  const docFrequency = new Map<string, number>();
+  // Reuse one frequency per document for each token. This keeps the original
+  // token order and needs no document-by-token matrix or second text scan.
   for (const token of tokens) {
-    let count = 0;
+    const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const regex = new RegExp(`\\b${escaped}\\b`, 'gi');
+    let df = 0;
     for (const doc of docs) {
-      if (termFrequency(doc.body, token) > 0) count += 1;
+      doc.tf = doc.body.match(regex)?.length ?? 0;
+      if (doc.tf > 0) df += 1;
     }
-    docFrequency.set(token, count);
+    if (df === 0) continue;
+    const idf = Math.log(1 + (docs.length - df + 0.5) / (df + 0.5));
+    for (const doc of docs) {
+      const tf = doc.tf;
+      if (tf === 0) continue;
+      const tfNorm = (tf * (k1 + 1)) / (tf + k1 * (1 - b + b * (doc.length / avgDocLength)));
+      doc.bm25 += idf * tfNorm;
+    }
   }
 
   const scored = docs.map((doc) => {
-    let score = 0;
-    for (const token of tokens) {
-      const tf = termFrequency(doc.body, token);
-      if (tf <= 0) continue;
-
-      const df = docFrequency.get(token) ?? 0;
-      const idf = Math.log(1 + (docs.length - df + 0.5) / (df + 0.5));
-      const tfNorm = (tf * (k1 + 1)) / (tf + k1 * (1 - b + b * (doc.length / avgDocLength)));
-      score += idf * tfNorm;
-    }
-
+    let score = doc.bm25;
     const lowerPath = doc.result.path.toLowerCase();
     const pathHits = tokens.reduce((hits, token) => (lowerPath.includes(token) ? hits + 1 : hits), 0);
     score += pathHits * 0.12;
