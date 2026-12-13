@@ -2335,6 +2335,7 @@ export class ContextServiceClient {
     for (const relativePath of eligibleFiles) {
       const result = this.readFileContents(relativePath);
       if (result.outcome === 'read_error') {
+        if (this.indexStatus.currentGenerationFingerprint != null) this.invalidateFallbackCorpusCache();
         // A missing read is not an intentional exclusion or proof of deletion.
         this.indexStatus = {
           ...this.indexStatus,
@@ -2359,6 +2360,9 @@ export class ContextServiceClient {
       currentFiles,
     });
 
+    if (assessment.currentGenerationFingerprint !== this.indexStatus.currentGenerationFingerprint) {
+      this.invalidateFallbackCorpusCache();
+    }
     this.indexStatus = {
       ...this.indexStatus,
       isStale: assessment.isStale,
@@ -2982,7 +2986,7 @@ export class ContextServiceClient {
   }
 
   private async readFileContentsAsync(
-    relativePath: string, mode: 'index' | 'freshness' = 'index', signal?: AbortSignal
+    relativePath: string, signal?: AbortSignal
   ): Promise<FileReadResult> {
     try {
       throwIfAborted(signal);
@@ -3020,16 +3024,14 @@ export class ContextServiceClient {
         result = this.classifySmallFile(content);
       }
 
-      if (mode === 'index') {
-        if (result.outcome === 'metadata_only') {
-          console.error(`Indexing large file as metadata-only: ${relativePath} (${(stats.size / 1024 / 1024).toFixed(2)}MB)`);
-        } else if (result.outcome === 'binary_skip') {
-          console.error(`Skipping ${stats.size > MAX_FILE_SIZE ? 'large ' : ''}binary file: ${relativePath}`);
-        }
+      if (result.outcome === 'metadata_only') {
+        console.error(`Indexing large file as metadata-only: ${relativePath} (${(stats.size / 1024 / 1024).toFixed(2)}MB)`);
+      } else if (result.outcome === 'binary_skip') {
+        console.error(`Skipping ${stats.size > MAX_FILE_SIZE ? 'large ' : ''}binary file: ${relativePath}`);
       }
       return result;
     } catch (error) {
-      if (mode === 'freshness') throw error;
+      if (signal?.aborted || isAbortError(error)) throw error;
       console.error(`Error reading file ${relativePath}:`, error);
       return { content: null, outcome: 'read_error', skipReason: 'read_error' };
     }
@@ -3071,6 +3073,16 @@ export class ContextServiceClient {
     });
   }
 
+  /** Drop fallback results once status observes a different source generation. */
+  private invalidateFallbackCorpusCache(): void {
+    this.keywordFallbackSearchCacheGeneration += 1;
+    this.keywordFallbackSearchCache.clear();
+    this.keywordFallbackSearchInFlight.clear();
+    clearSharedFallbackFileListCache(this.workspacePath);
+    clearSharedFallbackFileContentCache(this.workspacePath);
+    this.fallbackDiscoverFilesCache = null;
+    this.fallbackDiscoverFilesInFlight = null;
+  }
   /**
    * Clear the search cache
    */
@@ -4005,7 +4017,7 @@ export class ContextServiceClient {
     for (const relativePath of filePaths) {
       checkCancelled();
       if (rules) resolveRealPathInsideWorkspace(this.workspacePath, this.validateFilePath(relativePath));
-      const readResult = await this.readFileContentsAsync(relativePath, 'index', options?.signal);
+      const readResult = await this.readFileContentsAsync(relativePath, options?.signal);
       checkCancelled();
       if (readResult.content === null) {
         if (readResult.outcome === 'read_error') {
