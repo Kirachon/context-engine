@@ -67,6 +67,7 @@ import {
   JsonIndexStateStore,
   type IndexStateFile,
   type IndexStateLoadMetadata,
+  type IndexStateLoadResult,
   publishIndexFile,
 } from './indexStateStore.js';
 import { isMemorySuggestionPath, MEMORY_SUGGESTIONS_DIR, MemorySuggestionStore } from './memorySuggestionStore.js';
@@ -2141,8 +2142,7 @@ export class ContextServiceClient {
     return JSON.stringify(snapshotRetrievalV2FeatureFlags());
   }
 
-  private loadIndexStateForActiveProvider(store: JsonIndexStateStore): IndexStateFile {
-    const loaded = store.loadWithMetadata();
+  private indexStateForActiveProvider(loaded: IndexStateLoadResult): IndexStateFile {
     this.warnIndexStateLoadMetadata(loaded.metadata);
 
     if (typeof loaded.metadata.unsupported_schema_version === 'number') {
@@ -2313,7 +2313,7 @@ export class ContextServiceClient {
 
     let indexedState: IndexStateFile;
     try {
-      indexedState = this.loadIndexStateForActiveProvider(store);
+      indexedState = this.indexStateForActiveProvider(store.loadWithMetadata());
     } catch {
       this.indexStatus = {
         ...this.indexStatus,
@@ -2666,7 +2666,7 @@ export class ContextServiceClient {
     if (!this.indexStatus.fileCount) {
       try {
         const store = new JsonIndexStateStore(this.workspacePath);
-        const known = Object.keys(this.loadIndexStateForActiveProvider(store).files).length;
+        const known = Object.keys(this.indexStateForActiveProvider(store.loadWithMetadata()).files).length;
         if (known > 0) {
           nextStatus.fileCount = known;
         }
@@ -3992,7 +3992,7 @@ export class ContextServiceClient {
     if (!rules) this.loadIgnorePatterns();
     const store = this.getIndexStateStore();
     const expectedRevision = store?.revision();
-    const prior = store ? this.loadIndexStateForActiveProvider(store) : null;
+    const prior = store ? this.indexStateForActiveProvider(store.loadWithMetadata()) : null;
     const filePaths = await this.discoverWorkspaceFiles(rules);
     checkCancelled();
     const indexedAtIso = new Date().toISOString();
@@ -4103,12 +4103,14 @@ export class ContextServiceClient {
     };
   }
 
-  private async indexFilesLocalNativeFallback(filePaths: string[]): Promise<IndexResult> {
+  private async indexFilesLocalNativeFallback(
+    filePaths: string[], deletedPaths: string[] = []
+  ): Promise<IndexResult> {
     const startTime = Date.now();
     const policy = watchedPolicy(this);
     const rules = policy?.rules;
     const scope = watchedScope(this);
-    if (!rules) this.loadIgnorePatterns();
+    if (!rules && filePaths.length) this.loadIgnorePatterns();
     const uniquePaths = Array.from(new Set(filePaths));
     const normalizedPaths: string[] = [];
     let skipped = 0;
@@ -4138,7 +4140,7 @@ export class ContextServiceClient {
       normalizedPaths.push(relativePath);
     }
 
-    if (normalizedPaths.length === 0) {
+    if (normalizedPaths.length === 0 && deletedPaths.length === 0) {
       this.updateIndexStatus({
         status: 'error',
         lastError: 'No indexable file changes provided',
@@ -4154,15 +4156,36 @@ export class ContextServiceClient {
 
     const indexedAtIso = new Date().toISOString();
     const store = this.getIndexStateStore();
-    const prior = store ? this.loadIndexStateForActiveProvider(store) : null;
+    const snapshot = store?.loadWithMetadata({ forUpdate: true });
+    const prior = snapshot ? this.indexStateForActiveProvider(snapshot) : null;
     const nextFiles: Record<string, { hash: string; indexed_at: string }> = prior ? { ...prior.files } : {};
+    // The watcher has already normalized and coalesced these paths. Stage
+    // deletions in the same snapshot as edits, never as an earlier commit.
+    let removed = 0;
+    for (const filePath of deletedPaths) {
+      if (Object.prototype.hasOwnProperty.call(nextFiles, filePath)) {
+        delete nextFiles[filePath];
+        removed += 1;
+      }
+    }
+    if (!normalizedPaths.length && !removed) {
+      // No persisted match (including marker-only mode). Disk-backed search
+      // still needs to forget the deleted path.
+      this.clearCache();
+      if (policy && rules) policy.publish(rules);
+      return { indexed: 0, skipped, errors: [], duration: Date.now() - startTime };
+    }
     let indexed = 0;
 
     for (const relativePath of normalizedPaths) {
       if (rules) resolveRealPathInsideWorkspace(this.workspacePath, this.validateFilePath(relativePath));
       const readResult = await this.readFileContentsAsync(relativePath);
       if (readResult.content === null) {
-        if (rules && readResult.outcome === 'read_error') throw new Error('Incomplete watched file read');
+        // Only unlink events prove deletion. A transient read error must not
+        // turn an incomplete batch into the next published snapshot.
+        if (readResult.outcome === 'read_error') {
+          throw new Error('Incremental update could not read every changed file. Retry indexing.');
+        }
         skipped += 1;
         skipReasons[readResult.skipReason] = (skipReasons[readResult.skipReason] ?? 0) + 1;
         fileOutcomes[readResult.outcome] = (fileOutcomes[readResult.outcome] ?? 0) + 1;
@@ -4182,8 +4205,11 @@ export class ContextServiceClient {
       }
     }
 
-    if (scope !== watchedScope(this)) throw new Error('Watcher scope changed during update');
-    if (store && prior) {
+    const checkScope = () => {
+      if (scope !== watchedScope(this)) throw new Error('Watcher scope changed during update');
+    };
+    checkScope();
+    if (store && prior && snapshot) {
       store.save({
         version: typeof prior.version === 'number' ? prior.version + 1 : 2,
         provider_id: this.retrievalProviderId,
@@ -4191,22 +4217,25 @@ export class ContextServiceClient {
         feature_flags_snapshot: this.getCurrentIndexStateFeatureFlagsSnapshot(),
         generation_fingerprint: computeIndexGenerationFingerprint(nextFiles),
         files: nextFiles,
-      }, { throwOnError: Boolean(policy) });
+      }, { throwOnError: true, expectedRevision: snapshot.revision ?? null });
+    } else {
+      this.writeLocalNativeStateMarker(indexedAtIso, checkScope);
     }
     if (policy && rules) policy.publish(rules);
 
+    const updated = indexed > 0 || removed > 0;
     await finalizeLocalNativeIndexLifecycle({
       indexedAtIso,
       fileCount: store ? Object.keys(nextFiles).length : Math.max(this.indexStatus.fileCount, indexed),
-      status: indexed > 0 ? 'idle' : 'error',
-      lastError: indexed > 0 ? undefined : 'No indexable file changes provided',
-      writeStateMarker: (nextIndexedAtIso) => this.writeLocalNativeStateMarker(nextIndexedAtIso),
+      status: updated ? 'idle' : 'error',
+      lastError: updated ? undefined : 'No indexable file changes provided',
+      writeStateMarker: (nextIndexedAtIso) => { if (store) this.writeLocalNativeStateMarker(nextIndexedAtIso); },
       writeFingerprint: () => this.writeIndexFingerprintFile(crypto.randomUUID()),
       updateIndexStatus: (partial) => this.updateIndexStatus(partial),
       clearCache: () => this.clearCache(),
       refreshGraphStore: (graphOptions) => this.refreshGraphStore(graphOptions),
       graphIndexedFiles: store ? nextFiles : undefined,
-      shouldRefreshGraph: indexed > 0,
+      shouldRefreshGraph: updated,
     });
 
     const skipReasonTotal = Object.values(skipReasons).reduce((sum, count) => sum + (count ?? 0), 0);
@@ -4215,7 +4244,7 @@ export class ContextServiceClient {
     return {
       indexed,
       skipped,
-      errors: indexed > 0 ? [] : ['No indexable file changes provided'],
+      errors: updated ? [] : ['No indexable file changes provided'],
       duration: Date.now() - startTime,
       skipReasons: Object.keys(skipReasons).length > 0 ? skipReasons : undefined,
       skipReasonTotal: skipReasonTotal > 0 ? skipReasonTotal : undefined,
@@ -4509,7 +4538,9 @@ export class ContextServiceClient {
   async indexFiles(filePaths: string[]): Promise<IndexResult> {
     const write = () => this.retrievalProvider.indexFiles(this.filterPathsByClientRoots(filePaths));
     const policy = watchedPolicy(this);
-    return policy ? policy.serialize(write) : write();
+    // The watcher policy has its own writer queue. Ordinary local updates
+    // also need to wait for this client's previous batch to finish.
+    return policy ? policy.serialize(write) : this.enqueueIndexing(write);
   }
 
   /**
@@ -4522,16 +4553,21 @@ export class ContextServiceClient {
     }
 
     const policy = watchedPolicy(this);
-    if (policy) {
-      return policy.serialize(async () => {
-        if (policy.isRefresh(changes)) {
-          await this.indexWorkspaceLocalNativeFallback(true);
-        } else {
-          await this.applyIncrementalChanges(changes);
-        }
-      });
-    }
-    return this.applyIncrementalChanges(changes);
+    const write = async () => {
+      if (policy?.isRefresh(changes)) {
+        await this.indexWorkspaceLocalNativeFallback(true);
+        return;
+      }
+      try {
+        await this.applyIncrementalChanges(changes);
+      } catch (error) {
+        // The previous snapshot is still valid for recovery, but files on
+        // disk have changed. Do not serve cached hits for a deleted file.
+        this.clearCache();
+        throw error;
+      }
+    };
+    return policy ? policy.serialize(write) : this.enqueueIndexing(write);
   }
 
   private async applyIncrementalChanges(changes: WorkspaceFileChange[]): Promise<void> {
@@ -4564,15 +4600,15 @@ export class ContextServiceClient {
       }
     }
 
-    if (deletedPaths.length > 0) {
-      const policy = watchedPolicy(this);
-      await this.pruneDeletedIndexEntries(policy ? this.filterPathsByClientRoots(deletedPaths) : deletedPaths);
-      if (policy) policy.publish(policy.rules);
-    }
-
-    if (upsertPaths.length > 0) {
-      if (watchedPolicy(this)) await this.retrievalProvider.indexFiles(this.filterPathsByClientRoots(upsertPaths));
-      else await this.indexFiles(upsertPaths);
+    // This whole watcher batch is already serialized. Avoid re-entering
+    // indexFiles' queue, and publish local mixed batches only once.
+    const upserts = this.filterPathsByClientRoots(upsertPaths);
+    const deletions = watchedPolicy(this) ? this.filterPathsByClientRoots(deletedPaths) : deletedPaths;
+    if (deletions.length && this.isLocalNativeRetrievalProvider()) {
+      await this.indexFilesLocalNativeFallback(upserts, deletions);
+    } else {
+      if (deletions.length) this.clearCache();
+      if (upsertPaths.length) await this.retrievalProvider.indexFiles(upserts);
     }
 
     await this.refreshLexicalSqliteSearchEngine(
@@ -4591,71 +4627,7 @@ export class ContextServiceClient {
         policy.publish(policy.rules);
       });
     }
-    await this.retrievalProvider.clearIndex();
-  }
-
-  private async pruneDeletedIndexEntries(filePaths: string[]): Promise<number> {
-    const normalizedPaths = Array.from(
-      new Set(
-        filePaths
-          .map((filePath) => this.normalizeWorkspaceChangePath(filePath))
-          .filter((value): value is string => Boolean(value))
-      )
-    );
-    if (normalizedPaths.length === 0) {
-      return 0;
-    }
-
-    // Search reads files from disk at query time, so cache invalidation is always safe
-    // even when index-state storage is disabled.
-    this.clearCache();
-
-    if (!this.isLocalNativeRetrievalProvider()) {
-      return 0;
-    }
-
-    const store = this.getIndexStateStore();
-    if (!store) {
-      return 0;
-    }
-
-    const prior = this.loadIndexStateForActiveProvider(store);
-    const nextFiles = { ...prior.files };
-    let removed = 0;
-    for (const filePath of normalizedPaths) {
-      if (Object.prototype.hasOwnProperty.call(nextFiles, filePath)) {
-        delete nextFiles[filePath];
-        removed += 1;
-      }
-    }
-
-    if (removed === 0) {
-      return 0;
-    }
-
-    const updatedAtIso = new Date().toISOString();
-    store.save({
-      version: typeof prior.version === 'number' ? prior.version + 1 : 2,
-      provider_id: this.retrievalProviderId,
-      updated_at: updatedAtIso,
-      feature_flags_snapshot: this.getCurrentIndexStateFeatureFlagsSnapshot(),
-      generation_fingerprint: computeIndexGenerationFingerprint(nextFiles),
-      files: nextFiles,
-    });
-    await finalizeLocalNativeIndexLifecycle({
-      indexedAtIso: updatedAtIso,
-      fileCount: Object.keys(nextFiles).length,
-      status: 'idle',
-      lastError: undefined,
-      writeStateMarker: (nextIndexedAtIso) => this.writeLocalNativeStateMarker(nextIndexedAtIso),
-      writeFingerprint: () => this.writeIndexFingerprintFile(crypto.randomUUID()),
-      updateIndexStatus: (partial) => this.updateIndexStatus(partial),
-      clearCache: () => this.clearCache(),
-      refreshGraphStore: (graphOptions) => this.refreshGraphStore(graphOptions),
-      graphIndexedFiles: nextFiles,
-    });
-
-    return removed;
+    await this.enqueueIndexing(() => this.retrievalProvider.clearIndex());
   }
 
   private async clearIndexWithProviderRuntime(options?: { localNative?: boolean }): Promise<void> {
