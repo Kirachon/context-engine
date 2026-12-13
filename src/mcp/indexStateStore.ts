@@ -54,6 +54,8 @@ export interface IndexStateLoadMetadata {
 export interface IndexStateLoadResult {
   state: IndexStateFile;
   metadata: IndexStateLoadMetadata;
+  /** Digest of the exact bytes read for a guarded incremental update. */
+  revision?: string | null;
 }
 
 type IndexStateSaveInput = Omit<
@@ -128,10 +130,11 @@ export class JsonIndexStateStore {
     return this.loadWithMetadata().state;
   }
 
-  loadWithMetadata(): IndexStateLoadResult {
+  loadWithMetadata(options?: { forUpdate?: boolean }): IndexStateLoadResult {
     const p = this.getReadablePath();
     if (!fs.existsSync(p)) {
       return {
+        ...(options?.forUpdate ? { revision: null } : {}),
         state: this.getDefaultState(),
         metadata: { warnings: [] },
       };
@@ -139,7 +142,12 @@ export class JsonIndexStateStore {
     try {
       const raw = fs.readFileSync(p, 'utf-8');
       const parsed = JSON.parse(raw) as Partial<IndexStateFile>;
+      // Reuse this read: a separate digest read could describe a different snapshot.
+      const guard = options?.forUpdate
+        ? { revision: crypto.createHash('sha256').update(raw).digest('hex') }
+        : {};
       if (!parsed || typeof parsed !== 'object') {
+        if (options?.forUpdate) throw new Error('Invalid index state');
         return {
           state: this.getDefaultState(),
           metadata: { warnings: [] },
@@ -149,6 +157,7 @@ export class JsonIndexStateStore {
         typeof parsed.schema_version === 'number' ? parsed.schema_version : LEGACY_SCHEMA_VERSION;
       if (parsedSchemaVersion > DEFAULT_SCHEMA_VERSION) {
         return {
+          ...guard,
           state: this.getDefaultState(),
           metadata: {
             warnings: [
@@ -158,8 +167,12 @@ export class JsonIndexStateStore {
           },
         };
       }
+      if (options?.forUpdate && (!parsed.files || typeof parsed.files !== 'object' || Array.isArray(parsed.files))) {
+        throw new Error('Invalid index state files');
+      }
       const files = (parsed.files && typeof parsed.files === 'object') ? (parsed.files as any) : {};
       return {
+        ...guard,
         state: {
           version: typeof parsed.version === 'number' ? parsed.version : DEFAULT_INDEX_STATE_VERSION,
           schema_version: parsedSchemaVersion,
@@ -185,6 +198,9 @@ export class JsonIndexStateStore {
         metadata: { warnings: [] },
       };
     } catch {
+      if (options?.forUpdate) {
+        throw new Error('Cannot read the existing index state. Retry or run a full rebuild.');
+      }
       return {
         state: this.getDefaultState(),
         metadata: { warnings: [] },

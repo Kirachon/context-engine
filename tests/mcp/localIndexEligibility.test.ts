@@ -91,6 +91,32 @@ describe('local index eligibility boundaries', () => {
     expect((await search()).map(hit => hit.path)).toEqual(['artifacts/report.ts']);
   });
 
+  it('preserves anchored, nested and basename ignore rules across scans and clear', async () => {
+    const write = (name: string) => {
+      fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
+      fs.writeFileSync(path.join(root, name), 'export const ignoreTest = 1;');
+    };
+    const indexed = () => Object.keys(new JsonIndexStateStore(root).load().files)
+      .map(file => file.replace(/\\/g, '/')).filter(file => file.endsWith('.ts')).sort();
+    const ignorePath = path.join(root, '.gitignore');
+    fs.writeFileSync(ignorePath, '/*.root.ts\n*.omit.ts\nprivate/x?.ts\n**/temp/*.ts\n');
+    for (const file of ['a.root.ts', 'src/a.root.ts', 'src/a.omit.ts', 'src/private/x1.ts',
+      'src/temp/t.ts', 'src/item.generated.ts', 'src/keep.ts']) write(file);
+
+    expect((await client.indexWorkspace()).errors).toEqual([]);
+    expect(indexed()).toEqual(['src/a.root.ts', 'src/keep.ts']);
+    write('src/b.omit.ts');
+    expect(client.getIndexStatus().isStale).toBe(false);
+    write('src/b.root.ts');
+    expect(client.getIndexStatus().staleCauses).toContain('files_added');
+
+    await client.clearIndex();
+    fs.writeFileSync(ignorePath, '*.root.ts\nprivate/x?.ts\n**/temp/*.ts\n');
+    expect((await client.indexWorkspace()).errors).toEqual([]);
+    expect(indexed()).toEqual(['src/a.omit.ts', 'src/b.omit.ts', 'src/keep.ts']);
+    expect(client.getIndexStatus().isStale).toBe(false);
+  });
+
   it('does not certify a fresh generation on an incomplete sync read', async () => {
     fs.writeFileSync(path.join(root, 'keep.ts'), 'const keep = 1;');
     await client.indexWorkspace();

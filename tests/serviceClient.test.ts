@@ -636,19 +636,16 @@ describe('ContextServiceClient', () => {
         .spyOn(refreshClient as any, 'getLexicalSqliteSearchEngine')
         .mockReturnValue(lexicalEngine);
       const indexFilesSpy = jest
-        .spyOn(refreshClient as any, 'indexFiles')
+        .spyOn(refreshClient as any, 'indexFilesLocalNativeFallback')
         .mockResolvedValue({ indexed: 1, skipped: 0, errors: [], duration: 1 });
-      const pruneSpy = jest
-        .spyOn(refreshClient as any, 'pruneDeletedIndexEntries')
-        .mockResolvedValue(1);
 
       await refreshClient.applyWorkspaceChanges([
         { type: 'change', path: 'src/alpha.ts' },
         { type: 'unlink', path: 'src/beta.ts' },
       ]);
 
-      expect(pruneSpy).toHaveBeenCalledWith(['src/beta.ts']);
-      expect(indexFilesSpy).toHaveBeenCalledWith(['src/alpha.ts']);
+      expect(indexFilesSpy).toHaveBeenCalledTimes(1);
+      expect(indexFilesSpy).toHaveBeenCalledWith(['src/alpha.ts'], ['src/beta.ts']);
       expect(getLexicalEngineSpy).toHaveBeenCalledTimes(1);
       expect(lexicalEngine.applyWorkspaceChanges).toHaveBeenCalledTimes(1);
       const lexicalCalls = (lexicalEngine.applyWorkspaceChanges as jest.Mock).mock.calls;
@@ -659,7 +656,6 @@ describe('ContextServiceClient', () => {
 
       getLexicalEngineSpy.mockRestore();
       indexFilesSpy.mockRestore();
-      pruneSpy.mockRestore();
       fs.rmSync(tempDir, { recursive: true, force: true });
     });
 
@@ -686,7 +682,7 @@ describe('ContextServiceClient', () => {
         .spyOn(refreshClient as any, 'getLexicalSqliteSearchEngine')
         .mockReturnValue(lexicalEngine);
       const indexFilesSpy = jest
-        .spyOn(refreshClient as any, 'indexFiles')
+        .spyOn((refreshClient as any).retrievalProvider, 'indexFiles')
         .mockResolvedValue({ indexed: 1, skipped: 0, errors: [], duration: 1 });
 
       await refreshClient.applyWorkspaceChanges([
@@ -4585,7 +4581,7 @@ describe('ContextServiceClient', () => {
       }
     });
 
-    it('should prune deletes and keep incremental indexFiles path for mixed workspace changes', async () => {
+    it('should publish one incremental snapshot for mixed workspace changes', async () => {
       process.env.CE_RETRIEVAL_PROVIDER = 'local_native';
       FEATURE_FLAGS.index_state_store = true;
       const featureFlagsSnapshot = JSON.stringify(snapshotRetrievalV2FeatureFlags());
@@ -4616,7 +4612,7 @@ describe('ContextServiceClient', () => {
 
       const localClient = new ContextServiceClient(tempDir);
       const indexWorkspaceSpy = jest.spyOn(localClient, 'indexWorkspace');
-      const indexFilesSpy = jest.spyOn(localClient, 'indexFiles');
+      const indexFilesSpy = jest.spyOn(localClient as any, 'indexFilesLocalNativeFallback');
 
       await localClient.applyWorkspaceChanges([
         { type: 'unlink', path: 'deleted.ts' },
@@ -4626,12 +4622,15 @@ describe('ContextServiceClient', () => {
       const parsedState = JSON.parse(
         fs.readFileSync(path.join(tempDir, '.context-engine-index-state.json'), 'utf-8')
       ) as {
+        version: number;
         files: Record<string, { hash: string; indexed_at: string }>;
       };
 
       expect(indexWorkspaceSpy).not.toHaveBeenCalled();
       expect(indexFilesSpy).toHaveBeenCalledTimes(1);
-      expect(indexFilesSpy).toHaveBeenCalledWith(['changed.ts']);
+      expect(indexFilesSpy).toHaveBeenCalledWith(['changed.ts'], ['deleted.ts']);
+      expect(parsedState.version).toBe(8);
+      expect(parsedState.files['keep.ts'].hash).toBe('e'.repeat(64));
       expect(parsedState.files['deleted.ts']).toBeUndefined();
       expect(parsedState.files['changed.ts']).toBeDefined();
       expect(parsedState.files['changed.ts'].hash).not.toBe('c'.repeat(64));
