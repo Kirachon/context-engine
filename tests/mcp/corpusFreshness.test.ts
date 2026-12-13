@@ -125,7 +125,7 @@ describe('corpusFreshness (R4)', () => {
       const client = new ContextServiceClient(tempDir);
       const result = await client.indexWorkspace();
       expect(result.errors).toEqual([]);
-      const indexedFiles = Object.keys(new JsonIndexStateStore(tempDir).load().files);
+      const indexedFiles = Object.keys(new JsonIndexStateStore(tempDir).load().files).map(file => file.replace(/\\/g, '/'));
       expect(indexedFiles.filter((file) => file.startsWith('packages/')))
         .toEqual(['packages/web/src/index.ts']);
       expect(client.getIndexStatus().isStale).toBe(false);

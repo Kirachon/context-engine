@@ -270,25 +270,24 @@ export async function executeIndexingTask(
   taskManager.markTaskRunning(taskId);
   taskManager.updateTaskProgress(taskId, {
     current: 0,
-    message: options.reindex ? 'Clearing existing index state' : 'Starting workspace indexing',
+    message: options.reindex ? 'Preparing workspace reindex' : 'Starting workspace indexing',
   });
 
   try {
-    if (options.force || options.reindex) {
-      await serviceClient.clearIndex();
-      if (taskManager.isTaskCancelled(taskId)) {
-        return taskManager.getTask(taskId);
-      }
-    }
-
     taskManager.updateTaskProgress(taskId, {
       current: 0,
       message: 'Scanning and indexing files',
     });
 
-    const result = await serviceClient.indexWorkspace();
+    const result = await serviceClient.indexWorkspace({
+      force: options.force === true || options.reindex === true,
+      isCancelled: () => taskManager.isTaskCancelled(taskId),
+    });
     if (taskManager.isTaskCancelled(taskId)) {
       return taskManager.getTask(taskId);
+    }
+    if (result.errors.length) {
+      return taskManager.markTaskFailed(taskId, result.errors[0]);
     }
 
     return taskManager.markTaskCompleted(taskId, result, buildIndexingProgress(result));

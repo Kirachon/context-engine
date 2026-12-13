@@ -25,7 +25,8 @@ export interface ClearIndexArgs {
 
 export async function handleReindexWorkspace(
   args: ReindexWorkspaceArgs,
-  serviceClient: ContextServiceClient
+  serviceClient: ContextServiceClient,
+  signal?: AbortSignal
 ): Promise<string> {
   const { background = false, task = false } = args;
 
@@ -51,8 +52,7 @@ export async function handleReindexWorkspace(
 
   const startTime = Date.now();
 
-  await serviceClient.clearIndex();
-  const result = await serviceClient.indexWorkspace();
+  const result = await serviceClient.indexWorkspace({ force: true, signal });
   const status = serviceClient.getIndexStatus();
   const freshness = evaluateIndexFreshness(status);
 
@@ -60,8 +60,9 @@ export async function handleReindexWorkspace(
 
   return JSON.stringify(
     {
-      success: true,
-      message: 'Workspace reindexed successfully',
+      success: result.errors.length === 0,
+      message: result.errors.length === 0 ? 'Workspace reindexed successfully'
+        : 'Workspace reindex failed; no replacement index was published.',
       elapsed_ms: elapsed,
       indexed: result.indexed,
       skipped: result.skipped,
@@ -105,7 +106,7 @@ export async function handleClearIndex(
 
 export const reindexWorkspaceTool = {
   name: 'reindex_workspace',
-  description: 'Clear current index state and rebuild it from scratch.',
+  description: 'Rebuild the workspace index without clearing the previous index first.',
   inputSchema: {
     type: 'object',
     properties: {

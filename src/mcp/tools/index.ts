@@ -33,7 +33,8 @@ export type { IndexFreshnessInfo };
  */
 export async function handleIndexWorkspace(
   args: IndexWorkspaceArgs,
-  serviceClient: ContextServiceClient
+  serviceClient: ContextServiceClient,
+  signal?: AbortSignal
 ): Promise<string> {
   const { force = false, background = false, task = false } = args;
   
@@ -69,18 +70,17 @@ export async function handleIndexWorkspace(
       }, null, 2);
     }
 
-    if (force) {
-      console.error('[index_workspace] Force enabled: clearing existing index state first...');
-      await serviceClient.clearIndex();
-    }
-
-    const result = await serviceClient.indexWorkspace();
+    const result = await (force || signal
+      ? serviceClient.indexWorkspace({ force, signal })
+      : serviceClient.indexWorkspace());
     
     const elapsed = Date.now() - startTime;
     
     return JSON.stringify({
-      success: true,
-      message: `Workspace indexed successfully in ${elapsed}ms`,
+      success: result.errors.length === 0,
+      message: result.errors.length === 0
+        ? `Workspace indexed successfully in ${elapsed}ms`
+        : 'Workspace indexing failed; no replacement index was published.',
       elapsed_ms: elapsed,
       indexed: result.indexed,
       skipped: result.skipped,

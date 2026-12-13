@@ -67,6 +67,7 @@ import {
   JsonIndexStateStore,
   type IndexStateFile,
   type IndexStateLoadMetadata,
+  publishIndexFile,
 } from './indexStateStore.js';
 import { isMemorySuggestionPath, MEMORY_SUGGESTIONS_DIR, MemorySuggestionStore } from './memorySuggestionStore.js';
 import { filterDefaultMemories } from './memoryQuarantine.js';
@@ -165,6 +166,12 @@ export interface IndexStatus {
    */
   components?: HealthComponents;
   composite?: CompositeHealth;
+}
+
+export interface WorkspaceIndexOptions {
+  force?: boolean;
+  signal?: AbortSignal;
+  isCancelled?: () => boolean;
 }
 
 export interface IndexResult {
@@ -806,6 +813,19 @@ export interface WorkspaceFileChange {
 
 /** Maximum file size to read (1MB per best practices - larger files typically are generated/data) */
 const MAX_FILE_SIZE = 1 * 1024 * 1024;
+const LARGE_FILE_PROBE_BYTES = 8192;
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  if (signal.reason !== undefined) throw signal.reason;
+  const error = new Error('The operation was aborted.');
+  error.name = 'AbortError';
+  throw error;
+}
+
+function isAbortError(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && (error as { name?: unknown }).name === 'AbortError';
+}
 
 /** Special files to index by exact name (no extension-based matching) */
 const INDEXABLE_FILES_BY_NAME = new Set([
@@ -2038,7 +2058,7 @@ export class ContextServiceClient {
     return files;
   }
 
-  private async getFallbackSearchFileContent(filePath: string, bypassCache: boolean, signal?: AbortSignal): Promise<string> {
+  private async getFallbackSearchFileContent(filePath: string, bypassCache: boolean, signal?: AbortSignal): Promise<string | null> {
     const workspacePath = path.resolve(this.workspacePath);
     const candidatePath = path.resolve(this.workspacePath, filePath);
     const scope = watchedScope(this);
@@ -2063,7 +2083,9 @@ export class ContextServiceClient {
       }
     }
 
-    const content = await this.getFile(filePath);
+    // getFile enforces the size limit. Only full text may be ranked or cached.
+    const { content } = this.classifySmallFile(await this.getFile(filePath));
+    if (content === null) return null;
     // A cancelled read can finish after its replacement and see the new
     // file's timestamp while still holding the old bytes.
     if (!bypassCache && !signal?.aborted && scope === watchedScope(this)) {
@@ -2264,19 +2286,6 @@ export class ContextServiceClient {
     return this.filterPathsByClientRoots([...discovered]);
   }
 
-  private hashWorkspaceFileSync(relativePath: string): string | null {
-    try {
-      const absolutePath = path.join(this.workspacePath, relativePath);
-      if (!fs.existsSync(absolutePath) || !fs.statSync(absolutePath).isFile()) {
-        return null;
-      }
-      const contents = fs.readFileSync(absolutePath, 'utf-8');
-      return this.hashContent(contents);
-    } catch {
-      return null;
-    }
-  }
-
   /**
    * R4 — compare index-state generation/content against the live eligible corpus
    * without relying on mtimes or lastIndexed age alone.
@@ -2322,10 +2331,22 @@ export class ContextServiceClient {
       indexedFiles[normalizedPath] = { hash: entry.hash };
     }
     const currentFiles: Record<string, { hash: string }> = {};
-    for (const relativePath of this.discoverWorkspaceFilesSync()) {
-      const hash = this.hashWorkspaceFileSync(relativePath);
-      if (hash) {
-        currentFiles[relativePath.replace(/\\/g, '/')] = { hash };
+    const eligibleFiles = this.discoverWorkspaceFilesSync();
+    for (const relativePath of eligibleFiles) {
+      const result = this.readFileContents(relativePath);
+      if (result.outcome === 'read_error') {
+        if (this.indexStatus.currentGenerationFingerprint != null) this.invalidateFallbackCorpusCache();
+        // A missing read is not an intentional exclusion or proof of deletion.
+        this.indexStatus = {
+          ...this.indexStatus,
+          isStale: true,
+          staleCauses: ageIsStale ? ['age', 'generation_changed'] : ['generation_changed'],
+          currentGenerationFingerprint: null,
+        };
+        return;
+      }
+      if (result.content !== null) {
+        currentFiles[relativePath.replace(/\\/g, '/')] = { hash: this.hashContent(result.content) };
       }
     }
 
@@ -2339,6 +2360,9 @@ export class ContextServiceClient {
       currentFiles,
     });
 
+    if (assessment.currentGenerationFingerprint !== this.indexStatus.currentGenerationFingerprint) {
+      this.invalidateFallbackCorpusCache();
+    }
     this.indexStatus = {
       ...this.indexStatus,
       isStale: assessment.isStale,
@@ -2925,83 +2949,89 @@ export class ContextServiceClient {
     ].join('\n');
   }
 
-  /**
-   * Read file contents with size limit check
-   */
+  // An empty string is indexed text; null means the file contributes no hash.
+  private classifySmallFile(content: string): FileReadResult {
+    return this.isBinaryContent(content)
+      ? { content: null, outcome: 'binary_skip', skipReason: 'binary_file' }
+      : { content, outcome: 'full_content' };
+  }
+
+  private classifyLargeFile(relativePath: string, stats: fs.Stats, probe: Buffer): FileReadResult {
+    return this.isLikelyBinaryBuffer(probe)
+      ? { content: null, outcome: 'binary_skip', skipReason: 'binary_file' }
+      : { content: this.buildLargeFileMetadataSummary(relativePath, stats.size, stats.mtimeMs), outcome: 'metadata_only' };
+  }
+
+  /** Synchronous status must hash the same representation as the index writer. */
   private readFileContents(relativePath: string): FileReadResult {
     try {
       const fullPath = path.join(this.workspacePath, relativePath);
       const stats = fs.statSync(fullPath);
-
-      if (stats.size > MAX_FILE_SIZE) {
-        const fd = fs.openSync(fullPath, 'r');
-        try {
-          const probeBuffer = Buffer.alloc(Math.min(8192, stats.size));
-          const bytesRead = fs.readSync(fd, probeBuffer, 0, probeBuffer.length, 0);
-          if (this.isLikelyBinaryBuffer(probeBuffer.subarray(0, bytesRead))) {
-            console.error(`Skipping large binary file: ${relativePath}`);
-            return { content: null, outcome: 'binary_skip', skipReason: 'binary_file' };
-          }
-        } finally {
-          fs.closeSync(fd);
-        }
-
-        console.error(`Indexing large file as metadata-only: ${relativePath} (${(stats.size / 1024 / 1024).toFixed(2)}MB)`);
-        return {
-          content: this.buildLargeFileMetadataSummary(relativePath, stats.size, stats.mtimeMs),
-          outcome: 'metadata_only',
-        };
+      if (!stats.isFile()) return { content: null, outcome: 'read_error', skipReason: 'read_error' };
+      if (stats.size <= MAX_FILE_SIZE) {
+        return this.classifySmallFile(fs.readFileSync(fullPath, 'utf-8'));
       }
 
-      const content = fs.readFileSync(fullPath, 'utf-8');
-
-      // Check for binary content
-      if (this.isBinaryContent(content)) {
-        console.error(`Skipping binary file: ${relativePath}`);
-        return { content: null, outcome: 'binary_skip', skipReason: 'binary_file' };
+      const fd = fs.openSync(fullPath, 'r');
+      try {
+        const probe = Buffer.alloc(LARGE_FILE_PROBE_BYTES);
+        const bytesRead = fs.readSync(fd, probe, 0, probe.length, 0);
+        return this.classifyLargeFile(relativePath, stats, probe.subarray(0, bytesRead));
+      } finally {
+        fs.closeSync(fd);
       }
-
-      return { content, outcome: 'full_content' };
-    } catch (error) {
-      console.error(`Error reading file ${relativePath}:`, error);
+    } catch {
       return { content: null, outcome: 'read_error', skipReason: 'read_error' };
     }
   }
 
-  private async readFileContentsAsync(relativePath: string): Promise<FileReadResult> {
+  private async readFileContentsAsync(
+    relativePath: string, signal?: AbortSignal
+  ): Promise<FileReadResult> {
     try {
+      throwIfAborted(signal);
       const fullPath = path.join(this.workspacePath, relativePath);
       const stats = await fs.promises.stat(fullPath);
+      throwIfAborted(signal);
+      if (!stats.isFile()) throw new Error(`Indexable path is not a regular file: ${relativePath}`);
 
+      let result: FileReadResult;
       if (stats.size > MAX_FILE_SIZE) {
         const handle = await fs.promises.open(fullPath, 'r');
-        try {
-          const probeBuffer = Buffer.alloc(Math.min(8192, stats.size));
-          const { bytesRead } = await handle.read(probeBuffer, 0, probeBuffer.length, 0);
-          if (this.isLikelyBinaryBuffer(probeBuffer.subarray(0, bytesRead))) {
-            console.error(`Skipping large binary file: ${relativePath}`);
-            return { content: null, outcome: 'binary_skip', skipReason: 'binary_file' };
-          }
-        } finally {
-          await handle.close();
-        }
-
-        console.error(`Indexing large file as metadata-only: ${relativePath} (${(stats.size / 1024 / 1024).toFixed(2)}MB)`);
-        return {
-          content: this.buildLargeFileMetadataSummary(relativePath, stats.size, stats.mtimeMs),
-          outcome: 'metadata_only',
+        let closePromise: Promise<void> | undefined;
+        const closeHandle = (): Promise<void> => {
+          closePromise ??= handle.close();
+          return closePromise;
         };
+        const closeOnAbort = (): void => {
+          void closeHandle().catch(() => undefined);
+        };
+        signal?.addEventListener('abort', closeOnAbort, { once: true });
+        try {
+          throwIfAborted(signal);
+          const probe = Buffer.alloc(LARGE_FILE_PROBE_BYTES);
+          const { bytesRead } = await handle.read(probe, 0, probe.length, 0);
+          throwIfAborted(signal);
+          result = this.classifyLargeFile(relativePath, stats, probe.subarray(0, bytesRead));
+        } finally {
+          signal?.removeEventListener('abort', closeOnAbort);
+          await closeHandle();
+        }
+        throwIfAborted(signal);
+      } else {
+        const content = await fs.promises.readFile(fullPath, { encoding: 'utf-8', signal });
+        throwIfAborted(signal);
+        result = this.classifySmallFile(content);
       }
 
-      const content = await fs.promises.readFile(fullPath, 'utf-8');
-
-      if (this.isBinaryContent(content)) {
-        console.error(`Skipping binary file: ${relativePath}`);
-        return { content: null, outcome: 'binary_skip', skipReason: 'binary_file' };
+      if (result.outcome === 'metadata_only') {
+        console.error(`Indexing large file as metadata-only: ${relativePath} (${(stats.size / 1024 / 1024).toFixed(2)}MB)`);
+      } else if (result.outcome === 'binary_skip') {
+        console.error(`Skipping ${stats.size > MAX_FILE_SIZE ? 'large ' : ''}binary file: ${relativePath}`);
       }
-
-      return { content, outcome: 'full_content' };
+      return result;
     } catch (error) {
+      if (signal?.aborted || isAbortError(error)) throw error;
       console.error(`Error reading file ${relativePath}:`, error);
       return { content: null, outcome: 'read_error', skipReason: 'read_error' };
     }
@@ -3043,6 +3073,16 @@ export class ContextServiceClient {
     });
   }
 
+  /** Drop fallback results once status observes a different source generation. */
+  private invalidateFallbackCorpusCache(): void {
+    this.keywordFallbackSearchCacheGeneration += 1;
+    this.keywordFallbackSearchCache.clear();
+    this.keywordFallbackSearchInFlight.clear();
+    clearSharedFallbackFileListCache(this.workspacePath);
+    clearSharedFallbackFileContentCache(this.workspacePath);
+    this.fallbackDiscoverFilesCache = null;
+    this.fallbackDiscoverFilesInFlight = null;
+  }
   /**
    * Clear the search cache
    */
@@ -3918,7 +3958,7 @@ export class ContextServiceClient {
     return normalized;
   }
 
-  private writeLocalNativeStateMarker(indexedAtIso: string): void {
+  private writeLocalNativeStateMarker(indexedAtIso: string, beforePublish?: () => void): void {
     const stateFilePath = this.getStateFilePath();
     const payload = {
       version: 1,
@@ -3926,26 +3966,38 @@ export class ContextServiceClient {
       indexedAt: indexedAtIso,
     };
     try {
-      fs.writeFileSync(stateFilePath, JSON.stringify(payload), 'utf-8');
-    } catch {
-      // Best-effort; index status can still be derived from in-memory metadata.
+      publishIndexFile(stateFilePath, JSON.stringify(payload), beforePublish);
+    } catch (error) {
+      if (beforePublish) throw error;
+      // Auxiliary marker only when a committed state store exists.
     }
   }
 
-  private async indexWorkspaceLocalNativeFallback(refreshRules = false): Promise<IndexResult> {
+  private async indexWorkspaceLocalNativeFallback(
+    refreshRules = false, options?: WorkspaceIndexOptions
+  ): Promise<IndexResult> {
     const startTime = Date.now();
+    const checkCancelled = () => {
+      throwIfAborted(options?.signal);
+      if (options?.isCancelled?.()) {
+        const error = new Error('Workspace indexing was cancelled.');
+        error.name = 'AbortError';
+        throw error;
+      }
+    };
+    checkCancelled();
     const policy = watchedPolicy(this);
     const scope = watchedScope(this);
     const rules = refreshRules ? policy?.readRules() : policy?.rules;
     if (!rules) this.loadIgnorePatterns();
+    const store = this.getIndexStateStore();
+    const expectedRevision = store?.revision();
+    const prior = store ? this.loadIndexStateForActiveProvider(store) : null;
     const filePaths = await this.discoverWorkspaceFiles(rules);
+    checkCancelled();
     const indexedAtIso = new Date().toISOString();
     if (!rules && filePaths.length === 0) {
-      this.updateIndexStatus({
-        status: 'error',
-        lastError: 'No indexable files found',
-        fileCount: 0,
-      });
+      // An empty/unconfigured discovery is not a replacement for the last index.
       return {
         indexed: 0,
         skipped: 0,
@@ -3954,21 +4006,23 @@ export class ContextServiceClient {
       };
     }
 
-    const store = this.getIndexStateStore();
-    const prior = store ? this.loadIndexStateForActiveProvider(store) : null;
     const nextFiles: Record<string, { hash: string; indexed_at: string }> = {};
     let indexed = 0;
     let skipped = 0;
     let unchangedSkipped = 0;
     const skipReasons: Partial<Record<IndexSkipReason, number>> = {};
     const fileOutcomes: Partial<Record<IndexFileOutcome, number>> = {};
-    const skipUnchanged = Boolean(store) && (refreshRules || featureEnabled('skip_unchanged_indexing'));
+    const skipUnchanged = !options?.force && Boolean(store) && (refreshRules || featureEnabled('skip_unchanged_indexing'));
 
     for (const relativePath of filePaths) {
+      checkCancelled();
       if (rules) resolveRealPathInsideWorkspace(this.workspacePath, this.validateFilePath(relativePath));
-      const readResult = await this.readFileContentsAsync(relativePath);
+      const readResult = await this.readFileContentsAsync(relativePath, options?.signal);
+      checkCancelled();
       if (readResult.content === null) {
-        if (rules && readResult.outcome === 'read_error') throw new Error('Incomplete watched file read');
+        if (readResult.outcome === 'read_error') {
+          throw new Error('Workspace rebuild could not read every eligible file. The previous index was preserved.');
+        }
         skipped += 1;
         skipReasons[readResult.skipReason] = (skipReasons[readResult.skipReason] ?? 0) + 1;
         fileOutcomes[readResult.outcome] = (fileOutcomes[readResult.outcome] ?? 0) + 1;
@@ -3998,6 +4052,7 @@ export class ContextServiceClient {
       }
     }
 
+    checkCancelled();
     if (policy && (scope !== watchedScope(this) || policy.readRules().ruleFingerprint !== rules?.ruleFingerprint)) {
       throw new Error('Watcher scope or rule files changed during discovery');
     }
@@ -4009,7 +4064,10 @@ export class ContextServiceClient {
         feature_flags_snapshot: this.getCurrentIndexStateFeatureFlagsSnapshot(),
         generation_fingerprint: computeIndexGenerationFingerprint(nextFiles),
         files: nextFiles,
-      }, { throwOnError: Boolean(policy) });
+      }, { throwOnError: true, expectedRevision, beforePublish: checkCancelled });
+    } else {
+      // Without a JSON state store, the marker is the primary artifact.
+      this.writeLocalNativeStateMarker(indexedAtIso, checkCancelled);
     }
     // No await between the last validation, atomic state replace and the
     // in-process revision swap. Search continues on the prior rules until here.
@@ -4020,7 +4078,7 @@ export class ContextServiceClient {
       fileCount: store ? Object.keys(nextFiles).length : filePaths.length - skipped,
       status: 'idle',
       lastError: undefined,
-      writeStateMarker: (nextIndexedAtIso) => this.writeLocalNativeStateMarker(nextIndexedAtIso),
+      writeStateMarker: (nextIndexedAtIso) => { if (store) this.writeLocalNativeStateMarker(nextIndexedAtIso); },
       writeFingerprint: () => this.writeIndexFingerprintFile(crypto.randomUUID()),
       updateIndexStatus: (partial) => this.updateIndexStatus(partial),
       clearCache: () => this.clearCache(),
@@ -4173,9 +4231,32 @@ export class ContextServiceClient {
   /**
    * Index the workspace directory via the active retrieval provider.
    */
-  async indexWorkspace(): Promise<IndexResult> {
+  async indexWorkspace(options?: WorkspaceIndexOptions): Promise<IndexResult> {
+    const run = async () => {
+      const started = Date.now();
+      this.hydrateIndexStatusFromDisk();
+      const before = this.indexStatus;
+      this.updateIndexStatus({ status: 'indexing' });
+      try {
+        const result = await (options && this.isLocalNativeRetrievalProvider()
+          ? this.indexWorkspaceLocalNativeFallback(false, options)
+          : this.retrievalProvider.indexWorkspace());
+        if (result.errors.length > 0) {
+          this.updateIndexStatus({ status: 'error', lastError: result.errors[0] });
+        }
+        return result;
+      } catch (error) {
+        if (options?.signal?.aborted || options?.isCancelled?.() || isAbortError(error)) {
+          this.indexStatus = before;
+          throw error;
+        }
+        const lastError = error instanceof Error ? error.message : String(error);
+        this.updateIndexStatus({ status: 'error', lastError });
+        return { indexed: 0, skipped: 0, errors: [lastError], duration: Date.now() - started };
+      }
+    };
     const policy = watchedPolicy(this);
-    return policy ? policy.serialize(() => this.retrievalProvider.indexWorkspace()) : this.retrievalProvider.indexWorkspace();
+    return policy ? policy.serialize(run) : run();
   }
 
   /**
@@ -6353,6 +6434,7 @@ export class ContextServiceClient {
         ): Promise<(SearchResult & { __score: number }) | null> => {
           try {
             const content = await this.getFallbackSearchFileContent(candidate.filePath, bypassCache, options?.signal);
+            if (content === null) return null;
             const lowerContent = content.toLowerCase();
             let matchIndex = lowerContent.indexOf(normalizedQuery);
             if (matchIndex === -1) {
