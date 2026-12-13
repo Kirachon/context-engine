@@ -203,6 +203,12 @@ export interface StartupAutoIndexResult {
   summary: string;
 }
 
+// Native discovery and watcher events must address the same index entry.
+// A backslash is an ordinary filename character on POSIX.
+function indexPathKey(relativePath: string): string {
+  return path.sep === '\\' ? relativePath.replace(/\\/g, '/') : relativePath;
+}
+
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -2160,6 +2166,21 @@ export class ContextServiceClient {
         typeof loaded.state.feature_flags_snapshot !== 'string'
         || loaded.state.feature_flags_snapshot === this.getCurrentIndexStateFeatureFlagsSnapshot();
       if (workspaceMatches && featureFlagsMatch) {
+        if (path.sep === '\\') {
+          // Previous builds could store both separators after a watched
+          // edit. Migrate this fresh read only; never write from a status call.
+          const files = loaded.state.files;
+          for (const source of Object.keys(files)) {
+            const key = indexPathKey(source);
+            if (key === source) continue;
+            const canonical = files[key];
+            // Prefer the canonical form for equal or ambiguous timestamps.
+            if (!canonical || Date.parse(files[source]?.indexed_at) > Date.parse(canonical.indexed_at)) {
+              files[key] = files[source];
+            }
+            delete files[source];
+          }
+        }
         return loaded.state;
       }
 
@@ -2250,7 +2271,7 @@ export class ContextServiceClient {
       const entries = fs.readdirSync(dirPath, { withFileTypes: true });
       for (const entry of entries) {
         const fullPath = path.join(dirPath, entry.name);
-        const relativePath = path.relative(relativeTo, fullPath).replace(/\\/g, '/');
+        const relativePath = indexPathKey(path.relative(relativeTo, fullPath));
 
         if (entry.name.startsWith('.') && !INDEXABLE_FILES_BY_NAME.has(entry.name)) {
           continue;
@@ -2333,17 +2354,13 @@ export class ContextServiceClient {
       return markIncomplete();
     }
 
-    const indexedFiles: Record<string, { hash: string }> = {};
-    for (const [rawPath, entry] of Object.entries(indexedState.files ?? {})) {
-      const normalizedPath = rawPath.replace(/\\/g, '/');
-      indexedFiles[normalizedPath] = { hash: entry.hash };
-    }
+    const indexedFiles = indexedState.files;
     const currentFiles: Record<string, { hash: string }> = {};
     for (const relativePath of eligibleFiles) {
-      const result = this.readFileContents(relativePath);
+      const result = this.readFileContents(relativePath, indexedFiles[relativePath]?.hash);
       if (result.outcome === 'read_error') return markIncomplete();
       if (result.content !== null) {
-        currentFiles[relativePath.replace(/\\/g, '/')] = { hash: this.hashContent(result.content) };
+        currentFiles[relativePath] = { hash: this.hashContent(result.content) };
       }
     }
 
@@ -2981,7 +2998,7 @@ export class ContextServiceClient {
   }
 
   /** Synchronous status must hash the same representation as the index writer. */
-  private readFileContents(relativePath: string): FileReadResult {
+  private readFileContents(relativePath: string, indexedHash?: string): FileReadResult {
     try {
       const fullPath = path.join(this.workspacePath, relativePath);
       const stats = fs.statSync(fullPath);
@@ -2994,7 +3011,14 @@ export class ContextServiceClient {
       try {
         const probe = Buffer.alloc(LARGE_FILE_PROBE_BYTES);
         const bytesRead = fs.readSync(fd, probe, 0, probe.length, 0);
-        return this.classifyLargeFile(relativePath, stats, probe.subarray(0, bytesRead));
+        const result = this.classifyLargeFile(relativePath, stats, probe.subarray(0, bytesRead));
+        if (result.outcome === 'metadata_only' && path.sep === '\\' && indexedHash && relativePath.includes('/')) {
+          // Older Windows builds hashed the native path inside the metadata.
+          // Accept only the exact legacy digest, including the current size and mtime.
+          const native = this.buildLargeFileMetadataSummary(path.win32.normalize(relativePath), stats.size, stats.mtimeMs);
+          if (this.hashContent(native) === indexedHash) return { ...result, content: native };
+        }
+        return result;
       } finally {
         fs.closeSync(fd);
       }
@@ -3969,7 +3993,7 @@ export class ContextServiceClient {
     const relativePath = path.isAbsolute(rawPath)
       ? path.relative(this.workspacePath, rawPath)
       : rawPath;
-    const normalized = relativePath.replace(/\\/g, '/').trim();
+    const normalized = indexPathKey(relativePath).trim();
     if (!normalized || normalized.startsWith('..') || path.isAbsolute(normalized)) {
       return null;
     }
@@ -4032,7 +4056,8 @@ export class ContextServiceClient {
     const fileOutcomes: Partial<Record<IndexFileOutcome, number>> = {};
     const skipUnchanged = !options?.force && Boolean(store) && (refreshRules || featureEnabled('skip_unchanged_indexing'));
 
-    for (const relativePath of filePaths) {
+    for (const discoveredPath of filePaths) {
+      const relativePath = indexPathKey(discoveredPath);
       checkCancelled();
       if (rules) resolveRealPathInsideWorkspace(this.workspacePath, this.validateFilePath(relativePath));
       const readResult = await this.readFileContentsAsync(relativePath, options?.signal);
@@ -4129,16 +4154,15 @@ export class ContextServiceClient {
     const rules = policy?.rules;
     const scope = watchedScope(this);
     if (!rules && filePaths.length) this.loadIgnorePatterns();
-    const uniquePaths = Array.from(new Set(filePaths));
+    const uniquePaths = new Set(filePaths.map(rawPath => indexPathKey(
+      path.isAbsolute(rawPath) ? path.relative(this.workspacePath, rawPath) : rawPath
+    )));
     const normalizedPaths: string[] = [];
     let skipped = 0;
     const skipReasons: Partial<Record<IndexSkipReason, number>> = {};
     const fileOutcomes: Partial<Record<IndexFileOutcome, number>> = {};
 
-    for (const rawPath of uniquePaths) {
-      const relativePath = path.isAbsolute(rawPath)
-        ? path.relative(this.workspacePath, rawPath)
-        : rawPath;
+    for (const relativePath of uniquePaths) {
       if (!relativePath || relativePath.startsWith('..')) {
         skipped += 1;
         skipReasons.invalid_path = (skipReasons.invalid_path ?? 0) + 1;

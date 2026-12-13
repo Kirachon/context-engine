@@ -211,7 +211,11 @@ export class RootsManager {
 
   isRelativePathAllowed(relativePath: string): boolean {
     const resolved = path.resolve(this.workspacePath, relativePath.replace(/\\/g, '/'));
-    return this.isAbsolutePathAllowed(resolved);
+    if (!this.isAbsolutePathAllowed(resolved)) return false;
+    // On POSIX a literal backslash may name a different file. Check the
+    // actual read target as well, without relaxing the existing slash check.
+    return path.sep !== '/' || !relativePath.includes('\\') ||
+      this.isAbsolutePathAllowed(path.resolve(this.workspacePath, relativePath));
   }
 
   filterAllowedRelativePaths(relativePaths: readonly string[]): string[] {

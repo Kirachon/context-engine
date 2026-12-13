@@ -97,6 +97,20 @@ describe('RootsManager', () => {
     expect(manager.isRelativePathAllowed('../outside/outside.ts')).toBe(false);
   });
 
+  it('checks the native filename under negotiated roots, not just its slash spelling', () => {
+    const dir = createWorkspace({ 'src/allowed.ts': 'export const nested = true;\n' });
+    const literal = 'src\\allowed.ts';
+    if (path.sep === '/') fs.writeFileSync(path.join(dir, literal), 'export const literal = true;\n');
+    const manager = new RootsManager(dir);
+    manager.configureFromClientCapabilities({ roots: {} });
+    manager.updateRoots([{ uri: toFileUri(path.join(dir, 'src')) }]);
+    expect(manager.isRelativePathAllowed('src/allowed.ts')).toBe(true);
+    expect(manager.isRelativePathAllowed(literal)).toBe(path.sep === '\\');
+    expect(manager.filterAllowedRelativePaths([literal, 'src/allowed.ts'])).toEqual(
+      path.sep === '\\' ? [literal, 'src/allowed.ts'] : ['src/allowed.ts']
+    );
+  });
+
   it('allows overlapping roots without dropping nested paths', () => {
     const workspaceDir = createWorkspace({
       'src/nested/deep.ts': 'export const deep = true;\n',
