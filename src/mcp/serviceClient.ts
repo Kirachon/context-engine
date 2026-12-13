@@ -17,7 +17,7 @@
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
-import { minimatch } from 'minimatch';
+import { Minimatch } from 'minimatch';
 import { createRequire } from 'module';
 import { fileURLToPath } from 'url';
 import { Worker } from 'worker_threads';
@@ -1790,6 +1790,7 @@ export class ContextServiceClient {
 
   /** Loaded ignore patterns (from .gitignore and .contextignore) */
   private ignorePatterns: string[] = [];
+  private readonly ignoreGlobMatchers = new Map<string, Minimatch>();
 
   /** Flag to track if ignore patterns have been loaded */
   private ignorePatternsLoaded: boolean = false;
@@ -2524,6 +2525,20 @@ export class ContextServiceClient {
     return this.runtimeAccess.isOfflineMode();
   }
 
+  /** Reuse compiled globs, not path decisions: every scan still checks the current files. */
+  private matchesIgnoreGlob(relativePath: string, pattern: string, matchBase = false): boolean {
+    const key = (matchBase ? 'base:' : 'path:') + pattern;
+    let matcher = this.ignoreGlobMatchers.get(key);
+    if (!matcher) {
+      matcher = new Minimatch(pattern, { dot: true, matchBase });
+      // Bound retained workspace rules and avoid keeping large brace expansions.
+      if (this.ignoreGlobMatchers.size < 512 && pattern.length <= 512 && !pattern.includes('{')) {
+        this.ignoreGlobMatchers.set(key, matcher);
+      }
+    }
+    return matcher.match(relativePath);
+  }
+
   /**
    * Check if a path should be ignored based on loaded patterns
    *
@@ -2577,16 +2592,16 @@ export class ContextServiceClient {
       try {
         // If root-anchored, match from the start
         if (isRootAnchored) {
-          if (minimatch(normalizedPath, pattern, { dot: true })) {
+          if (this.matchesIgnoreGlob(normalizedPath, pattern)) {
             return true;
           }
         } else {
           // Match anywhere in path (using matchBase for simple patterns)
-          if (minimatch(normalizedPath, pattern, { dot: true, matchBase: !pattern.includes('/') })) {
+          if (this.matchesIgnoreGlob(normalizedPath, pattern, !pattern.includes('/'))) {
             return true;
           }
           // Also try matching with ** prefix for patterns without it
-          if (!pattern.startsWith('**') && minimatch(normalizedPath, `**/${pattern}`, { dot: true })) {
+          if (!pattern.startsWith('**') && this.matchesIgnoreGlob(normalizedPath, `**/${pattern}`)) {
             return true;
           }
         }
@@ -4678,6 +4693,7 @@ export class ContextServiceClient {
       resetIgnorePatterns: () => {
         this.ignorePatternsLoaded = false;
         this.ignorePatterns = [];
+        this.ignoreGlobMatchers.clear();
       },
       clearGraphArtifacts: () => this.graphAccess.clearArtifacts(),
       updateIndexStatus: (partial) => this.updateIndexStatus(partial),
