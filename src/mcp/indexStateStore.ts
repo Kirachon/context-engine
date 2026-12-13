@@ -67,6 +67,31 @@ type IndexStateSaveInput = Omit<
     >
   >;
 
+/** Stage next to the destination so publication is one same-volume rename. */
+export function publishIndexFile(
+  destination: string, payload: string, beforePublish?: () => void
+): void {
+  const tmp = destination + '.' + crypto.randomUUID() + '.tmp';
+  let owned = false;
+  try {
+    const fd = fs.openSync(tmp, 'wx');
+    owned = true;
+    try {
+      fs.writeFileSync(fd, payload, 'utf-8');
+      if (beforePublish) fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    beforePublish?.();
+    fs.renameSync(tmp, destination);
+    owned = false;
+  } finally {
+    if (owned) {
+      try { fs.unlinkSync(tmp); } catch { /* best-effort staging cleanup */ }
+    }
+  }
+}
+
 export class JsonIndexStateStore {
   private workspacePath: string;
 
@@ -167,9 +192,22 @@ export class JsonIndexStateStore {
     }
   }
 
-  save(data: IndexStateSaveInput, options?: { throwOnError?: boolean }): void {
+  /** Detect an observed competing commit; this does not lock other processes. */
+  revision(): string | null {
+    try {
+      return crypto.createHash('sha256').update(fs.readFileSync(this.getReadablePath())).digest('hex');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    }
+  }
+
+  save(data: IndexStateSaveInput, options?: {
+    throwOnError?: boolean;
+    expectedRevision?: string | null;
+    beforePublish?: () => void;
+  }): void {
     const p = this.getPath();
-    const tmp = `${p}.tmp`;
     const payload: IndexStateFile = {
       version: data.version ?? DEFAULT_INDEX_STATE_VERSION,
       schema_version: data.schema_version ?? DEFAULT_SCHEMA_VERSION,
@@ -190,14 +228,14 @@ export class JsonIndexStateStore {
       files: data.files ?? {},
     };
     try {
-      fs.writeFileSync(tmp, JSON.stringify(payload), 'utf-8');
-      fs.renameSync(tmp, p);
+      const guarded = options?.expectedRevision !== undefined || options?.beforePublish;
+      publishIndexFile(p, JSON.stringify(payload), guarded ? () => {
+        if (options?.expectedRevision !== undefined && this.revision() !== options.expectedRevision) {
+          throw new Error('Index changed during the rebuild. The replacement was not published.');
+        }
+        options?.beforePublish?.();
+      } : undefined);
     } catch (error) {
-      try {
-        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
-      } catch {
-        // ignore
-      }
       if (options?.throwOnError) throw error;
     }
   }

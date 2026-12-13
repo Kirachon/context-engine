@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { handleIndexWorkspace } from '../../src/mcp/tools/index.js';
 import { handleReindexWorkspace } from '../../src/mcp/tools/lifecycle.js';
-import { IndexResult, IndexStatus } from '../../src/mcp/serviceClient.js';
+import { IndexResult, IndexStatus, WorkspaceIndexOptions } from '../../src/mcp/serviceClient.js';
 import {
   createTaskManager,
   executeIndexingTask,
@@ -87,7 +87,7 @@ describe('taskManager', () => {
     const task = manager.createTask({ kind: 'index_workspace' });
     const serviceClient = {
       clearIndex: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
-      indexWorkspace: jest.fn<() => Promise<IndexResult>>().mockImplementation(async () => {
+      indexWorkspace: jest.fn<(options?: WorkspaceIndexOptions) => Promise<IndexResult>>().mockImplementation(async () => {
         manager.cancelTask(task.id);
         return {
           indexed: 5,
@@ -116,12 +116,13 @@ describe('taskManager', () => {
     };
     const serviceClient = {
       clearIndex: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
-      indexWorkspace: jest.fn<() => Promise<IndexResult>>().mockResolvedValue(result),
+      indexWorkspace: jest.fn<(options?: WorkspaceIndexOptions) => Promise<IndexResult>>().mockResolvedValue(result),
     };
 
     const finalTask = await executeIndexingTask(task.id, serviceClient as any, { force: true }, manager);
 
-    expect(serviceClient.clearIndex).toHaveBeenCalledTimes(1);
+    expect(serviceClient.clearIndex).not.toHaveBeenCalled();
+    expect(serviceClient.indexWorkspace).toHaveBeenCalledWith(expect.objectContaining({ force: true }));
     expect(serviceClient.indexWorkspace).toHaveBeenCalledTimes(1);
     expect(finalTask?.status).toBe('completed');
     expect(finalTask?.result).toEqual(result);
@@ -136,15 +137,26 @@ describe('taskManager', () => {
     const manager = createTaskManager();
     const task = manager.createTask({ kind: 'reindex_workspace' });
     const serviceClient = {
-      clearIndex: jest.fn<() => Promise<void>>().mockRejectedValue(new Error('clear failed')),
-      indexWorkspace: jest.fn<() => Promise<IndexResult>>(),
+      clearIndex: jest.fn<() => Promise<void>>(),
+      indexWorkspace: jest.fn<(options?: WorkspaceIndexOptions) => Promise<IndexResult>>().mockRejectedValue(new Error('rebuild failed')),
     };
 
     const finalTask = await executeIndexingTask(task.id, serviceClient as any, { reindex: true }, manager);
 
     expect(finalTask?.status).toBe('failed');
-    expect(finalTask?.error).toBe('clear failed');
-    expect(serviceClient.indexWorkspace).not.toHaveBeenCalled();
+    expect(finalTask?.error).toBe('rebuild failed');
+    expect(serviceClient.clearIndex).not.toHaveBeenCalled();
+  });
+
+  it('fails a task when the rebuild reports errors without throwing', async () => {
+    const manager = createTaskManager();
+    const task = manager.createTask({ kind: 'reindex_workspace' });
+    const service = { indexWorkspace: jest.fn<(options?: WorkspaceIndexOptions) => Promise<IndexResult>>().mockResolvedValue({
+      indexed: 0, skipped: 0, errors: ['index not published'], duration: 1,
+    }) };
+    const final = await executeIndexingTask(task.id, service as any, { reindex: true }, manager);
+    expect(final?.status).toBe('failed');
+    expect(final?.error).toBe('index not published');
   });
 
   it('starts background indexing tasks without blocking', async () => {
@@ -155,7 +167,7 @@ describe('taskManager', () => {
     });
     const serviceClient = {
       clearIndex: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
-      indexWorkspace: jest.fn<() => Promise<IndexResult>>().mockImplementation(async () => {
+      indexWorkspace: jest.fn<(options?: WorkspaceIndexOptions) => Promise<IndexResult>>().mockImplementation(async () => {
         await indexGate;
         return {
           indexed: 1,
@@ -212,7 +224,7 @@ describe('indexing task tool integration', () => {
 
     mockServiceClient = {
       clearIndex: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
-      indexWorkspace: jest.fn<() => Promise<IndexResult>>().mockResolvedValue(result),
+      indexWorkspace: jest.fn<(options?: WorkspaceIndexOptions) => Promise<IndexResult>>().mockResolvedValue(result),
       getIndexStatus: jest.fn().mockReturnValue(status),
     };
   });
@@ -250,7 +262,8 @@ describe('indexing task tool integration', () => {
     expect(payload.success).toBe(true);
     expect(payload.indexed).toBe(10);
     expect(payload.task_id).toBeUndefined();
-    expect(mockServiceClient.clearIndex).toHaveBeenCalledTimes(1);
+    expect(mockServiceClient.clearIndex).not.toHaveBeenCalled();
+    expect(mockServiceClient.indexWorkspace).toHaveBeenCalledWith(expect.objectContaining({ force: true }));
     expect(mockServiceClient.indexWorkspace).toHaveBeenCalledTimes(1);
   });
 
@@ -266,6 +279,7 @@ describe('indexing task tool integration', () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     const task = getDefaultTaskManager().getTask(payload.task_id);
     expect(task?.status).toBe('completed');
-    expect(mockServiceClient.clearIndex).toHaveBeenCalledTimes(1);
+    expect(mockServiceClient.clearIndex).not.toHaveBeenCalled();
+    expect(mockServiceClient.indexWorkspace).toHaveBeenCalledWith(expect.objectContaining({ force: true }));
   });
 });

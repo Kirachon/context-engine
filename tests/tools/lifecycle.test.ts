@@ -44,10 +44,11 @@ describe('lifecycle Tools', () => {
     expect(result).toContain('"freshness"');
   });
 
-  it('should reindex workspace after clearing', async () => {
+  it('should force reindex without clearing the existing index', async () => {
     const result = await handleReindexWorkspace({}, mockServiceClient as any);
 
-    expect(mockServiceClient.clearIndex).toHaveBeenCalledTimes(1);
+    expect(mockServiceClient.clearIndex).not.toHaveBeenCalled();
+    expect(mockServiceClient.indexWorkspace).toHaveBeenCalledWith(expect.objectContaining({ force: true }));
     expect(mockServiceClient.indexWorkspace).toHaveBeenCalledTimes(1);
     expect(result).toContain('"indexed": 10');
     expect(result).toContain('"freshness"');
@@ -112,6 +113,14 @@ describe('lifecycle Tools', () => {
     expect(payload.freshness_guidance).toEqual(
       expect.arrayContaining([expect.stringContaining('reindex_workspace')])
     );
+  });
+
+  it('reports a failed rebuild in the existing response shape', async () => {
+    mockServiceClient.indexWorkspace.mockResolvedValue({ indexed: 0, skipped: 0, errors: ['rebuild denied'], duration: 1 });
+    const payload = JSON.parse(await handleReindexWorkspace({}, mockServiceClient));
+    expect(payload).toMatchObject({ success: false, errors: ['rebuild denied'] });
+    expect(payload.message).toContain('no replacement index was published');
+    expect(mockServiceClient.clearIndex).not.toHaveBeenCalled();
   });
 
   it('should expose tool schemas', () => {

@@ -371,12 +371,12 @@ export function createToolsRouter(serviceClient: ContextServiceClient): Router {
                 req,
                 INDEX_TIMEOUT_MS,
                 'Indexing workspace',
-                () => serviceClient.indexWorkspace(),
+                (signal) => serviceClient.indexWorkspace({ signal }),
                 res,
                 'index'
             );
             res.json({
-                success: true,
+                success: !result.errors?.length,
                 ...result,
             });
         })

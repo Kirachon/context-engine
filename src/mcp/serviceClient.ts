@@ -67,6 +67,7 @@ import {
   JsonIndexStateStore,
   type IndexStateFile,
   type IndexStateLoadMetadata,
+  publishIndexFile,
 } from './indexStateStore.js';
 import { isMemorySuggestionPath, MEMORY_SUGGESTIONS_DIR, MemorySuggestionStore } from './memorySuggestionStore.js';
 import { filterDefaultMemories } from './memoryQuarantine.js';
@@ -165,6 +166,12 @@ export interface IndexStatus {
    */
   components?: HealthComponents;
   composite?: CompositeHealth;
+}
+
+export interface WorkspaceIndexOptions {
+  force?: boolean;
+  signal?: AbortSignal;
+  isCancelled?: () => boolean;
 }
 
 export interface IndexResult {
@@ -3939,7 +3946,7 @@ export class ContextServiceClient {
     return normalized;
   }
 
-  private writeLocalNativeStateMarker(indexedAtIso: string): void {
+  private writeLocalNativeStateMarker(indexedAtIso: string, beforePublish?: () => void): void {
     const stateFilePath = this.getStateFilePath();
     const payload = {
       version: 1,
@@ -3947,26 +3954,38 @@ export class ContextServiceClient {
       indexedAt: indexedAtIso,
     };
     try {
-      fs.writeFileSync(stateFilePath, JSON.stringify(payload), 'utf-8');
-    } catch {
-      // Best-effort; index status can still be derived from in-memory metadata.
+      publishIndexFile(stateFilePath, JSON.stringify(payload), beforePublish);
+    } catch (error) {
+      if (beforePublish) throw error;
+      // Auxiliary marker only when a committed state store exists.
     }
   }
 
-  private async indexWorkspaceLocalNativeFallback(refreshRules = false): Promise<IndexResult> {
+  private async indexWorkspaceLocalNativeFallback(
+    refreshRules = false, options?: WorkspaceIndexOptions
+  ): Promise<IndexResult> {
     const startTime = Date.now();
+    const checkCancelled = () => {
+      throwIfAborted(options?.signal);
+      if (options?.isCancelled?.()) {
+        const error = new Error('Workspace indexing was cancelled.');
+        error.name = 'AbortError';
+        throw error;
+      }
+    };
+    checkCancelled();
     const policy = watchedPolicy(this);
     const scope = watchedScope(this);
     const rules = refreshRules ? policy?.readRules() : policy?.rules;
     if (!rules) this.loadIgnorePatterns();
+    const store = this.getIndexStateStore();
+    const expectedRevision = store?.revision();
+    const prior = store ? this.loadIndexStateForActiveProvider(store) : null;
     const filePaths = await this.discoverWorkspaceFiles(rules);
+    checkCancelled();
     const indexedAtIso = new Date().toISOString();
     if (!rules && filePaths.length === 0) {
-      this.updateIndexStatus({
-        status: 'error',
-        lastError: 'No indexable files found',
-        fileCount: 0,
-      });
+      // An empty/unconfigured discovery is not a replacement for the last index.
       return {
         indexed: 0,
         skipped: 0,
@@ -3975,21 +3994,23 @@ export class ContextServiceClient {
       };
     }
 
-    const store = this.getIndexStateStore();
-    const prior = store ? this.loadIndexStateForActiveProvider(store) : null;
     const nextFiles: Record<string, { hash: string; indexed_at: string }> = {};
     let indexed = 0;
     let skipped = 0;
     let unchangedSkipped = 0;
     const skipReasons: Partial<Record<IndexSkipReason, number>> = {};
     const fileOutcomes: Partial<Record<IndexFileOutcome, number>> = {};
-    const skipUnchanged = Boolean(store) && (refreshRules || featureEnabled('skip_unchanged_indexing'));
+    const skipUnchanged = !options?.force && Boolean(store) && (refreshRules || featureEnabled('skip_unchanged_indexing'));
 
     for (const relativePath of filePaths) {
+      checkCancelled();
       if (rules) resolveRealPathInsideWorkspace(this.workspacePath, this.validateFilePath(relativePath));
-      const readResult = await this.readFileContentsAsync(relativePath);
+      const readResult = await this.readFileContentsAsync(relativePath, 'index', options?.signal);
+      checkCancelled();
       if (readResult.content === null) {
-        if (rules && readResult.outcome === 'read_error') throw new Error('Incomplete watched file read');
+        if (readResult.outcome === 'read_error') {
+          throw new Error('Workspace rebuild could not read every eligible file. The previous index was preserved.');
+        }
         skipped += 1;
         skipReasons[readResult.skipReason] = (skipReasons[readResult.skipReason] ?? 0) + 1;
         fileOutcomes[readResult.outcome] = (fileOutcomes[readResult.outcome] ?? 0) + 1;
@@ -4019,6 +4040,7 @@ export class ContextServiceClient {
       }
     }
 
+    checkCancelled();
     if (policy && (scope !== watchedScope(this) || policy.readRules().ruleFingerprint !== rules?.ruleFingerprint)) {
       throw new Error('Watcher scope or rule files changed during discovery');
     }
@@ -4030,7 +4052,10 @@ export class ContextServiceClient {
         feature_flags_snapshot: this.getCurrentIndexStateFeatureFlagsSnapshot(),
         generation_fingerprint: computeIndexGenerationFingerprint(nextFiles),
         files: nextFiles,
-      }, { throwOnError: Boolean(policy) });
+      }, { throwOnError: true, expectedRevision, beforePublish: checkCancelled });
+    } else {
+      // Without a JSON state store, the marker is the primary artifact.
+      this.writeLocalNativeStateMarker(indexedAtIso, checkCancelled);
     }
     // No await between the last validation, atomic state replace and the
     // in-process revision swap. Search continues on the prior rules until here.
@@ -4041,7 +4066,7 @@ export class ContextServiceClient {
       fileCount: store ? Object.keys(nextFiles).length : filePaths.length - skipped,
       status: 'idle',
       lastError: undefined,
-      writeStateMarker: (nextIndexedAtIso) => this.writeLocalNativeStateMarker(nextIndexedAtIso),
+      writeStateMarker: (nextIndexedAtIso) => { if (store) this.writeLocalNativeStateMarker(nextIndexedAtIso); },
       writeFingerprint: () => this.writeIndexFingerprintFile(crypto.randomUUID()),
       updateIndexStatus: (partial) => this.updateIndexStatus(partial),
       clearCache: () => this.clearCache(),
@@ -4194,9 +4219,32 @@ export class ContextServiceClient {
   /**
    * Index the workspace directory via the active retrieval provider.
    */
-  async indexWorkspace(): Promise<IndexResult> {
+  async indexWorkspace(options?: WorkspaceIndexOptions): Promise<IndexResult> {
+    const run = async () => {
+      const started = Date.now();
+      this.hydrateIndexStatusFromDisk();
+      const before = this.indexStatus;
+      this.updateIndexStatus({ status: 'indexing' });
+      try {
+        const result = await (options && this.isLocalNativeRetrievalProvider()
+          ? this.indexWorkspaceLocalNativeFallback(false, options)
+          : this.retrievalProvider.indexWorkspace());
+        if (result.errors.length > 0) {
+          this.updateIndexStatus({ status: 'error', lastError: result.errors[0] });
+        }
+        return result;
+      } catch (error) {
+        if (options?.signal?.aborted || options?.isCancelled?.() || isAbortError(error)) {
+          this.indexStatus = before;
+          throw error;
+        }
+        const lastError = error instanceof Error ? error.message : String(error);
+        this.updateIndexStatus({ status: 'error', lastError });
+        return { indexed: 0, skipped: 0, errors: [lastError], duration: Date.now() - started };
+      }
+    };
     const policy = watchedPolicy(this);
-    return policy ? policy.serialize(() => this.retrievalProvider.indexWorkspace()) : this.retrievalProvider.indexWorkspace();
+    return policy ? policy.serialize(run) : run();
   }
 
   /**
