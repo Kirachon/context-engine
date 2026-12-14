@@ -64,6 +64,7 @@ jobs:
             'tests/mcp/graphHydrationConcurrency.test.ts',
             'tests/mcp/coldGraphRefresh.test.ts',
             'tests/mcp/safeIncremental.test.ts',
+            'tests/mcp/liveCallRelationships.test.ts',
             'tests/mcp/localIndexEligibility.test.ts',
             'tests/mcp/localIgnoreReload.test.ts',
             'tests/mcp/liveSymbolNavigation.test.ts',
