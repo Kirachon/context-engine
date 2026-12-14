@@ -20,6 +20,7 @@ describe('config/ci/gate-tier-contract.json', () => {
     expect(Object.fromEntries(contract.gates.map(({ id, declared_tier }) => [id, declared_tier]))).toEqual({
       'stable-local-transport-contract': 'calibrated',
       build: 'calibrated',
+      'test:windows-index': 'report_only',
       'ci:check:mcp-smoke': 'calibrated',
       'ci:check:retrieval-holdout-fixture': 'calibrated',
       'ci:check:retrieval-quality-gate': 'calibrated',

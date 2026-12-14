@@ -201,6 +201,26 @@ describe('local incremental index publication', () => {
     }
   });
 
+  (path.sep === '/' ? it : it.skip)('does not collapse a literal POSIX backslash into another file', async () => {
+    const literal = 'src\\entry.ts';
+    const nested = 'src/entry.ts';
+    fs.mkdirSync(file('src'));
+    write(literal, first);
+    write(nested, second);
+    expect((await client.indexWorkspace({ force: true })).errors).toEqual([]);
+    expect(store.load().files[literal].hash).toBe(hashIndexStateContent(first));
+    expect(store.load().files[nested].hash).toBe(hashIndexStateContent(second));
+    write(literal, 'export const first = 3;\n');
+    expect(client.getIndexStatus().staleCauses).toContain('content_changed');
+    await client.applyWorkspaceChanges([{ type: 'change', path: literal }]);
+    expect(client.getIndexStatus().isStale).toBe(false);
+    fs.unlinkSync(file(literal));
+    await client.applyWorkspaceChanges([{ type: 'unlink', path: literal }]);
+    expect(store.load().files[literal]).toBeUndefined();
+    expect(store.load().files[nested].hash).toBe(hashIndexStateContent(second));
+    expect(client.getIndexStatus().isStale).toBe(false);
+  });
+
   it('contains a failed watcher update and processes the next batch', async () => {
     const server = new ContextEngineMCPServer(root, 'ce-inc-watch-test', { enableWatcher: false });
     try {

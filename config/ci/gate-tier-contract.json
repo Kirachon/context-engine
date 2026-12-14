@@ -224,6 +224,28 @@
         "pull_request"
       ],
       "job_condition": "github.event_name == 'pull_request'"
+    },
+    "windows-index-build": {
+      "workflow": ".github/workflows/windows-index.yml",
+      "job": "local-index",
+      "step_index": 3,
+      "step_name": "Build",
+      "entrypoint_script": "build",
+      "events": [
+        "pull_request",
+        "push"
+      ]
+    },
+    "windows-index-tests": {
+      "workflow": ".github/workflows/windows-index.yml",
+      "job": "local-index",
+      "step_index": 4,
+      "step_name": "Check local index safety and Windows paths",
+      "entrypoint_script": "test:windows-index",
+      "events": [
+        "pull_request",
+        "push"
+      ]
     }
   },
   "gates": [
@@ -262,7 +284,19 @@
         { "execution": "review-build", "invocation": "direct" },
         { "execution": "test-compatibility-build", "invocation": "direct" },
         { "execution": "test-quality-build", "invocation": "direct" },
-        { "execution": "test-suite-build", "invocation": "direct" }
+        { "execution": "test-suite-build", "invocation": "direct" },
+        { "execution": "windows-index-build", "invocation": "direct" }
+      ],
+      "external_enforcement": { "status": "not-verified", "receipt": null }
+    },
+    {
+      "id": "test:windows-index",
+      "kind": "package_script",
+      "declared_tier": "report_only",
+      "package_script": "test:windows-index",
+      "workflow_status": "wired",
+      "workflow_mappings": [
+        { "execution": "windows-index-tests", "invocation": "direct" }
       ],
       "external_enforcement": { "status": "not-verified", "receipt": null }
     },

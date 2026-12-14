@@ -1,0 +1,69 @@
+name: Windows Local Index
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/windows-index.yml'
+      - 'src/config/**'
+      - 'src/mcp/**'
+      - 'src/internal/discovery/**'
+      - 'src/internal/indexing/**'
+      - 'src/watcher/**'
+      - 'tests/mcp/**'
+      - 'tests/setup.ts'
+      - 'jest.config.*'
+      - 'package*.json'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/windows-index.yml'
+      - 'src/config/**'
+      - 'src/mcp/**'
+      - 'src/internal/discovery/**'
+      - 'src/internal/indexing/**'
+      - 'src/watcher/**'
+      - 'tests/mcp/**'
+      - 'tests/setup.ts'
+      - 'jest.config.*'
+      - 'package*.json'
+
+permissions:
+  contents: read
+
+jobs:
+  local-index:
+    name: Native Windows indexing and recovery
+    runs-on: windows-2022
+    timeout-minutes: 15
+    env:
+      CONTEXT_ENGINE_OFFLINE_ONLY: '1'
+      ONNXRUNTIME_NODE_INSTALL_CUDA: skip
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.x'
+          cache: npm
+      - name: Install locked dependencies
+        run: npm ci
+      - name: Build
+        run: npm run build
+      - name: Check local index safety and Windows paths
+        run: |
+          $suites = @(
+            'tests/mcp/windowsIndexPaths.test.ts',
+            'tests/mcp/safeRebuild.test.ts',
+            'tests/mcp/safeIncremental.test.ts',
+            'tests/mcp/localIndexEligibility.test.ts',
+            'tests/mcp/rootsManager.test.ts',
+            'tests/mcp/corpusFreshness.test.ts'
+          )
+          foreach ($suite in $suites) {
+            if (-not (Test-Path -LiteralPath $suite -PathType Leaf)) {
+              throw "Expected test suite was not found: $suite"
+            }
+          }
+          npm run test:windows-index -- @suites
