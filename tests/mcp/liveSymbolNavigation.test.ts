@@ -111,4 +111,34 @@ describe('live graph symbol navigation', () => {
     expect(after?.results).toEqual([]);
     expect(after?.diagnostics).toMatchObject({ backend: 'heuristic_fallback', fallback_reason: 'graph_stale' });
   });
+
+  it.each(['src/\n', 'src/relay.ts\n!src/relay.ts\n', 'src/relay.ts\0'])(
+    'does not revive an ignored ancestor or rejected legacy control inside a narrowed root: %j', async rules => {
+      const manager = new RootsManager(root);
+      manager.configureFromClientCapabilities({ roots: {} });
+      manager.updateRoots([{ uri: pathToFileURL(at('src')).href }]);
+      client.setRootsManager(manager);
+      fs.writeFileSync(at('.contextignore'), rules);
+      expect((await client.symbolDefinition(symbol)).found).toBe(false);
+      expect(await client.symbolSearch(symbol)).toEqual([]);
+    }
+  );
+
+  it('does not reuse a previous graph miss after a new declaration appears and disappears', async () => {
+    const replacement = 'oceanBeacon';
+    expect((await client.symbolDefinition(replacement)).found).toBe(false);
+    expect(await client.symbolSearch(replacement)).toEqual([]);
+    fs.writeFileSync(at(file), source.replace(symbol, replacement));
+    expect(await client.symbolDefinition(replacement)).toMatchObject({ found: true, file });
+    expect((await client.symbolSearch(replacement)).map(hit => hit.path)).toEqual([file]);
+    fs.unlinkSync(at(file));
+    expect((await client.symbolDefinition(replacement)).found).toBe(false);
+    expect(await client.symbolSearch(replacement)).toEqual([]);
+  });
+
+  it('does not promote an orphan import to a replacement declaration', async () => {
+    fs.writeFileSync(at('other/use.ts'), "import { driftBeacon } from '../src/relay';\nexport const value = driftBeacon();\n");
+    fs.unlinkSync(at(file));
+    expect((await client.symbolDefinition(symbol)).found).toBe(false);
+  });
 });

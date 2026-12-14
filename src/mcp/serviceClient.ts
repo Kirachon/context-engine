@@ -3241,6 +3241,25 @@ export class ContextServiceClient {
     })();
   }
 
+  // Graph discovery honors negation; the legacy local index does not.
+  // A subroot also skips ancestor checks in an ordinary directory walk.
+  // Require both scopes, without changing the client's accepted rules.
+  private symbolReadScope() {
+    const policy = watchedPolicy(this);
+    const legacy = policy ? undefined : this.readIgnorePatterns(true);
+    const rules = policy?.readRules() ?? compileIgnoreRules({ workspacePath: this.workspacePath }, 'strict');
+    const allowed = (file: string) => {
+      if (!legacy) return true;
+      const parts = this.normalizeGraphPath(file).split('/');
+      let current = '';
+      return parts.every((part, i) => {
+        current = current ? current + '/' + part : part;
+        return !this.shouldIgnorePath(current, i < parts.length - 1, undefined, legacy);
+      });
+    };
+    return { rules, allowed };
+  }
+
   // A ready graph is a snapshot, not a lease on its sources. Validate just
   // the paths in this response, once each, and build snippets from those reads.
   private async liveGraphSnippets(
@@ -3252,12 +3271,12 @@ export class ContextServiceClient {
     const sources = new Map<string, string>();
     const snippets: ReturnType<typeof buildSymbolReferenceSnippet>[] = [];
     try {
-      const rules = compileIgnoreRules({ workspacePath: this.workspacePath }, 'strict');
+      const { rules, allowed } = this.symbolReadScope();
       for (const site of sites) {
         let content = sources.get(site.path);
         if (content === undefined) {
           if (this.rootsManager && !this.rootsManager.isRelativePathAllowed(site.path)) return null;
-          if (!(await checkPathEligibility(this.workspacePath, site.path, rules)).eligible) return null;
+          if (!allowed(site.path) || !(await checkPathEligibility(this.workspacePath, site.path, rules)).eligible) return null;
           content = await this.getFile(site.path);
           // files[].hash is the index digest (possibly EOL-normalized),
           // not the raw-byte hash used by the graph parser's transient cache.
@@ -3279,14 +3298,16 @@ export class ContextServiceClient {
   private async symbolFallback(
     symbol: string, topK: number, options: (PathScopeInput & { bypassCache?: boolean }) | undefined, stale: boolean
   ): Promise<SearchResult[]> {
-    if (!stale) return this.localKeywordSearch(symbol, topK, options);
+    // A prior empty result cannot establish that a new name is absent.
+    if (!stale) return this.localKeywordSearch(symbol, topK, { ...options, bypassCache: true });
     // Reuse the bounded, scope-first file scan, but never consult a stale
     // result, file list, chunk or SQLite index for a rejected graph hit.
     try {
-      const rules = watchedPolicy(this)?.readRules();
-      const patterns = rules ? undefined : this.readIgnorePatterns(true);
-      const liveSymbolFiles = await this.discoverWorkspaceFiles(rules, false, patterns);
-      return await this.keywordFallbackSearch(symbol, topK, { ...options, bypassCache: true, liveSymbolFiles });
+      const roots = this.rootsManager?.getAllowedRoots();
+      const { rules, allowed } = this.symbolReadScope();
+      const liveSymbolFiles = (await this.discoverWorkspaceFiles(rules)).filter(allowed);
+      const hits = await this.keywordFallbackSearch(symbol, topK, { ...options, bypassCache: true, liveSymbolFiles });
+      return roots === this.rootsManager?.getAllowedRoots() ? hits : [];
     } catch {
       return [];
     }
@@ -5210,6 +5231,7 @@ export class ContextServiceClient {
     const fallbackReason = stale ? 'graph_stale' : graphState.payload ? 'graph_reference_not_found' : graphState.fallbackReason;
     const candidateLimit = Math.min(Math.max(topK * 12, 60), 200);
     const keywordCandidates = await this.symbolFallback(trimmedSymbol, candidateLimit, options, stale);
+    if (!stale && keywordCandidates.length === 0) return [];
     const symbolPattern = buildSymbolUsagePattern(trimmedSymbol);
     const retrievedAt = new Date().toISOString();
     const candidates: Array<SearchResult & { __score: number }> = [];
@@ -5426,6 +5448,8 @@ export class ContextServiceClient {
 
         const trimmedLine = line.trim();
         const isImport = /^import\b/.test(trimmedLine);
+        // An unresolved import is not evidence of a replacement definition.
+        if (stale && (isImport || /^export\s+(?:type\s+)?\{/.test(trimmedLine))) continue;
         const exactCase = line.includes(trimmedSymbol);
         const kind = isImport ? 'unknown' : classifySymbolDefinitionKind(line, trimmedSymbol);
         const columnIndex = line.indexOf(trimmedSymbol);
