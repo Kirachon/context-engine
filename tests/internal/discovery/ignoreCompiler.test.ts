@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from '@jest/globals';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { minimatch } from 'minimatch';
+import { Minimatch, minimatch } from 'minimatch';
 import { compileIgnoreRules, DEFAULT_EXCLUDED_FILE_PATTERNS, IgnoreGlobMatcher } from '../../../src/internal/discovery/ignoreCompiler.js';
 
 describe('compileIgnoreRules', () => {
@@ -30,6 +30,38 @@ describe('compileIgnoreRules', () => {
         const expected = minimatch(file, pattern, { dot: true, matchBase: true }) ||
           minimatch(file, `**/${pattern}`, { dot: true });
         expect(globs.matches(file, name, pattern, false)).toBe(expected);
+      }
+    }
+  });
+
+  it('preserves Minimatch decisions for simple globs and ambiguous patterns', () => {
+    const globs = new IgnoreGlobMatcher();
+    const patterns = [
+      'src/out-*.ts', 'app/**/build', '**/out-?.ts', 'tmp-*', '*.egg-info',
+      'logs/*-tmp-*/result.*', '*.*', 'src/**/**/out-*.ts', 'foo//build',
+      'discarded/../build', './build', '**/../build', '*.ts', 'a?b*',
+      '!src/*.ts', '!!build', '#build', 'src/{out-a,keep}.ts', '?(src)/build',
+      '@(src|app)/**', 'src/[ab]*', 'src/!(keep).ts', 'src/\\*.ts', 'literal\\?name',
+      '/src/*.ts', 'D:/src/*.ts', '//?/D:/src/*.ts', '//server/share/*.ts',
+    ];
+    const roots = [
+      '', 'src/', 'app/', 'app/lib/', 'src//', 'foo/', 'logs/a-tmp-b/',
+      'hidden/.cache/', 'D:/src/', 'd:/src/', 'D:\\src\\', '//?/D:/src/',
+      '//server/share/', '/src/', 'src/../', 'src\\', 'ñ/', 'a/b/c/',
+    ];
+    const names = [
+      'build', 'BUILD', 'out-a.ts', 'out-1.ts', 'out-xy.ts', 'tmp-test', 'ab.egg-info',
+      'result.json', 'keep.ts', 'aéb', 'b.ts', '.hidden.ts', '*.ts', 'literal?name',
+    ];
+    const files = roots.flatMap(root => names.map(name => root + name));
+    for (const pattern of patterns) {
+      for (const anchored of [true, false]) {
+        const direct = new Minimatch(pattern, { dot: true, matchBase: !anchored && !pattern.includes('/') });
+        const nested = !anchored && !pattern.startsWith('**')
+          ? new Minimatch('**/' + pattern, { dot: true }) : null;
+        const expected = files.filter(file => direct.match(file) || nested?.match(file));
+        const actual = files.filter(file => globs.matches(file, path.basename(file), pattern, anchored));
+        expect({ pattern, anchored, hits: actual }).toEqual({ pattern, anchored, hits: expected });
       }
     }
   });

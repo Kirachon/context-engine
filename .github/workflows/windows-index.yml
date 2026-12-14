@@ -13,6 +13,7 @@ on:
       - 'src/watcher/**'
       - 'tests/mcp/**'
       - 'tests/internal/graph/**'
+      - 'tests/internal/discovery/**'
       - 'tests/setup.ts'
       - 'jest.config.*'
       - 'package*.json'
@@ -28,6 +29,7 @@ on:
       - 'src/watcher/**'
       - 'tests/mcp/**'
       - 'tests/internal/graph/**'
+      - 'tests/internal/discovery/**'
       - 'tests/setup.ts'
       - 'jest.config.*'
       - 'package*.json'
@@ -60,6 +62,8 @@ jobs:
           $suites = @(
             'tests/mcp/windowsIndexPaths.test.ts',
             'tests/internal/graph/incrementalGraph.test.ts',
+            'tests/internal/discovery/discoveryManifest.test.ts',
+            'tests/internal/discovery/ignoreCompiler.test.ts',
             'tests/mcp/safeRebuild.test.ts',
             'tests/mcp/graphHydrationConcurrency.test.ts',
             'tests/mcp/coldGraphRefresh.test.ts',

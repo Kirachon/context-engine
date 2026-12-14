@@ -107,6 +107,39 @@ async function hashFileContent(absolutePath: string): Promise<string | null> {
   }
 }
 
+// Only strict graph discovery overlaps reads. Flush before descending so
+// neither the number of in-flight files nor the buffers multiply with depth.
+const STRICT_HASH_BATCH_SIZE = 4;
+const PARALLEL_FILE_LIMIT = 1024 * 1024;
+
+type HashCandidate = { absolutePath: string; relativePath: string };
+
+async function flushStrictHashes(batch: HashCandidate[], results: Map<string, string>): Promise<void> {
+  // lstat does not follow a replacement symlink. This is a scheduling hint,
+  // never a substitute for checking the bytes, even at an unchanged mtime.
+  let parallel = batch.length > 1;
+  if (parallel) {
+    const stats = await Promise.allSettled(batch.map(file => fs.promises.lstat(file.absolutePath)));
+    for (const result of stats) {
+      if (result.status === 'rejected' || !result.value.isFile()) {
+        throw new Error('Incomplete discovery: could not inspect an eligible file.');
+      }
+      if (result.value.size > PARALLEL_FILE_LIMIT) parallel = false;
+    }
+  }
+
+  // hashFileContent converts failures to null, so Promise.all drains the
+  // entire batch before we reject. Apply in traversal order, not I/O order:
+  // distinct Unicode names can tie under the final localeCompare sort.
+  const hashes = parallel ? await Promise.all(batch.map(file => hashFileContent(file.absolutePath))) : null;
+  for (const [index, file] of batch.entries()) {
+    const hash = hashes ? hashes[index] : await hashFileContent(file.absolutePath);
+    if (hash === null) throw new Error('Incomplete discovery: could not read an eligible file.');
+    results.set(file.relativePath, hash);
+  }
+  batch.length = 0;
+}
+
 async function walkDirectory(
   absoluteDirPath: string,
   relativeDirPath: string,
@@ -124,6 +157,7 @@ async function walkDirectory(
 
   entries.sort((left, right) => left.name.localeCompare(right.name));
 
+  const pending: HashCandidate[] = [];
   for (const entry of entries) {
     const absoluteEntryPath = path.join(absoluteDirPath, entry.name);
     const relativeEntryPath = relativeDirPath ? `${relativeDirPath}/${entry.name}` : entry.name;
@@ -155,6 +189,7 @@ async function walkDirectory(
       if (isDirectorySegmentExcluded(ignoreRules, relativeEntryPath, entry.name)) {
         continue;
       }
+      if (pending.length) await flushStrictHashes(pending, results);
       await walkDirectory(absoluteEntryPath, relativeEntryPath, ignoreRules, results, strict);
       continue;
     }
@@ -166,14 +201,16 @@ async function walkDirectory(
       if (!isEligibleFileName(entry.name)) {
         continue;
       }
-      const hash = await hashFileContent(absoluteEntryPath);
-      if (hash === null) {
-        if (strict) throw new Error('Incomplete discovery: could not read an eligible file.');
-        continue;
+      if (strict) {
+        pending.push({ absolutePath: absoluteEntryPath, relativePath: relativeEntryPath });
+        if (pending.length === STRICT_HASH_BATCH_SIZE) await flushStrictHashes(pending, results);
+      } else {
+        const hash = await hashFileContent(absoluteEntryPath);
+        if (hash !== null) results.set(relativeEntryPath, hash);
       }
-      results.set(relativeEntryPath, hash);
     }
   }
+  if (pending.length) await flushStrictHashes(pending, results);
 }
 
 function normalizeRootLabel(workspacePath: string, absoluteRoot: string): string {

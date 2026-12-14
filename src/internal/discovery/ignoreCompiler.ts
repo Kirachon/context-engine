@@ -198,21 +198,37 @@ const defaultSuffixes = new Map(
     .map(pattern => [pattern, pattern.slice(1)])
 );
 
+// A simple positive glob cannot match without each of its literal runs.
+// Keep one long run as a cheap rejection test only. Minimatch can remove
+// segments before '..', expand alternatives or negate a match, so leave
+// those patterns (and drive/UNC roots, escapes and classes) entirely to it.
+function requiredGlobLiteral(pattern: string): string {
+  if (!/^[A-Za-z0-9._~*?/-]+$/.test(pattern) ||
+      pattern.split('/').some(part => !part || part === '.' || part === '..')) return '';
+  let longest = '';
+  for (const part of pattern.split(/[/*?]+/)) {
+    if (part.length > longest.length) longest = part;
+  }
+  return longest;
+}
+
 /** Per-policy compiled glob cache. Never cache path decisions or file metadata. */
 export class IgnoreGlobMatcher {
-  private readonly matchers = new Map<string, Minimatch>();
+  private readonly matchers = new Map<string, { matcher: Minimatch; literal: string }>();
 
   private match(relativePath: string, pattern: string, matchBase = false): boolean {
     const key = (matchBase ? 'base:' : 'path:') + pattern;
-    let matcher = this.matchers.get(key);
-    if (!matcher) {
-      matcher = new Minimatch(pattern, { dot: true, matchBase });
+    let compiled = this.matchers.get(key);
+    if (!compiled) {
+      const matcher = new Minimatch(pattern, { dot: true, matchBase });
       // Bound retained workspace rules and avoid keeping large brace expansions.
-      if (this.matchers.size < 512 && pattern.length <= 512 && !pattern.includes('{')) {
-        this.matchers.set(key, matcher);
+      if (this.matchers.size >= 512 || pattern.length > 512 || pattern.includes('{')) {
+        return matcher.match(relativePath);
       }
+      compiled = { matcher, literal: requiredGlobLiteral(pattern) };
+      this.matchers.set(key, compiled);
     }
-    return matcher.match(relativePath);
+    return (!compiled.literal || relativePath.includes(compiled.literal)) && compiled.matcher.match(relativePath);
   }
 
   matches(relativePath: string, fileName: string, pattern: string, rootAnchored: boolean): boolean {
