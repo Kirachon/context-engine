@@ -66,4 +66,4 @@ jobs:
               throw "Expected test suite was not found: $suite"
             }
           }
-          npm test -- --runInBand --runTestsByPath @suites
+          npm run test:windows-index -- @suites
