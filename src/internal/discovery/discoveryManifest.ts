@@ -49,6 +49,8 @@ export interface RunDiscoveryOptions {
   /** Absolute directories to walk. Defaults to `[workspacePath]` when omitted/empty. */
   readonly indexingRoots?: readonly string[];
   readonly ignore?: DiscoveryIgnoreOptions;
+  /** Publication consumers must distinguish unreadable entries from deletions. */
+  readonly readMode?: 'strict' | 'best-effort';
 }
 
 export interface DiscoveryRunResult {
@@ -109,12 +111,14 @@ async function walkDirectory(
   absoluteDirPath: string,
   relativeDirPath: string,
   ignoreRules: CompiledIgnoreRules,
-  results: Map<string, string>
+  results: Map<string, string>,
+  strict: boolean
 ): Promise<void> {
   let entries: fs.Dirent[];
   try {
     entries = await fs.promises.readdir(absoluteDirPath, { withFileTypes: true });
-  } catch {
+  } catch (error) {
+    if (strict) throw error;
     return;
   }
 
@@ -136,7 +140,8 @@ async function walkDirectory(
         isSymlink = lstat.isSymbolicLink();
         isDirectory = lstat.isDirectory();
         isFile = lstat.isFile();
-      } catch {
+      } catch (error) {
+        if (strict) throw error;
         continue;
       }
     }
@@ -150,7 +155,7 @@ async function walkDirectory(
       if (isDirectorySegmentExcluded(ignoreRules, relativeEntryPath, entry.name)) {
         continue;
       }
-      await walkDirectory(absoluteEntryPath, relativeEntryPath, ignoreRules, results);
+      await walkDirectory(absoluteEntryPath, relativeEntryPath, ignoreRules, results, strict);
       continue;
     }
 
@@ -163,6 +168,7 @@ async function walkDirectory(
       }
       const hash = await hashFileContent(absoluteEntryPath);
       if (hash === null) {
+        if (strict) throw new Error('Incomplete discovery: could not read an eligible file.');
         continue;
       }
       results.set(relativeEntryPath, hash);
@@ -190,13 +196,15 @@ function resolveIndexingRoots(workspacePath: string, indexingRoots?: readonly st
  */
 export async function runFullDiscovery(options: RunDiscoveryOptions): Promise<DiscoveryRunResult> {
   const workspacePath = path.resolve(options.workspacePath);
-  const ignoreRules = compileIgnoreRules({ workspacePath, ...options.ignore });
+  const ignoreRules = compileIgnoreRules({ workspacePath, ...options.ignore }, options.readMode);
   const absoluteRoots = resolveIndexingRoots(workspacePath, options.indexingRoots);
 
   const results = new Map<string, string>();
   for (const absoluteRoot of absoluteRoots) {
     const relativeRootPath = normalizeRootLabel(workspacePath, absoluteRoot);
-    await walkDirectory(absoluteRoot, relativeRootPath === '.' ? '' : relativeRootPath, ignoreRules, results);
+    await walkDirectory(
+      absoluteRoot, relativeRootPath === '.' ? '' : relativeRootPath, ignoreRules, results, options.readMode === 'strict'
+    );
   }
 
   const files = [...results.entries()]

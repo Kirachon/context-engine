@@ -8,9 +8,11 @@ on:
       - 'src/config/**'
       - 'src/mcp/**'
       - 'src/internal/discovery/**'
+      - 'src/internal/graph/**'
       - 'src/internal/indexing/**'
       - 'src/watcher/**'
       - 'tests/mcp/**'
+      - 'tests/internal/graph/**'
       - 'tests/setup.ts'
       - 'jest.config.*'
       - 'package*.json'
@@ -21,9 +23,11 @@ on:
       - 'src/config/**'
       - 'src/mcp/**'
       - 'src/internal/discovery/**'
+      - 'src/internal/graph/**'
       - 'src/internal/indexing/**'
       - 'src/watcher/**'
       - 'tests/mcp/**'
+      - 'tests/internal/graph/**'
       - 'tests/setup.ts'
       - 'jest.config.*'
       - 'package*.json'
@@ -55,6 +59,7 @@ jobs:
         run: |
           $suites = @(
             'tests/mcp/windowsIndexPaths.test.ts',
+            'tests/internal/graph/incrementalGraph.test.ts',
             'tests/mcp/safeRebuild.test.ts',
             'tests/mcp/safeIncremental.test.ts',
             'tests/mcp/localIndexEligibility.test.ts',

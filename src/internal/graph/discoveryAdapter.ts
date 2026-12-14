@@ -13,7 +13,7 @@
  *   the graph store can therefore never index (or later serve) an excluded
  *   path, regardless of what a stale/independently-computed caller-supplied
  *   set claims.
- * - When neither an explicit `indexedFiles` map nor a populated index-state
+ * - When neither an explicit `indexedFiles` map nor an index-state
  *   sidecar is available, `persistentGraphStore.ts` previously fell back to
  *   its own ad hoc recursive workspace walk (`listWorkspaceFiles`, with a
  *   small hand-maintained `EXCLUDED_DIRECTORIES` set that could silently
@@ -77,6 +77,8 @@ export async function resolveGraphCanonicalManifest(
       workspacePath: path.resolve(options.workspacePath),
       indexingRoots: options.indexingRoots,
       ignore: options.ignore,
+      // Never publish or hydrate a graph from a partial directory/hash pass.
+      readMode: 'strict',
     });
   } catch {
     return null;
