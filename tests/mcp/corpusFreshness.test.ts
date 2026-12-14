@@ -23,6 +23,21 @@ describe('corpusFreshness (R4)', () => {
       .toBe(crypto.createHash('sha256').update(JSON.stringify({ files: oldOrder })).digest('hex'));
   });
 
+  it('reuses only proven equal digests, including stable collation ties', () => {
+    const entries = [['__proto__', { hash: 'p' }], ['é.ts', { hash: 'a' }], ['e\u0301.ts', { hash: 'b' }]];
+    const indexedFiles = Object.fromEntries(entries);
+    for (const currentFiles of [Object.fromEntries(entries), Object.fromEntries([...entries].reverse()),
+      { ...indexedFiles, 'é.ts': { hash: 'changed' } }, {}]) {
+      const a = evaluateCorpusFreshness({ indexedFiles, currentFiles, indexedGenerationFingerprint: null,
+        lastIndexed: '2026-01-01', ageIsStale: false });
+      expect(a.indexedGenerationFingerprint).toBe(computeIndexGenerationFingerprint(indexedFiles));
+      expect(a.currentGenerationFingerprint).toBe(computeIndexGenerationFingerprint(currentFiles));
+    }
+    const supplied = evaluateCorpusFreshness({ indexedFiles, currentFiles: indexedFiles,
+      indexedGenerationFingerprint: 'caller-supplied', lastIndexed: '2026-01-01', ageIsStale: false });
+    expect(supplied.staleCauses).toEqual(['generation_changed']);
+  });
+
   it('classifies generation/content/add/delete causes without using age', () => {
     const indexed = {
       'a.ts': { hash: 'aaa' },

@@ -61,20 +61,20 @@ export function evaluateCorpusFreshness(input: CorpusFreshnessInput): CorpusFres
     causes.add('age');
   }
 
-  const indexedPaths = new Set(Object.keys(input.indexedFiles));
-  const currentPaths = new Set(Object.keys(input.currentFiles));
+  const indexedPaths = Object.keys(input.indexedFiles);
+  const currentPaths = Object.keys(input.currentFiles);
 
   let filesAdded = 0;
   let filesDeleted = 0;
   let filesContentChanged = 0;
 
   for (const path of currentPaths) {
-    if (!indexedPaths.has(path)) {
+    if (!Object.prototype.propertyIsEnumerable.call(input.indexedFiles, path)) {
       filesAdded += 1;
     }
   }
   for (const path of indexedPaths) {
-    if (!currentPaths.has(path)) {
+    if (!Object.prototype.propertyIsEnumerable.call(input.currentFiles, path)) {
       filesDeleted += 1;
       continue;
     }
@@ -88,14 +88,19 @@ export function evaluateCorpusFreshness(input: CorpusFreshnessInput): CorpusFres
   if (filesContentChanged > 0) causes.add('content_changed');
 
   const currentGenerationFingerprint =
-    Object.keys(input.currentFiles).length > 0 || Object.keys(input.indexedFiles).length > 0
+    currentPaths.length > 0 || indexedPaths.length > 0
       ? computeIndexGenerationFingerprint(input.currentFiles)
       : null;
 
+  // localeCompare can tie distinct Unicode filenames; keep the stable-sort
+  // insertion order in the proof, not just equality of the two path/hash sets.
+  const sameOrderedEntries = input.indexedGenerationFingerprint === null &&
+    !filesAdded && !filesDeleted && !filesContentChanged &&
+    indexedPaths.every((path, i) => path === currentPaths[i]);
   const indexedGenerationFingerprint =
     input.indexedGenerationFingerprint ??
-    (Object.keys(input.indexedFiles).length > 0
-      ? computeIndexGenerationFingerprint(input.indexedFiles)
+    (indexedPaths.length > 0
+      ? (sameOrderedEntries ? currentGenerationFingerprint : computeIndexGenerationFingerprint(input.indexedFiles))
       : null);
 
   if (
@@ -110,7 +115,7 @@ export function evaluateCorpusFreshness(input: CorpusFreshnessInput): CorpusFres
   // observe a matching current generation for a non-empty indexed corpus.
   if (
     indexedGenerationFingerprint &&
-    Object.keys(input.indexedFiles).length > 0 &&
+    indexedPaths.length > 0 &&
     !currentGenerationFingerprint
   ) {
     causes.add('generation_changed');
