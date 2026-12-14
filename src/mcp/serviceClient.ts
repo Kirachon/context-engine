@@ -160,6 +160,8 @@ export interface IndexStatus {
   indexedGenerationFingerprint?: string | null;
   /** Live corpus generation fingerprint computed at status time (additive). */
   currentGenerationFingerprint?: string | null;
+  /** A read failed while checking the current corpus against the saved index. */
+  freshnessCheckIncomplete?: boolean;
   /**
    * R6 — additive subsystem health. Legacy fields above are unchanged;
    * overall never collapses unknown/unavailable critical subsystems to
@@ -2306,6 +2308,7 @@ export class ContextServiceClient {
       this.indexStatus = {
         ...this.indexStatus,
         isStale: ageIsStale,
+        freshnessCheckIncomplete: undefined,
         staleCauses: staleCauses.length > 0 ? staleCauses : undefined,
         indexedGenerationFingerprint: this.indexStatus.indexedGenerationFingerprint ?? null,
         currentGenerationFingerprint: this.indexStatus.currentGenerationFingerprint ?? null,
@@ -2320,6 +2323,7 @@ export class ContextServiceClient {
       this.indexStatus = {
         ...this.indexStatus,
         isStale: true,
+        freshnessCheckIncomplete: true,
         currentGenerationFingerprint: null,
         staleCauses: ageIsStale ? (this.indexStatus.lastIndexed ? ['age'] : ['unindexed']) : undefined,
       };
@@ -2363,6 +2367,7 @@ export class ContextServiceClient {
     this.indexStatus = {
       ...this.indexStatus,
       isStale: assessment.isStale,
+      freshnessCheckIncomplete: undefined,
       staleCauses: assessment.staleCauses.length > 0 ? assessment.staleCauses : undefined,
       indexedGenerationFingerprint: assessment.indexedGenerationFingerprint,
       currentGenerationFingerprint: assessment.currentGenerationFingerprint,
