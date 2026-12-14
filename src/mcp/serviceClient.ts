@@ -23,7 +23,7 @@ import { fileURLToPath } from 'url';
 import { Worker } from 'worker_threads';
 import type { WorkerMessage } from '../worker/messages.js';
 import { featureEnabled } from '../config/features.js';
-import { envInt, envMs } from '../config/env.js';
+import { envBool, envInt, envMs } from '../config/env.js';
 import { resetWatchedScope, watchedPolicy, watchedScope } from '../internal/discovery/watchedPolicy.js';
 import { checkPathEligibility } from '../internal/discovery/discoveryManifest.js';
 import type { CompiledIgnoreRules } from '../internal/discovery/ignoreCompiler.js';
@@ -2276,7 +2276,8 @@ export class ContextServiceClient {
   }
 
   private discoverFilesSync(
-    dirPath: string, relativeTo: string = this.workspacePath, rules = watchedPolicy(this)?.rules
+    dirPath: string, relativeTo: string = this.workspacePath, rules = watchedPolicy(this)?.rules,
+    localPatterns?: string[]
   ): string[] {
     const files: string[] = [];
     try {
@@ -2291,11 +2292,11 @@ export class ContextServiceClient {
         if (entry.isDirectory() && DEFAULT_EXCLUDED_DIRS.has(entry.name)) {
           continue;
         }
-        if (this.shouldIgnorePath(relativePath, entry.isDirectory(), rules)) {
+        if (this.shouldIgnorePath(relativePath, entry.isDirectory(), rules, localPatterns)) {
           continue;
         }
         if (entry.isDirectory()) {
-          files.push(...this.discoverFilesSync(fullPath, relativeTo, rules));
+          files.push(...this.discoverFilesSync(fullPath, relativeTo, rules, localPatterns));
         } else if (entry.isFile() && this.shouldIndexFile(entry.name)) {
           files.push(relativePath);
         }
@@ -2307,14 +2308,14 @@ export class ContextServiceClient {
     return files;
   }
 
-  private discoverWorkspaceFilesSync(): string[] {
+  private discoverWorkspaceFilesSync(localPatterns?: string[]): string[] {
     const rules = watchedPolicy(this)?.rules;
-    if (!rules) this.loadIgnorePatterns();
+    if (!rules && !localPatterns) this.loadIgnorePatterns();
     const indexingRoots = this.rootsManager?.getIndexingRoots() ?? [this.workspacePath];
     const discovered = new Set<string>();
     for (const indexingRoot of indexingRoots) {
       if (rules && !this.isWatchedRootAllowed(indexingRoot, rules)) continue;
-      for (const filePath of this.discoverFilesSync(indexingRoot, this.workspacePath, rules)) {
+      for (const filePath of this.discoverFilesSync(indexingRoot, this.workspacePath, rules, localPatterns)) {
         discovered.add(filePath);
       }
     }
@@ -2363,9 +2364,11 @@ export class ContextServiceClient {
     };
     let indexedState: IndexStateFile;
     let eligibleFiles: string[];
+    let localPatterns: string[] | undefined;
     try {
       indexedState = this.indexStateForActiveProvider(store.loadWithMetadata());
-      eligibleFiles = this.discoverWorkspaceFilesSync();
+      localPatterns = this.pollLocalIgnorePatterns() ? this.readIgnorePatterns(true) : undefined;
+      eligibleFiles = this.discoverWorkspaceFilesSync(localPatterns);
     } catch {
       return markIncomplete();
     }
@@ -2380,6 +2383,14 @@ export class ContextServiceClient {
       }
     }
 
+    if (localPatterns) {
+      try {
+        this.checkLocalIgnorePatterns(localPatterns);
+        this.acceptIgnorePatterns(localPatterns);
+      } catch {
+        return markIncomplete();
+      }
+    }
     const assessment = evaluateCorpusFreshness({
       lastIndexed: this.indexStatus.lastIndexed,
       ageIsStale,
@@ -2469,51 +2480,66 @@ export class ContextServiceClient {
     };
   }
 
-  /**
-   * Load ignore patterns from .gitignore and .contextignore files
-   */
-  private loadIgnorePatterns(): void {
-    if (this.ignorePatternsLoaded) return;
+  // Only the persisted, offline file-search path verifies a live corpus
+  // before each MCP lookup. Other providers and the watched policy own their
+  // own scope/caches; a glob refresh must not enable or bypass those paths.
+  private pollLocalIgnorePatterns(): boolean {
+    return this.retrievalProviderId === 'local_native' && this.isOfflineMode() &&
+      featureEnabled('index_state_store') && !watchedPolicy(this) &&
+      !featureEnabled('rollout_kill_switch') && !featureEnabled('retrieval_request_memo_v2') &&
+      !envBool('CE_INTERNAL_REQUEST_CACHE', false) && !featureEnabled('retrieval_hybrid_v1') &&
+      !featureEnabled('retrieval_chunk_search_v1') && !featureEnabled('retrieval_sqlite_fts5_v1') &&
+      !featureEnabled('retrieval_lancedb_v1');
+  }
 
-    this.ignorePatterns = [...DEFAULT_EXCLUDED_PATTERNS];
-    const debugIndex = process.env.CE_DEBUG_INDEX === 'true';
-
-    // Try to load .gitignore
-    const gitignorePath = path.join(this.workspacePath, '.gitignore');
-    if (fs.existsSync(gitignorePath)) {
+  private readIgnorePatterns(strict: boolean): string[] {
+    const patterns = [...DEFAULT_EXCLUDED_PATTERNS];
+    for (const name of ['.gitignore', ...CONTEXT_IGNORE_FILES]) {
+      const file = path.join(this.workspacePath, name);
       try {
-        const content = fs.readFileSync(gitignorePath, 'utf-8');
-        const patterns = this.parseIgnoreFile(content);
-        this.ignorePatterns.push(...patterns);
-        if (debugIndex) {
-          console.error(`Loaded ${patterns.length} patterns from .gitignore`);
+        let text: string;
+        if (strict) {
+          const entry = fs.lstatSync(file, { throwIfNoEntry: false });
+          if (!entry) continue;
+          if (!entry.isFile() || entry.size > MAX_FILE_SIZE) throw new Error('Invalid ignore file');
+          text = new TextDecoder('utf-8', { fatal: true }).decode(fs.readFileSync(file));
+          if (text.includes('\0')) throw new Error('Invalid ignore file');
+        } else {
+          if (!fs.existsSync(file)) continue;
+          text = fs.readFileSync(file, 'utf-8');
         }
+        const lines = this.parseIgnoreFile(text);
+        for (const pattern of lines) patterns.push(pattern);
+        if (process.env.CE_DEBUG_INDEX === 'true') console.error(`Loaded ${lines.length} patterns from ${name}`);
       } catch (error) {
-        console.error('Error loading .gitignore:', error);
+        if (strict) throw new Error(`Could not verify ${name}. Check the ignore file and retry indexing.`);
+        console.error(`Error loading ${name}:`, error);
       }
     }
+    return patterns;
+  }
 
-    // Try to load context ignore files (.contextignore plus the legacy compatibility alias)
-    for (const ignoreFileName of CONTEXT_IGNORE_FILES) {
-      const contextIgnorePath = path.join(this.workspacePath, ignoreFileName);
-      if (fs.existsSync(contextIgnorePath)) {
-        try {
-          const content = fs.readFileSync(contextIgnorePath, 'utf-8');
-          const patterns = this.parseIgnoreFile(content);
-          this.ignorePatterns.push(...patterns);
-          if (debugIndex) {
-            console.error(`Loaded ${patterns.length} patterns from ${ignoreFileName}`);
-          }
-        } catch (error) {
-          console.error(`Error loading ${ignoreFileName}:`, error);
-        }
-      }
+  private checkLocalIgnorePatterns(candidate: string[]): void {
+    const current = this.readIgnorePatterns(true);
+    if (watchedPolicy(this) || current.length !== candidate.length ||
+        current.some((pattern, i) => pattern !== candidate[i])) {
+      throw new Error('Ignore rules changed during discovery. Retry indexing.');
     }
+  }
 
-    if (debugIndex) {
-      console.error(`Total ignore patterns loaded: ${this.ignorePatterns.length}`);
+  private acceptIgnorePatterns(patterns: string[]): void {
+    if (this.ignorePatternsLoaded) {
+      if (patterns.length === this.ignorePatterns.length &&
+          patterns.every((pattern, i) => this.ignorePatterns[i] === pattern)) return;
+      this.invalidateCorpusResults();
+      this.ignoreGlobMatchers.clear();
     }
+    this.ignorePatterns = patterns;
     this.ignorePatternsLoaded = true;
+  }
+
+  private loadIgnorePatterns(): void {
+    if (!this.ignorePatternsLoaded) this.acceptIgnorePatterns(this.readIgnorePatterns(this.pollLocalIgnorePatterns()));
   }
 
   /**
@@ -2578,7 +2604,7 @@ export class ContextServiceClient {
    * - Other patterns match anywhere in the path
    */
   private shouldIgnorePath(
-    relativePath: string, directory = false, rules?: CompiledIgnoreRules
+    relativePath: string, directory = false, rules?: CompiledIgnoreRules, patterns = this.ignorePatterns
   ): boolean {
     // Normalize path separators
     const normalizedPath = relativePath.replace(/\\/g, '/');
@@ -2592,7 +2618,7 @@ export class ContextServiceClient {
         rules.matchesIgnoreRule(normalizedPath, directory ? 'directory' : 'file');
     }
 
-    for (const rawPattern of this.ignorePatterns) {
+    for (const rawPattern of patterns) {
       let pattern = rawPattern;
 
       // Skip negation patterns (gitignore !pattern)
@@ -2859,9 +2885,10 @@ export class ContextServiceClient {
    * Recursively discover all indexable files in a directory
    */
   private async discoverFiles(
-    dirPath: string, relativeTo: string = dirPath, rules?: CompiledIgnoreRules, requireComplete = false
+    dirPath: string, relativeTo: string = dirPath, rules?: CompiledIgnoreRules, requireComplete = false,
+    localPatterns?: string[]
   ): Promise<string[]> {
-    if (!rules) this.loadIgnorePatterns();
+    if (!rules && !localPatterns) this.loadIgnorePatterns();
 
     const debugIndex = process.env.CE_DEBUG_INDEX === 'true';
 
@@ -2888,7 +2915,7 @@ export class ContextServiceClient {
         }
 
         // Check against loaded ignore patterns
-        if (this.shouldIgnorePath(relativePath, entry.isDirectory(), rules)) {
+        if (this.shouldIgnorePath(relativePath, entry.isDirectory(), rules, localPatterns)) {
           if (debugIndex) {
             console.error(`Skipping ignored path: ${relativePath}`);
           }
@@ -2896,7 +2923,7 @@ export class ContextServiceClient {
         }
 
         if (entry.isDirectory()) {
-          const subFiles = await this.discoverFiles(fullPath, relativeTo, rules, requireComplete);
+          const subFiles = await this.discoverFiles(fullPath, relativeTo, rules, requireComplete, localPatterns);
           files.push(...subFiles);
         } else if (entry.isFile() && this.shouldIndexFile(entry.name)) {
           files.push(relativePath);
@@ -2943,14 +2970,14 @@ export class ContextServiceClient {
   }
 
   private async discoverWorkspaceFiles(
-    rules = watchedPolicy(this)?.rules, requireComplete = false
+    rules = watchedPolicy(this)?.rules, requireComplete = false, localPatterns?: string[]
   ): Promise<string[]> {
     const indexingRoots = this.rootsManager?.getIndexingRoots() ?? [this.workspacePath];
     const discovered = new Set<string>();
 
     for (const indexingRoot of indexingRoots) {
       if (rules && !this.isWatchedRootAllowed(indexingRoot, rules)) continue;
-      const files = await this.discoverFiles(indexingRoot, this.workspacePath, rules, requireComplete);
+      const files = await this.discoverFiles(indexingRoot, this.workspacePath, rules, requireComplete, localPatterns);
       for (const filePath of files) {
         discovered.add(filePath);
       }
@@ -4054,11 +4081,15 @@ export class ContextServiceClient {
     const policy = watchedPolicy(this);
     const scope = watchedScope(this);
     const rules = refreshRules ? policy?.readRules() : policy?.rules;
-    if (!rules) this.loadIgnorePatterns();
+    // Stage a single immutable rule set; an interrupted walk must not
+    // partially replace the accepted scope or mix old and new rules.
+    const localPatterns = this.pollLocalIgnorePatterns() ? this.readIgnorePatterns(true) : undefined;
+    const roots = localPatterns ? this.rootsManager?.getAllowedRoots() : undefined;
+    if (!rules && !localPatterns) this.loadIgnorePatterns();
     const store = this.getIndexStateStore();
     const expectedRevision = store?.revision();
     const prior = store ? this.indexStateForActiveProvider(store.loadWithMetadata()) : null;
-    const filePaths = await this.discoverWorkspaceFiles(rules, true);
+    const filePaths = await this.discoverWorkspaceFiles(rules, true, localPatterns);
     checkCancelled();
     const indexedAtIso = new Date().toISOString();
     if (!rules && filePaths.length === 0) {
@@ -4130,7 +4161,13 @@ export class ContextServiceClient {
         feature_flags_snapshot: this.getCurrentIndexStateFeatureFlagsSnapshot(),
         generation_fingerprint: computeIndexGenerationFingerprint(nextFiles),
         files: nextFiles,
-      }, { throwOnError: true, expectedRevision, beforePublish: checkCancelled });
+      }, { throwOnError: true, expectedRevision, beforePublish: () => {
+        if (localPatterns) {
+          if (roots !== this.rootsManager?.getAllowedRoots()) throw new Error('Workspace roots changed during discovery.');
+          this.checkLocalIgnorePatterns(localPatterns);
+        }
+        checkCancelled();
+      } });
     } else {
       // Without a JSON state store, the marker is the primary artifact.
       this.writeLocalNativeStateMarker(indexedAtIso, checkCancelled);
@@ -4138,6 +4175,7 @@ export class ContextServiceClient {
     // No await between the last validation, atomic state replace and the
     // in-process revision swap. Search continues on the prior rules until here.
     if (policy && rules) policy.publish(rules);
+    if (localPatterns) this.acceptIgnorePatterns(localPatterns);
 
     await finalizeLocalNativeIndexLifecycle({
       indexedAtIso,
