@@ -201,6 +201,8 @@ export interface WorkspaceGraphStoreOptions {
 }
 
 export interface GraphRefreshOptions {
+  /** Reject an invalidated in-flight discovery before it can replace the cache or files. */
+  beforeApply?: () => void;
   forceRebuild?: boolean;
   indexedFiles?: Record<string, { hash: string; indexed_at?: string }>;
 }
@@ -1136,6 +1138,8 @@ export function createWorkspacePersistentGraphStore(
     const workspaceFingerprint = buildIndexStateWorkspaceFingerprint(workspacePath);
     const featureFlagsSnapshot = buildFeatureFlagsSnapshot();
     const collected = await collectSourceFiles(workspacePath, indexStatePath, refreshOptions?.indexedFiles);
+    // No await between this guard and adoption / publication.
+    refreshOptions?.beforeApply?.();
     if (collected.manifestUnavailable) {
       // Never fall back to a broad scan when the canonical manifest cannot
       // be resolved (rollback lever set, or discovery itself failed): stay

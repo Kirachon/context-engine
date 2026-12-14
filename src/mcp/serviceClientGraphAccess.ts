@@ -8,6 +8,7 @@ import {
   GRAPH_PAYLOAD_FILE_NAME,
   type GraphDegradedReason,
   type GraphPayloadFile,
+  type GraphRefreshOptions,
   type GraphStoreSnapshot,
   type WorkspacePersistentGraphStore,
 } from '../internal/graph/persistentGraphStore.js';
@@ -164,17 +165,46 @@ export class ServiceClientGraphAccess {
     }
   }
 
-  async refresh(
-    options?: { indexedFiles?: Record<string, { hash: string; indexed_at?: string }> }
-  ): Promise<void> {
-    const graphStore = await this.getStore();
-    if (!graphStore) {
+  async refresh(options?: Pick<GraphRefreshOptions, 'indexedFiles'>): Promise<void> {
+    const generation = this.cacheGeneration;
+    const indexedFiles = options?.indexedFiles;
+    if (!this.graphStoreLoad && indexedFiles !== undefined) {
+      // An indexed refresh validates the canonical manifest and persisted
+      // graph itself. Readers and clears must await that result, not an
+      // intermediate hydration of the previous generation.
+      this.graphStoreLoad = Promise.resolve().then(() => this.refreshStore(generation, indexedFiles));
+      await this.graphStoreLoad;
       return;
     }
 
+    // Reader-first and marker-only paths retain their normal hydration.
+    const store = await this.getStore();
+    if (store) await this.refreshStore(generation, indexedFiles, store);
+  }
+
+  private async refreshStore(
+    generation: number, indexedFiles: GraphRefreshOptions['indexedFiles'], existing?: WorkspacePersistentGraphStore
+  ): Promise<WorkspacePersistentGraphStore | null> {
+    if (generation !== this.cacheGeneration) return null;
+    let store = existing ?? null;
     try {
-      await graphStore.refresh({ indexedFiles: options?.indexedFiles });
+      if (!store) {
+        // A writer's explicit scope (including {}) may differ from the disk
+        // sidecar. Do not borrow or share another reader's mutable store.
+        clearSharedGraphStoreCache(this.options.workspacePath);
+        store = createWorkspacePersistentGraphStore({ workspacePath: this.options.workspacePath });
+      }
+      await store.refresh({
+        indexedFiles,
+        beforeApply: () => {
+          if (generation !== this.cacheGeneration) throw new Error('Graph cache was reset.');
+        },
+      });
+      if (generation !== this.cacheGeneration) return null;
+      this.graphStore = store;
+      return store;
     } catch (error) {
+      if (generation !== this.cacheGeneration) return null;
       this.options.logWarning?.(
         formatScopedLog(
           `[ContextServiceClient] Graph artifact refresh failed; non-graph retrieval will continue. ${
@@ -183,6 +213,10 @@ export class ServiceClientGraphAccess {
         )
       );
       this.clearCache();
+      // A failed first refresh leaves a new, empty store. Let an already
+      // queued clear remove old artifacts, without caching a failed load or
+      // returning an older store's payload to readers.
+      return existing ? null : store;
     }
   }
 

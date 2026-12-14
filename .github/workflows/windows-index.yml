@@ -62,6 +62,7 @@ jobs:
             'tests/internal/graph/incrementalGraph.test.ts',
             'tests/mcp/safeRebuild.test.ts',
             'tests/mcp/graphHydrationConcurrency.test.ts',
+            'tests/mcp/coldGraphRefresh.test.ts',
             'tests/mcp/safeIncremental.test.ts',
             'tests/mcp/localIndexEligibility.test.ts',
             'tests/mcp/localIgnoreReload.test.ts',
