@@ -172,7 +172,7 @@ export function questionPassage(q: Question, path: string, content: string) {
   if (decision) {
     const { start, length, bonus } = decision;
     const hit = excerpt(content, start, start + 1, length);
-    return { path, ...hit, __score: score + factor * bonus };
+    return { path, ...hit, decisionPassage: true as const, __score: score + factor * bonus };
   }
   return { path, ...excerpt(content, first, last), __score: score };
 }

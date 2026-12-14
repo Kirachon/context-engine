@@ -142,6 +142,8 @@ export interface SearchResult {
   chunkId?: string;
   /** Internal local snippets whose ranking already uses term proximity. */
   questionPassage?: true;
+  /** A named decision body, not just a text window mentioning the topic. */
+  decisionPassage?: true;
 }
 
 export type { IndexStaleCause };
@@ -1914,11 +1916,12 @@ export class ContextServiceClient {
     });
     this.retrievalProviderId = this.retrievalProvider.id;
     // Neither passage scorer changes the stored index or runs on a remote provider.
-    this.freshnessQuestions = this.retrievalProviderId === 'local_native' && envBool('CONTEXT_ENGINE_OFFLINE_ONLY', false)
+    this.freshnessQuestions = this.retrievalProviderId === 'local_native'
       && featureEnabled('index_state_store') && !featureEnabled('rollout_kill_switch')
       && !this.isLexicalSqliteSearchEnabled() && !this.isChunkAwareExactSearchEnabled()
       && !featureEnabled('retrieval_lancedb_v1');
-    this.questionPassages = this.freshnessQuestions && envBool('CE_RETRIEVAL_QUESTION_PASSAGES_V1', false)
+    this.questionPassages = this.freshnessQuestions && envBool('CONTEXT_ENGINE_OFFLINE_ONLY', false)
+      && envBool('CE_RETRIEVAL_QUESTION_PASSAGES_V1', false)
       && envPerfProfile() === 'default' && !featureEnabled('retrieval_request_memo_v2')
       && !envBool('CE_INTERNAL_REQUEST_CACHE', false) && !featureEnabled('retrieval_hybrid_v1')
       && !envBool('CE_WATCHER_POLICY_REFRESH', false);
@@ -3780,7 +3783,9 @@ export class ContextServiceClient {
     const marker = this.getIndexFingerprint();
     if (marker === 'no-state' || marker === 'unknown') return null;
     const key = checked ? `${marker}:corpus=${current}` : marker;
-    if (this.freshnessQuestions && query && parseFreshnessQuestion(query)) return key + ':freshness-questions-v1';
+    if (this.freshnessQuestions && query && parseFreshnessQuestion(query)) {
+      return key + (this.isOfflineMode() ? ':freshness-questions-v1' : ':freshness-questions-online-v1');
+    }
     return this.questionPassages ? key + ':question-passages-v1' : key;
   }
 
@@ -4880,6 +4885,16 @@ export class ContextServiceClient {
     const normalizedScope = this.normalizePathScopeOptions(options);
     const retrievalProvider = this.getActiveRetrievalProviderId();
     this.setLastSearchDiagnostics(null);
+
+    // A healthy local index may already contain the decision body. Keep
+    // ordinary mentions, scoped searches and uncertain results on the provider.
+    const questionScope = !normalizedScope && topK <= 10 && this.getQuestionMemoScope(query);
+    if (questionScope && !this.isOfflineMode()) {
+      const local = await this.localKeywordSearch(query, topK, options).catch(() => []);
+      options?.signal?.throwIfAborted();
+      if (local[0]?.decisionPassage && questionScope === this.getQuestionMemoScope(query)) return local;
+      this.setLastSearchDiagnostics(null);
+    }
 
     // Use commit-aware cache key when reactive mode is enabled. maxOutputLength is
     // result-affecting (it truncates/limits returned content) so it MUST be part of
@@ -6358,7 +6373,9 @@ export class ContextServiceClient {
     const bypassCache = options?.bypassCache === true;
     const normalizedScope = this.normalizePathScopeOptions(options);
     const watchScope = watchedScope(this);
-    const cacheKey = this.getKeywordFallbackSearchCacheKey(query, topK, normalizedScope);
+    const baseKey = this.getKeywordFallbackSearchCacheKey(query, topK, normalizedScope);
+    const questionScope = !normalizedScope && topK <= 10 && this.getQuestionMemoScope(query);
+    const cacheKey = questionScope ? JSON.stringify([baseKey, questionScope]) : baseKey;
     if (!bypassCache) {
       const cached = this.getCachedKeywordFallbackSearch(cacheKey);
       if (cached) {
