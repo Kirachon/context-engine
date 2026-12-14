@@ -25,7 +25,7 @@ import { featureEnabled } from '../config/features.js';
 import { envBool, envInt, envMs } from '../config/env.js';
 import { resetWatchedScope, watchedPolicy, watchedScope } from '../internal/discovery/watchedPolicy.js';
 import { checkPathEligibility } from '../internal/discovery/discoveryManifest.js';
-import { IgnoreGlobMatcher, type CompiledIgnoreRules } from '../internal/discovery/ignoreCompiler.js';
+import { compileIgnoreRules, IgnoreGlobMatcher, type CompiledIgnoreRules } from '../internal/discovery/ignoreCompiler.js';
 import { incCounter, observeDurationMs, setGauge } from '../metrics/metrics.js';
 import { formatRequestLogPrefix } from '../telemetry/requestContext.js';
 import { assertPathInsideWorkspace, resolveRealPathInsideWorkspace } from '../workspace/pathValidation.js';
@@ -92,6 +92,7 @@ import {
 } from '../internal/connectors/registry.js';
 import {
   createHeuristicChunkParser,
+  extractDeclarationMetadata,
   type ChunkRecord,
 } from '../internal/retrieval/chunking.js';
 import { createTreeSitterChunkParser } from '../internal/retrieval/treeSitterChunkParser.js';
@@ -243,6 +244,15 @@ function isDeclarationLikeSymbolLine(line: string, symbol: string): boolean {
   ];
 
   return declarationPatterns.some((pattern) => pattern.test(trimmed));
+}
+
+// A bare call and a method declaration both begin with the symbol and "(".
+// Only relax the fallback's declaration filter for complete call statements.
+function isStandaloneSymbolCall(lines: string[], index: number, symbol: string): boolean {
+  const line = lines[index].trim();
+  return line.startsWith(symbol)
+    && /^\s*\(.*\)\s*;?\s*(?:\/\/.*)?$/.test(line.slice(symbol.length))
+    && !(lines[index + 1] ?? '').trimStart().startsWith('{');
 }
 
 function buildSymbolReferenceSnippet(
@@ -3221,24 +3231,76 @@ export class ContextServiceClient {
     return value.replace(/\\/g, '/');
   }
 
-  private readSnippetFromFile(
-    fileCache: Map<string, string>,
-    filePath: string,
-    lineNumber: number
-  ): Promise<{ snippet: string; startLine: number; endLine: number } | null> {
-    return (async () => {
-      const normalizedPath = this.normalizeGraphPath(filePath);
-      let content = fileCache.get(normalizedPath);
-      if (content === undefined) {
-        try {
-          content = await this.getFile(normalizedPath);
-        } catch {
-          return null;
+  // Graph discovery honors negation; the legacy local index does not.
+  // A subroot also skips ancestor checks in an ordinary directory walk.
+  // Require both scopes, without changing the client's accepted rules.
+  private symbolReadScope() {
+    const policy = watchedPolicy(this);
+    const legacy = policy ? undefined : this.readIgnorePatterns(true);
+    const rules = policy?.readRules() ?? compileIgnoreRules({ workspacePath: this.workspacePath }, 'strict');
+    const allowed = (file: string) => {
+      if (!legacy) return true;
+      const parts = this.normalizeGraphPath(file).split('/');
+      let current = '';
+      return parts.every((part, i) => {
+        current = current ? current + '/' + part : part;
+        return !this.shouldIgnorePath(current, i < parts.length - 1, undefined, legacy);
+      });
+    };
+    return { rules, allowed };
+  }
+
+  // A ready graph is a snapshot, not a lease on its sources. Validate just
+  // the paths in this response, once each, and build snippets from those reads.
+  private async liveGraphSnippets(
+    payload: GraphPayloadFile,
+    sites: { path: string; name: string; line: number; end?: number }[]
+  ): Promise<ReturnType<typeof buildSymbolReferenceSnippet>[] | null> {
+    const roots = this.rootsManager?.getAllowedRoots();
+    const hashes = new Map(payload.files.map(file => [file.path, file.hash]));
+    const sources = new Map<string, string>();
+    const snippets: ReturnType<typeof buildSymbolReferenceSnippet>[] = [];
+    try {
+      const { rules, allowed } = this.symbolReadScope();
+      for (const site of sites) {
+        let content = sources.get(site.path);
+        if (content === undefined) {
+          if (this.rootsManager && !this.rootsManager.isRelativePathAllowed(site.path)) return null;
+          if (!allowed(site.path) || !(await checkPathEligibility(this.workspacePath, site.path, rules)).eligible) return null;
+          content = await this.getFile(site.path);
+          // files[].hash is the index digest (possibly EOL-normalized),
+          // not the raw-byte hash used by the graph parser's transient cache.
+          if (this.hashContent(content) !== hashes.get(site.path)) return null;
+          sources.set(site.path, content);
         }
-        fileCache.set(normalizedPath, content);
+        const lines = content.split(/\r?\n/);
+        const end = site.end ?? site.line;
+        if (site.line < 1 || end > lines.length ||
+            !lines.slice(site.line - 1, end).some(line => line.includes(site.name))) return null;
+        snippets.push(buildSymbolReferenceSnippet(content, site.line - 1));
       }
-      return buildSymbolReferenceSnippet(content, Math.max(0, lineNumber - 1));
-    })();
+    } catch {
+      return null;
+    }
+    return roots === this.rootsManager?.getAllowedRoots() ? snippets : null;
+  }
+
+  private async symbolFallback(
+    symbol: string, topK: number, options: (PathScopeInput & { bypassCache?: boolean }) | undefined, stale: boolean
+  ): Promise<SearchResult[]> {
+    // A prior empty result cannot establish that a new name is absent.
+    if (!stale) return this.localKeywordSearch(symbol, topK, { ...options, bypassCache: true });
+    // Reuse the bounded, scope-first file scan, but never consult a stale
+    // result, file list, chunk or SQLite index for a rejected graph hit.
+    try {
+      const roots = this.rootsManager?.getAllowedRoots();
+      const { rules, allowed } = this.symbolReadScope();
+      const liveSymbolFiles = (await this.discoverWorkspaceFiles(rules)).filter(allowed);
+      const hits = await this.keywordFallbackSearch(symbol, topK, { ...options, bypassCache: true, liveSymbolFiles });
+      return roots === this.rootsManager?.getAllowedRoots() ? hits : [];
+    } catch {
+      return [];
+    }
   }
 
   private scoreGraphPath(pathValue: string): number {
@@ -5012,12 +5074,12 @@ export class ContextServiceClient {
     }
 
     const graphState = await this.getGraphNavigationSnapshot();
+    let stale = false;
     if (graphState.payload) {
       const scope = normalizePathScopeInput({
         includePaths: options?.includePaths,
         excludePaths: options?.excludePaths,
       });
-      const fileCache = new Map<string, string>();
       const matchingSymbols = graphState.payload.symbols
         .filter((candidate) => {
           if (!matchesNormalizedPathScope(candidate.path, scope)) {
@@ -5056,34 +5118,32 @@ export class ContextServiceClient {
           };
         });
         const maxScore = Math.max(...scored.map((entry) => entry.score));
-        const results = await Promise.all(scored.map(async ({ entry, score }) => {
-          const snippet = await this.readSnippetFromFile(fileCache, entry.symbol.path, entry.definition!.start_line);
-          return {
+        const snippets = await this.liveGraphSnippets(graphState.payload, scored.map(({ entry }) => ({
+          path: entry.symbol.path, name: entry.symbol.name,
+          line: entry.definition!.start_line, end: entry.definition!.end_line,
+        })));
+        if (snippets) {
+          this.setLastSymbolNavigationDiagnostics(
+            this.buildSymbolNavigationDiagnostics('symbol_search', 'graph', graphState, null)
+          );
+          return scored.map(({ entry, score }, index) => ({
             path: this.normalizeGraphPath(entry.symbol.path),
-            content: snippet?.snippet ?? entry.symbol.name,
+            content: snippets[index].snippet,
             lines: `${entry.definition!.start_line}-${entry.definition!.end_line}`,
             relevanceScore: maxScore > 0 ? Math.max(0, Math.min(1, score / maxScore)) : 0,
             matchType: 'keyword' as const,
             retrievedAt: new Date().toISOString(),
             chunkId: `${this.normalizeGraphPath(entry.symbol.path)}#graph-symbol-${entry.definition!.start_line}`,
-          };
-        }));
-
-        this.setLastSymbolNavigationDiagnostics(
-          this.buildSymbolNavigationDiagnostics('symbol_search', 'graph', graphState, null)
-        );
-        return results;
+          }));
+        }
+        stale = true;
       }
     }
 
-    const fallbackReason = graphState.payload
+    const fallbackReason = stale ? 'graph_stale' : graphState.payload
       ? (scopeApplied({ includePaths: options?.includePaths, excludePaths: options?.excludePaths }) ? 'graph_scope_filtered' : 'graph_symbol_not_found')
       : graphState.fallbackReason;
-    const results = await this.localKeywordSearch(trimmedSymbol, topK, {
-      bypassCache: options?.bypassCache,
-      includePaths: options?.includePaths,
-      excludePaths: options?.excludePaths,
-    });
+    const results = await this.symbolFallback(trimmedSymbol, topK, options, stale);
     this.setLastSymbolNavigationDiagnostics(
       this.buildSymbolNavigationDiagnostics('symbol_search', 'heuristic_fallback', graphState, fallbackReason)
     );
@@ -5106,12 +5166,12 @@ export class ContextServiceClient {
     }
 
     const graphState = await this.getGraphNavigationSnapshot();
+    let stale = false;
     if (graphState.payload) {
       const scope = normalizePathScopeInput({
         includePaths: options?.includePaths,
         excludePaths: options?.excludePaths,
       });
-      const fileCache = new Map<string, string>();
       const definitionBySymbolId = new Map(
         graphState.payload.definitions.map((definition) => [definition.symbol_id, definition] as const)
       );
@@ -5137,36 +5197,31 @@ export class ContextServiceClient {
 
       if (referenceCandidates.length > 0) {
         const maxScore = Math.max(...referenceCandidates.map((entry) => entry.score));
-        const results = await Promise.all(referenceCandidates.map(async ({ reference, score }) => {
-          const snippet = await this.readSnippetFromFile(fileCache, reference.path, reference.line);
-          return {
+        const snippets = await this.liveGraphSnippets(graphState.payload, referenceCandidates.map(({ reference }) => ({
+          path: reference.path, name: reference.symbol_name, line: reference.line,
+        })));
+        if (snippets) {
+          this.setLastSymbolNavigationDiagnostics(
+            this.buildSymbolNavigationDiagnostics('symbol_references', 'graph', graphState, null)
+          );
+          return referenceCandidates.map(({ reference, score }, index) => ({
             path: this.normalizeGraphPath(reference.path),
-            content: snippet?.snippet ?? trimmedSymbol,
-            lines: snippet ? `${snippet.startLine}-${snippet.endLine}` : `${reference.line}-${reference.line}`,
+            content: snippets[index].snippet,
+            lines: `${snippets[index].startLine}-${snippets[index].endLine}`,
             relevanceScore: maxScore > 0 ? Math.max(0, Math.min(1, score / maxScore)) : 0,
             matchType: 'keyword' as const,
             retrievedAt: new Date().toISOString(),
             chunkId: `${this.normalizeGraphPath(reference.path)}#graph-ref-L${reference.line}`,
-          };
-        }));
-
-        this.setLastSymbolNavigationDiagnostics(
-          this.buildSymbolNavigationDiagnostics('symbol_references', 'graph', graphState, null)
-        );
-        return results;
+          }));
+        }
+        stale = true;
       }
     }
 
+    const fallbackReason = stale ? 'graph_stale' : graphState.payload ? 'graph_reference_not_found' : graphState.fallbackReason;
     const candidateLimit = Math.min(Math.max(topK * 12, 60), 200);
-    const keywordCandidates = await this.localKeywordSearch(trimmedSymbol, candidateLimit, {
-      bypassCache: options?.bypassCache,
-      includePaths: options?.includePaths,
-      excludePaths: options?.excludePaths,
-    });
-    if (keywordCandidates.length === 0) {
-      return [];
-    }
-
+    const keywordCandidates = await this.symbolFallback(trimmedSymbol, candidateLimit, options, stale);
+    if (!stale && keywordCandidates.length === 0) return [];
     const symbolPattern = buildSymbolUsagePattern(trimmedSymbol);
     const retrievedAt = new Date().toISOString();
     const candidates: Array<SearchResult & { __score: number }> = [];
@@ -5195,7 +5250,7 @@ export class ContextServiceClient {
         if (!symbolPattern.test(line)) {
           continue;
         }
-        if (isDeclarationLikeSymbolLine(line, trimmedSymbol)) {
+        if (isDeclarationLikeSymbolLine(line, trimmedSymbol) && !(stale && isStandaloneSymbolCall(lines, index, trimmedSymbol))) {
           continue;
         }
         if (firstReferenceLineIndex === -1) {
@@ -5233,7 +5288,7 @@ export class ContextServiceClient {
           'symbol_references',
           'heuristic_fallback',
           graphState,
-          graphState.payload ? 'graph_reference_not_found' : graphState.fallbackReason
+          fallbackReason
         )
       );
       return [];
@@ -5252,7 +5307,7 @@ export class ContextServiceClient {
         'symbol_references',
         'heuristic_fallback',
         graphState,
-        graphState.payload ? 'graph_reference_not_found' : graphState.fallbackReason
+        fallbackReason
       )
     );
     return results;
@@ -5273,6 +5328,7 @@ export class ContextServiceClient {
     }
 
     const graphState = await this.getGraphNavigationSnapshot();
+    let stale = false;
     if (graphState.payload) {
       const scope = normalizePathScopeInput({
         includePaths: options?.includePaths,
@@ -5304,35 +5360,37 @@ export class ContextServiceClient {
 
       if (definitionCandidates.length > 0) {
         const best = definitionCandidates[0]!;
-        const snippet = await this.readSnippetFromFile(new Map<string, string>(), best.symbol.path, best.definition!.start_line);
-        const metadata = this.buildSymbolNavigationDiagnostics('symbol_definition', 'graph', graphState, null);
-        this.setLastSymbolNavigationDiagnostics(metadata);
-        return {
-          found: true,
-          symbol: trimmedSymbol,
-          file: this.normalizeGraphPath(best.symbol.path),
-          line: best.definition!.start_line,
-          column: 1,
-          kind: classifySymbolDefinitionKind(snippet?.snippet ?? best.symbol.name, trimmedSymbol) || 'unknown',
-          snippet: snippet?.snippet ?? best.symbol.name,
-          score: Math.round(best.score * 100) / 100,
-          metadata,
-        };
+        const snippets = await this.liveGraphSnippets(graphState.payload, [{
+          path: best.symbol.path, name: best.symbol.name, line: best.definition!.start_line, end: best.definition!.end_line,
+        }]);
+        if (snippets) {
+          const metadata = this.buildSymbolNavigationDiagnostics('symbol_definition', 'graph', graphState, null);
+          this.setLastSymbolNavigationDiagnostics(metadata);
+          return {
+            found: true,
+            symbol: trimmedSymbol,
+            file: this.normalizeGraphPath(best.symbol.path),
+            line: best.definition!.start_line,
+            column: 1,
+            kind: classifySymbolDefinitionKind(snippets[0].snippet, trimmedSymbol) || 'unknown',
+            snippet: snippets[0].snippet,
+            score: Math.round(best.score * 100) / 100,
+            metadata,
+          };
+        }
+        stale = true;
       }
     }
 
+    const fallbackReason = stale ? 'graph_stale' : graphState.payload ? 'graph_definition_not_found' : graphState.fallbackReason;
     const candidateLimit = 200;
-    const keywordCandidates = await this.localKeywordSearch(trimmedSymbol, candidateLimit, {
-      bypassCache: options?.bypassCache,
-      includePaths: options?.includePaths,
-      excludePaths: options?.excludePaths,
-    });
+    const keywordCandidates = await this.symbolFallback(trimmedSymbol, candidateLimit, options, stale);
     if (keywordCandidates.length === 0) {
       const metadata = this.buildSymbolNavigationDiagnostics(
         'symbol_definition',
         'heuristic_fallback',
         graphState,
-        graphState.payload ? 'graph_definition_not_found' : graphState.fallbackReason
+        fallbackReason
       );
       this.setLastSymbolNavigationDiagnostics(metadata);
       return { found: false, symbol: trimmedSymbol, metadata };
@@ -5380,6 +5438,15 @@ export class ContextServiceClient {
 
         const trimmedLine = line.trim();
         const isImport = /^import\b/.test(trimmedLine);
+        if (stale) {
+          // The old declaration vanished. A quoted signature, comment,
+          // import or bare invocation must not become its replacement.
+          const header = extractDeclarationMetadata(trimmedLine);
+          const method = /^(?:(?:async|get|set)\s+)?\*?([\w$]+)\s*\(/.exec(trimmedLine)?.[1];
+          if (header.symbolName !== trimmedSymbol && method !== trimmedSymbol) continue;
+          if ((header.symbolKind === 'method' || method === trimmedSymbol) &&
+              !/\)\s*(?::[^;{}]*)?\s*\{/.test(trimmedLine)) continue;
+        }
         const exactCase = line.includes(trimmedSymbol);
         const kind = isImport ? 'unknown' : classifySymbolDefinitionKind(line, trimmedSymbol);
         const columnIndex = line.indexOf(trimmedSymbol);
@@ -5406,7 +5473,7 @@ export class ContextServiceClient {
         'symbol_definition',
         'heuristic_fallback',
         graphState,
-        graphState.payload ? 'graph_definition_not_found' : graphState.fallbackReason
+        fallbackReason
       );
       this.setLastSymbolNavigationDiagnostics(metadata);
       return { found: false, symbol: trimmedSymbol, metadata };
@@ -5447,7 +5514,7 @@ export class ContextServiceClient {
       'symbol_definition',
       'heuristic_fallback',
       graphState,
-      graphState.payload ? 'graph_definition_not_found' : graphState.fallbackReason
+      fallbackReason
     );
     this.setLastSymbolNavigationDiagnostics(metadata);
     return {
@@ -5751,41 +5818,43 @@ export class ContextServiceClient {
     }
 
     const graphState = await this.getGraphNavigationSnapshot();
-    if (graphState.payload) {
-      const graphScope = normalizePathScopeInput({
-        includePaths: options?.includePaths,
-        excludePaths: options?.excludePaths,
-      });
-      const fileCache = new Map<string, string>();
-      let callers: CallRelationshipsCallerEntry[] = [];
-      let callees: CallRelationshipsCalleeEntry[] = [];
-
-      if (direction === 'callers' || direction === 'both') {
-        callers = await this.computeGraphCallers(graphState.payload, trimmedSymbol, topK, graphScope, fileCache);
-      }
-
-      if (direction === 'callees' || direction === 'both') {
-        callees = await this.computeGraphCallees(graphState.payload, trimmedSymbol, topK, graphScope, fileCache);
-      }
-
-      if (callers.length > 0 || callees.length > 0) {
-        const metadata = this.buildSymbolNavigationDiagnostics('call_relationships', 'graph', graphState, null);
-        this.setLastSymbolNavigationDiagnostics(metadata);
-        return {
-          symbol: trimmedSymbol,
-          callers,
-          callees,
-          metadata: {
+    let fallbackReason: SymbolNavigationFallbackReason = graphState.fallbackReason;
+    const graph = graphState.payload;
+    if (graph) {
+      const scope = normalizePathScopeInput(options);
+      const incoming = direction === 'callees' ? [] : this.selectGraphCallers(graph, trimmedSymbol, topK, scope);
+      const outgoing = direction === 'callers' ? [] : this.selectGraphCallees(graph, trimmedSymbol, topK, scope);
+      if (incoming.length || outgoing.length) {
+        const edges = [...incoming, ...outgoing].map(entry => entry.edge);
+        const proof = await this.liveCallSnippets(graph, edges, scope);
+        if (Array.isArray(proof)) {
+          const callers = incoming.map(({ file, line, score, callerSymbol }, i) => ({
+            file, line, snippet: proof[i].snippet, score, callerSymbol,
+          }));
+          const callees = outgoing.map(({ file, line, score, calleeSymbol }, i) => ({
+            file, line, snippet: proof[incoming.length + i].snippet, score, calleeSymbol,
+          }));
+          const metadata = this.buildSymbolNavigationDiagnostics('call_relationships', 'graph', graphState, null);
+          this.setLastSymbolNavigationDiagnostics(metadata);
+          return {
             symbol: trimmedSymbol,
-            direction,
-            totalCallers: callers.length,
-            totalCallees: callees.length,
-            resolutionBackend: metadata.backend,
-            fallbackReason: metadata.fallback_reason,
-            graphStatus: metadata.graph_status,
-            graphDegradedReason: metadata.graph_degraded_reason,
-          },
-        };
+            callers,
+            callees,
+            metadata: {
+              symbol: trimmedSymbol,
+              direction,
+              totalCallers: callers.length,
+              totalCallees: callees.length,
+              resolutionBackend: metadata.backend,
+              fallbackReason: metadata.fallback_reason,
+              graphStatus: metadata.graph_status,
+              graphDegradedReason: metadata.graph_degraded_reason,
+            },
+          };
+        }
+        fallbackReason = proof;
+      } else {
+        fallbackReason = 'graph_call_edge_not_found';
       }
     }
 
@@ -5793,7 +5862,7 @@ export class ContextServiceClient {
     let callees: CallRelationshipsCalleeEntry[] = [];
 
     if (direction === 'callers' || direction === 'both') {
-      callers = await this.computeCallers(trimmedSymbol, topK, options);
+      callers = await this.computeCallers(trimmedSymbol, topK, options, !!graph);
     }
 
     if (direction === 'callees' || direction === 'both') {
@@ -5801,10 +5870,7 @@ export class ContextServiceClient {
     }
 
     const metadata = this.buildSymbolNavigationDiagnostics(
-      'call_relationships',
-      'heuristic_fallback',
-      graphState,
-      graphState.payload ? 'graph_call_edge_not_found' : graphState.fallbackReason
+      'call_relationships', 'heuristic_fallback', graphState, fallbackReason
     );
     this.setLastSymbolNavigationDiagnostics(metadata);
     return {
@@ -5824,13 +5890,59 @@ export class ContextServiceClient {
     };
   }
 
-  private async computeGraphCallers(
+  // Only the ranked window and its target declarations need proof. Graph
+  // v1 gives same-file calls an ID. For unbound imports, accept only an
+  // unambiguous named declaration in the directly imported relative module.
+  private async liveCallSnippets(
+    graph: GraphPayloadFile, edges: GraphPayloadFile['call_edges'], scope: NormalizedPathScope
+  ): Promise<ReturnType<typeof buildSymbolReferenceSnippet>[] | 'graph_partial' | 'graph_scope_filtered' | 'graph_stale'> {
+    const targets = new Map<string, GraphPayloadFile['symbols'][number]>();
+    const key = (file: string, name: string) => JSON.stringify([file, name]);
+    const localIds = new Set(edges.flatMap(edge => edge.target_symbol_id ? [edge.target_symbol_id] : []));
+    const local = new Map<string, GraphPayloadFile['symbols'][number]>();
+    const named = new Map<string, GraphPayloadFile['symbols'][number] | null>();
+    const aliases = new Set(edges.filter(edge => !edge.target_symbol_id).map(edge => key(edge.path, edge.target_symbol_name)));
+    const imports = new Map<string, string | null>();
+    const importedNames = new Set<string>();
+    if (aliases.size) {
+      for (const item of graph.imports) {
+        if (!item.local_name || !item.imported_name || !/^\.\.?\/./.test(item.source)) continue;
+        const alias = key(item.path, item.local_name);
+        if (!aliases.has(alias)) continue;
+        // TypeScript projects often spell the eventual .js extension in imports.
+        const module = path.posix.join(path.posix.dirname(item.path), item.source).replace(/\.[jt]sx?$/, '');
+        imports.set(alias, imports.has(alias) ? null : key(module, item.imported_name));
+        importedNames.add(item.imported_name);
+      }
+    }
+    for (const symbol of graph.symbols) {
+      if (localIds.has(symbol.id)) local.set(symbol.id, symbol);
+      if (!importedNames.has(symbol.name) || !/\.tsx?$/.test(symbol.path)) continue;
+      const id = key(symbol.path.replace(/\.tsx?$/, ''), symbol.name);
+      named.set(id, named.has(id) ? null : symbol);
+    }
+    for (const edge of edges) {
+      const target = edge.target_symbol_id
+        ? local.get(edge.target_symbol_id)
+        : named.get(imports.get(key(edge.path, edge.target_symbol_name)) ?? '');
+      if (!target) return 'graph_partial';
+      if (!matchesNormalizedPathScope(target.path, scope)) return 'graph_scope_filtered';
+      targets.set(target.id, target);
+    }
+    return await this.liveGraphSnippets(graph, [
+      ...edges.map(edge => ({ path: edge.path, name: edge.target_symbol_name, line: edge.line })),
+      ...Array.from(targets.values(), target => ({
+        path: target.path, name: target.name, line: target.start_line, end: target.end_line,
+      })),
+    ]) ?? 'graph_stale';
+  }
+
+  private selectGraphCallers(
     payload: GraphPayloadFile,
     trimmedSymbol: string,
     topK: number,
-    scope: NormalizedPathScope,
-    fileCache: Map<string, string>
-  ): Promise<CallRelationshipsCallerEntry[]> {
+    scope: NormalizedPathScope
+  ) {
     const symbolIds = new Set(
       payload.symbols
         .filter((candidate) => candidate.name === trimmedSymbol)
@@ -5850,33 +5962,28 @@ export class ContextServiceClient {
       )
       .slice(0, Math.max(1, Math.min(200, topK * 6)));
 
-    const withSnippets = await Promise.all(candidates.map(async (edge) => {
-      const snippet = await this.readSnippetFromFile(fileCache, edge.path, edge.line);
+    return candidates.map(edge => {
       const sourceSymbol = edge.source_symbol_id ? symbolById.get(edge.source_symbol_id) ?? null : null;
       const score = 70 + edge.confidence * 20 + this.scoreGraphPath(edge.path) + (sourceSymbol ? 10 : 0);
       return {
         file: this.normalizeGraphPath(edge.path),
         line: edge.line,
-        snippet: snippet?.snippet ?? `${trimmedSymbol}(...)`,
+        edge,
         score: Math.round(score * 100) / 100,
         callerSymbol: sourceSymbol?.name,
         __score: score,
       };
-    }));
-
-    return withSnippets
-      .sort((left, right) => right.__score - left.__score || left.file.localeCompare(right.file) || left.line - right.line)
+    }).sort((left, right) => right.__score - left.__score || left.file.localeCompare(right.file) || left.line - right.line)
       .slice(0, topK)
       .map(({ __score, ...entry }) => entry);
   }
 
-  private async computeGraphCallees(
+  private selectGraphCallees(
     payload: GraphPayloadFile,
     trimmedSymbol: string,
     topK: number,
-    scope: NormalizedPathScope,
-    fileCache: Map<string, string>
-  ): Promise<CallRelationshipsCalleeEntry[]> {
+    scope: NormalizedPathScope
+  ) {
     const sourceCandidates = payload.symbols
       .filter((candidate) => candidate.name === trimmedSymbol && matchesNormalizedPathScope(candidate.path, scope))
       .map((candidate) => ({
@@ -5903,25 +6010,21 @@ export class ContextServiceClient {
       )
       .slice(0, Math.max(1, Math.min(200, topK * 6)));
 
-    const withSnippets = await Promise.all(candidates.map(async (edge) => {
-      const snippet = await this.readSnippetFromFile(fileCache, edge.path, edge.line);
+    return candidates.map(edge => {
       const score = 50 + edge.confidence * 20;
       return {
         file: this.normalizeGraphPath(edge.path),
         line: edge.line,
-        snippet: snippet?.snippet ?? `${edge.target_symbol_name}(...)`,
+        edge,
         score: Math.round(score * 100) / 100,
         calleeSymbol: edge.target_symbol_name,
         __score: score,
       };
-    }));
-
-    return withSnippets
-      .sort((left, right) =>
-        right.__score - left.__score
-        || left.calleeSymbol.localeCompare(right.calleeSymbol)
-        || left.line - right.line
-      )
+    }).sort((left, right) =>
+      right.__score - left.__score
+      || left.calleeSymbol.localeCompare(right.calleeSymbol)
+      || left.line - right.line
+    )
       .slice(0, topK)
       .map(({ __score, ...entry }) => entry);
   }
@@ -5929,14 +6032,11 @@ export class ContextServiceClient {
   private async computeCallers(
     trimmedSymbol: string,
     topK: number,
-    options?: { bypassCache?: boolean; includePaths?: string[]; excludePaths?: string[] }
+    options: (PathScopeInput & { bypassCache?: boolean }) | undefined,
+    verifyLive: boolean
   ): Promise<CallRelationshipsCallerEntry[]> {
     const candidateLimit = Math.min(Math.max(topK * 12, 60), 200);
-    const keywordCandidates = await this.localKeywordSearch(trimmedSymbol, candidateLimit, {
-      bypassCache: options?.bypassCache,
-      includePaths: options?.includePaths,
-      excludePaths: options?.excludePaths,
-    });
+    const keywordCandidates = await this.symbolFallback(trimmedSymbol, candidateLimit, options, verifyLive);
     if (keywordCandidates.length === 0) return [];
 
     const callSitePattern = buildCallSitePattern(trimmedSymbol);
@@ -5961,7 +6061,7 @@ export class ContextServiceClient {
       for (let index = 0; index < lines.length; index += 1) {
         const line = lines[index] ?? '';
         if (!callSitePattern.test(line)) continue;
-        if (isDeclarationLikeSymbolLine(line, trimmedSymbol)) continue;
+        if (isDeclarationLikeSymbolLine(line, trimmedSymbol) && !(verifyLive && isStandaloneSymbolCall(lines, index, trimmedSymbol))) continue;
 
         const snippet = buildSymbolReferenceSnippet(content, index);
         const enclosing = findEnclosingDeclaration(lines, index - 1);
@@ -6226,6 +6326,7 @@ export class ContextServiceClient {
       includePaths?: string[];
       excludePaths?: string[];
       signal?: AbortSignal;
+      liveSymbolFiles?: string[];
     }
   ): Promise<SearchResult[]> {
     const bypassCache = options?.bypassCache === true;
@@ -6359,7 +6460,7 @@ export class ContextServiceClient {
       return filterIndexedHits(chunkResults);
     };
 
-    if (this.isLexicalSqliteSearchEnabled()) {
+    if (!options?.liveSymbolFiles && this.isLexicalSqliteSearchEnabled()) {
       const lexicalSearchEngine = this.getLexicalSqliteSearchEngine();
       if (lexicalSearchEngine) {
         try {
@@ -6417,7 +6518,7 @@ export class ContextServiceClient {
       }
     }
 
-    if (!triedChunkSearch && retainedIndexedHits.length === 0 && this.isChunkAwareExactSearchEnabled()) {
+    if (!options?.liveSymbolFiles && !triedChunkSearch && retainedIndexedHits.length === 0 && this.isChunkAwareExactSearchEnabled()) {
       try {
         const scopedChunkResults = await runChunkSearch();
         if (scopedChunkResults.length > 0) {
@@ -6438,7 +6539,7 @@ export class ContextServiceClient {
     }
 
     const computeKeywordFallbackSearch = async (): Promise<SearchResult[]> => {
-      const allFiles = await this.getCachedFallbackFiles(options);
+      const allFiles = options?.liveSymbolFiles ?? await this.getCachedFallbackFiles(options);
       const scopedFiles = this.filterPathsByScope(allFiles, normalizedScope);
       let files = scopedFiles;
       if (retainedIndexedHits.length) {
