@@ -83,14 +83,16 @@ function clearSharedGraphStoreCache(workspacePath: string): void {
 
 export class ServiceClientGraphAccess {
   private graphStore: WorkspacePersistentGraphStore | null = null;
-  private graphStoreLoadAttempted = false;
+  private graphStoreLoad: Promise<WorkspacePersistentGraphStore | null> | null = null;
+  private cacheGeneration = 0;
 
   constructor(private readonly options: ServiceClientGraphAccessOptions) {}
 
   clearCache(): void {
     clearSharedGraphStoreCache(this.options.workspacePath);
     this.graphStore = null;
-    this.graphStoreLoadAttempted = false;
+    this.graphStoreLoad = null;
+    this.cacheGeneration += 1;
   }
 
   /** R6: sync peek for composite health without forcing hydrate. */
@@ -99,21 +101,19 @@ export class ServiceClientGraphAccess {
     snapshot: GraphStoreSnapshot | null;
   } {
     return {
-      loadAttempted: this.graphStoreLoadAttempted,
+      loadAttempted: this.graphStoreLoad !== null,
       snapshot: this.graphStore?.getSnapshot() ?? null,
     };
   }
 
-  async getStore(): Promise<WorkspacePersistentGraphStore | null> {
-    if (this.graphStore) {
-      return this.graphStore;
-    }
+  getStore(): Promise<WorkspacePersistentGraphStore | null> {
+    // A cold read is not an unavailable store. Readers, refresh and clear
+    // must all wait for this same validation instead of skipping work.
+    this.graphStoreLoad ??= this.loadStore(this.cacheGeneration);
+    return this.graphStoreLoad;
+  }
 
-    if (this.graphStoreLoadAttempted) {
-      return null;
-    }
-
-    this.graphStoreLoadAttempted = true;
+  private async loadStore(generation: number): Promise<WorkspacePersistentGraphStore | null> {
     const workspacePath = path.resolve(this.options.workspacePath);
     const indexStatePath = path.join(workspacePath, '.context-engine-index-state.json');
     const artifactPaths = getGraphArtifactPaths(workspacePath, indexStatePath);
@@ -147,6 +147,8 @@ export class ServiceClientGraphAccess {
           console.error('[graphStore] Cold-start hydration failed; remaining degraded:', hydrateError);
         }
       }
+      // An explicit cache reset during hydration invalidates this result.
+      if (generation !== this.cacheGeneration) return null;
       this.graphStore = store;
       sharedGraphStoreCache.set(workspacePath, {
         store,
@@ -212,8 +214,12 @@ export class ServiceClientGraphAccess {
   }
 
   async clearArtifacts(): Promise<void> {
-    const graphStore = await this.getStore();
-    await graphStore?.clear();
-    this.clearCache();
+    try {
+      const graphStore = await this.getStore();
+      if (!graphStore) throw new Error('Graph cleanup could not be verified.');
+      await graphStore.clear();
+    } finally {
+      this.clearCache();
+    }
   }
 }

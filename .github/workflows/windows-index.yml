@@ -61,6 +61,7 @@ jobs:
             'tests/mcp/windowsIndexPaths.test.ts',
             'tests/internal/graph/incrementalGraph.test.ts',
             'tests/mcp/safeRebuild.test.ts',
+            'tests/mcp/graphHydrationConcurrency.test.ts',
             'tests/mcp/safeIncremental.test.ts',
             'tests/mcp/localIndexEligibility.test.ts',
             'tests/mcp/rootsManager.test.ts',
