@@ -189,6 +189,8 @@ describe('local question passage rollout', () => {
     const direct = (q: string, extra = {}, topK = 5) => client.localKeywordSearch(q, topK, { bypassCache: true, ...extra });
     expect((await direct(prompt))[0].questionPassage).toBe(true);
     for (const value of ['cacheFreshness', '"stale"', 'Where is the stale invoice in cacheFreshness?',
+      'Where is Ledger.stale assigned?', 'How do I call Ledger.detect on a stale item?',
+      'What does the STALE constant mean?',
       'What invoice is not stale?', 'Which tests flag a stale invoice?', 'Where is invoice.ts stale?',
       'How does invoice_cache mark a record stale?', 'How does the invoice cache work?', 'How is an invoice stale include:docs?']) {
       expect((await direct(value)).some(row => row.questionPassage)).toBe(false);

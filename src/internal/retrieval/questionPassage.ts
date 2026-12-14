@@ -66,8 +66,10 @@ const DECISION_CHARS = 2000;
 
 export function parseFreshnessQuestion(query: string): Question | undefined {
   if (query.length > 320 || !FRESHNESS.test(query)) return;
+  // Normalization must not erase a qualified name or a literal constant.
+  if (/\.[A-Za-z0-9_$]|[a-z][A-Z]|[_$0-9]|\b[A-Z]{2,}\b/.test(query)) return;
   const normalized = query.replace(FRESHNESS, 'freshness');
-  if (/[a-z][A-Z]|[_$0-9-]|\b[A-Z]{2,}\b/.test(normalized)) return;
+  if (normalized.includes('-')) return;
   const q = parseQuestion(normalized.replace(/^when\s/i, 'what ')
     .replace(/\b(?:whether|decide|determine|detect|make|makes|even|was|were|will|would|could|should)\b/gi, ' '));
   if (!q || q.definition || q.tests) return;
