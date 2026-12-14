@@ -4220,8 +4220,11 @@ export class ContextServiceClient {
         skipped += 1;
         skipReasons[readResult.skipReason] = (skipReasons[readResult.skipReason] ?? 0) + 1;
         fileOutcomes[readResult.outcome] = (fileOutcomes[readResult.outcome] ?? 0) + 1;
-        if (store) {
+        // A tracked text file becoming binary leaves the searchable corpus.
+        // Count that removal so a binary-only batch refreshes the graph too.
+        if (store && Object.prototype.hasOwnProperty.call(nextFiles, relativePath)) {
           delete nextFiles[relativePath];
+          removed += 1;
         }
         continue;
       }

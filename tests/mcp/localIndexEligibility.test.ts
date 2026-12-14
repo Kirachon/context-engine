@@ -79,6 +79,49 @@ describe('local index eligibility boundaries', () => {
     expect(await client.localKeywordSearch('flipMarker')).toHaveLength(1);
   });
 
+  it('reconciles the saved index and graph when a tracked text file becomes binary and then text again', async () => {
+    const changing = path.join(root, 'change.ts');
+    const text = 'export function BeforeTransition() { return 1; }\n';
+    fs.writeFileSync(path.join(root, 'keep.ts'), 'export function KeepStable() { return 2; }\n');
+    fs.writeFileSync(changing, text);
+    expect((await client.indexWorkspace()).errors).toEqual([]);
+    const store = new JsonIndexStateStore(root);
+    const graphFiles = async () => (await client.getGraphNavigationSnapshot()).payload?.files.map(file => file.path).sort();
+    expect(await graphFiles()).toEqual(['change.ts', 'keep.ts']);
+
+    fs.writeFileSync(changing, '\0' + text);
+    await client.applyWorkspaceChanges([{ type: 'change', path: 'change.ts' }]);
+    expect(client.getIndexStatus()).toMatchObject({ status: 'idle', fileCount: 1, isStale: false });
+    expect(Object.keys(store.load().files)).toEqual(['keep.ts']);
+    expect(await graphFiles()).toEqual(['keep.ts']);
+    expect(await client.localKeywordSearch('BeforeTransition')).toEqual([]);
+
+    fs.writeFileSync(changing, 'export function AfterTransition() { return 3; }\n');
+    await client.applyWorkspaceChanges([{ type: 'change', path: 'change.ts' }]);
+    expect(client.getIndexStatus()).toMatchObject({ status: 'idle', fileCount: 2, isStale: false });
+    expect(Object.keys(store.load().files).sort()).toEqual(['change.ts', 'keep.ts']);
+    expect(await graphFiles()).toEqual(['change.ts', 'keep.ts']);
+    expect((await client.localKeywordSearch('AfterTransition')).map(hit => hit.path)).toEqual(['change.ts']);
+  });
+
+  it('does not count an untracked binary as a removal or publish a removal with an unreadable peer', async () => {
+    const changing = path.join(root, 'change.ts');
+    fs.writeFileSync(changing, 'export function BeforeTransition() { return 1; }\n');
+    fs.writeFileSync(path.join(root, 'other.ts'), 'export const other = 1;\n');
+    await client.indexWorkspace();
+    fs.writeFileSync(path.join(root, 'ignored.ts'), '\0binary');
+    const ignored = await client.indexFiles(['ignored.ts']);
+    expect(ignored).toMatchObject({ indexed: 0, skipped: 1, errors: ['No indexable file changes provided'] });
+    const store = new JsonIndexStateStore(root);
+    const before = store.revision();
+    const beforeGraph = (await client.getGraphNavigationSnapshot()).payload;
+    fs.writeFileSync(changing, '\0binary');
+    fs.unlinkSync(path.join(root, 'other.ts'));
+    await expect(client.indexFiles(['change.ts', 'other.ts'])).rejects.toThrow(/read every changed file/i);
+    expect(store.revision()).toBe(before);
+    expect((await client.getGraphNavigationSnapshot()).payload).toEqual(beforeGraph);
+  });
+
   it('filters binary artifacts even in the second search pass', async () => {
     fs.writeFileSync(path.join(root, 'keep.ts'), 'const keep = 1;');
     fs.mkdirSync(path.join(root, 'artifacts'));
