@@ -6,6 +6,7 @@ import { featureEnabled } from '../../config/features.js';
 import {
   buildIndexStateWorkspaceFingerprint,
   hashIndexStateContent,
+  publishIndexFile,
 } from '../../mcp/indexStateStore.js';
 import {
   createHeuristicChunkParser,
@@ -272,15 +273,12 @@ function safeReadJson<T>(filePath: string): T | null {
   }
 }
 
-function safeWriteJson(filePath: string, payload: unknown): void {
-  const tmp = `${filePath}.tmp`;
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf8');
-  fs.renameSync(tmp, filePath);
+function sha256(content: string | Buffer): string {
+  return crypto.createHash('sha256').update(content).digest('hex');
 }
 
 function stableHash(payload: unknown): string {
-  return crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+  return sha256(JSON.stringify(payload));
 }
 
 function toSupportedGraphLanguage(pathValue: string): SupportedGraphLanguage | null {
@@ -356,6 +354,8 @@ function isInsideWorkspace(workspacePath: string, targetPath: string): boolean {
 }
 
 interface CollectedSourceFiles {
+  /** Raw content hashes; the index sidecar may use a different hash domain. */
+  rawHashes: ReadonlyMap<string, string>;
   /** Sorted, canonical-manifest-bound source files. Empty when unavailable. */
   files: GraphSourceFile[];
   /**
@@ -395,11 +395,15 @@ async function collectSourceFiles(
   indexStatePath: string,
   indexedFiles?: Record<string, { hash: string }>
 ): Promise<CollectedSourceFiles> {
+  const unavailable: CollectedSourceFiles = {
+    files: [], rawHashes: new Map(), manifestUnavailable: true, manifestGenerationFingerprint: null,
+  };
   const canonicalManifest = await resolveGraphCanonicalManifest({ workspacePath });
   if (!canonicalManifest) {
-    return { files: [], manifestUnavailable: true, manifestGenerationFingerprint: null };
+    return unavailable;
   }
   const canonicalPaths = buildGraphCanonicalPathSet(canonicalManifest);
+  const rawHashes = new Map(canonicalManifest.files.map((file) => [file.path, file.hash]));
   const manifestGenerationFingerprint = canonicalManifest.generation_fingerprint;
 
   const narrowedIndexedFiles = indexedFiles && typeof indexedFiles === 'object'
@@ -412,8 +416,11 @@ async function collectSourceFiles(
     }))
     .filter((entry) => entry.path && entry.hash);
 
-  if (explicitFiles.length > 0) {
+  // An explicit empty scope (e.g. last indexed file removed) is authoritative.
+  // Never widen it to another root by falling back to the entire manifest.
+  if (indexedFiles && typeof indexedFiles === 'object') {
     return {
+      rawHashes,
       manifestUnavailable: false,
       manifestGenerationFingerprint,
       files: explicitFiles
@@ -433,8 +440,9 @@ async function collectSourceFiles(
       hash: typeof entry?.hash === 'string' ? entry.hash : '',
     }))
     .filter((entry) => entry.path && entry.hash);
-  if (fromIndexState.length > 0) {
+  if (indexState?.files && typeof indexState.files === 'object') {
     return {
+      rawHashes,
       manifestUnavailable: false,
       manifestGenerationFingerprint,
       files: fromIndexState
@@ -446,25 +454,28 @@ async function collectSourceFiles(
     };
   }
 
-  const fromManifest = canonicalManifest.files
-    .map((entry) => {
-      const absolutePath = path.join(workspacePath, entry.path);
-      let hash = '';
-      try {
-        hash = hashIndexStateContent(fs.readFileSync(absolutePath, 'utf8'));
-      } catch {
-        hash = '';
-      }
-      return {
+  const fromManifest: GraphSourceFile[] = [];
+  for (const entry of canonicalManifest.files) {
+    try {
+      const content = readVerifiedSource(workspacePath, entry.path, entry.hash);
+      fromManifest.push({
         path: entry.path,
-        hash,
+        hash: hashIndexStateContent(content),
         language: toSupportedGraphLanguage(entry.path),
-      };
-    })
-    .filter((entry) => entry.hash)
-    .sort((left, right) => left.path.localeCompare(right.path));
+      });
+    } catch {
+      return unavailable;
+    }
+  }
+  return { rawHashes, manifestUnavailable: false, manifestGenerationFingerprint, files: fromManifest };
+}
 
-  return { manifestUnavailable: false, manifestGenerationFingerprint, files: fromManifest };
+function readVerifiedSource(workspacePath: string, relativePath: string, rawHash: string): string {
+  const bytes = fs.readFileSync(path.join(workspacePath, relativePath));
+  if (sha256(bytes) !== rawHash) {
+    throw new Error('Graph source changed during discovery.');
+  }
+  return bytes.toString('utf8');
 }
 
 function getImportRecords(
@@ -938,6 +949,31 @@ export function createWorkspacePersistentGraphStore(
     payload_loaded: false,
   };
   let payloadCache: GraphPayloadFile | null = null;
+  // Only a successful, local parse produces these offsets. Never infer them
+  // from a disk payload, an index-sidecar hash, an mtime or a watcher event.
+  // Retain no source text or duplicate graph rows.
+  let parsedFiles = new Map<string, { rawHash: string; symbolOffset: number }>();
+  let publishedDigest: string | null = null;
+
+  function loadPayload(): GraphPayloadFile | null {
+    if (!payloadCache || !publishedDigest) return safeReadJson<GraphPayloadFile>(payloadPath);
+    // A no-op refresh or hydration may reuse verified offsets only for the
+    // exact bytes this store published, never offsets from an external writer.
+    try {
+      const bytes = fs.readFileSync(payloadPath);
+      return sha256(bytes) === publishedDigest ? payloadCache : JSON.parse(bytes.toString('utf8'));
+    } catch {
+      return null;
+    }
+  }
+
+  function adoptPayload(payload: GraphPayloadFile | null): void {
+    if (payload !== payloadCache) {
+      parsedFiles.clear();
+      publishedDigest = null;
+      payloadCache = payload;
+    }
+  }
 
   function buildDegradedMetadata(
     status: GraphStatus,
@@ -973,7 +1009,7 @@ export function createWorkspacePersistentGraphStore(
     featureFlagsSnapshot: RetrievalV2FeatureFlagsSnapshot
   ): GraphRefreshResult {
     const degradedMetadata = buildDegradedMetadata(status, reason, workspaceFingerprint, featureFlagsSnapshot);
-    payloadCache = null;
+    adoptPayload(null);
     snapshot = { ...degradedMetadata, payload_loaded: false };
     options.onWarning?.(`[graph] cold-start hydration degraded_reason=${reason}`);
     return {
@@ -991,7 +1027,7 @@ export function createWorkspacePersistentGraphStore(
     featureFlagsSnapshot: RetrievalV2FeatureFlagsSnapshot
   ): GraphRefreshResult {
     const degradedMetadata = buildDegradedMetadata(status, reason, workspaceFingerprint, featureFlagsSnapshot);
-    payloadCache = null;
+    adoptPayload(null);
     snapshot = { ...degradedMetadata, payload_loaded: false };
     options.onWarning?.(`[graph] refresh degraded_reason=${reason}`);
     return {
@@ -1017,7 +1053,7 @@ export function createWorkspacePersistentGraphStore(
     }
 
     const metadataFromDisk = safeReadJson<GraphMetadataFile>(graphMetadataPath);
-    const payloadFromDisk = safeReadJson<GraphPayloadFile>(payloadPath);
+    const payloadFromDisk = loadPayload();
     if (!metadataFromDisk || typeof metadataFromDisk !== 'object' || !payloadFromDisk || typeof payloadFromDisk !== 'object') {
       return applyDegradedHydration('degraded', 'graph_corrupt', workspaceFingerprint, featureFlagsSnapshot);
     }
@@ -1065,7 +1101,7 @@ export function createWorkspacePersistentGraphStore(
       return applyDegradedHydration('degraded', 'graph_excluded_path', workspaceFingerprint, featureFlagsSnapshot);
     }
 
-    payloadCache = payloadFromDisk;
+    adoptPayload(payloadFromDisk);
     snapshot = { ...metadataFromDisk, payload_loaded: true };
     return {
       metadata: metadataFromDisk,
@@ -1082,7 +1118,7 @@ export function createWorkspacePersistentGraphStore(
       }
       fs.rmSync(targetPath, { recursive: true, force: true });
     }
-    payloadCache = null;
+    adoptPayload(null);
     snapshot = {
       ...snapshot,
       updated_at: new Date(0).toISOString(),
@@ -1109,11 +1145,10 @@ export function createWorkspacePersistentGraphStore(
     const sourceFiles = collected.files;
     const manifestGenerationFingerprint = collected.manifestGenerationFingerprint;
     const sourceFingerprint = buildMetadataSourceFingerprint(sourceFiles, featureFlagsSnapshot);
-    const metadataFromDisk = safeReadJson<GraphMetadataFile>(graphMetadataPath);
-    const payloadFromDisk = safeReadJson<GraphPayloadFile>(payloadPath);
     const payloadRelativePath = normalizePath(path.relative(workspacePath, payloadPath));
 
     if (!refreshOptions?.forceRebuild) {
+      const metadataFromDisk = safeReadJson<GraphMetadataFile>(graphMetadataPath);
       const validMetadata = validateMetadata(
         metadataFromDisk,
         workspaceFingerprint,
@@ -1121,9 +1156,14 @@ export function createWorkspacePersistentGraphStore(
         featureFlagsSnapshot,
         manifestGenerationFingerprint
       );
-      const validPayload = validatePayload(payloadFromDisk, workspaceFingerprint, sourceFingerprint);
-      if (validMetadata && validPayload) {
-        payloadCache = payloadFromDisk;
+      // A changed generation must not deserialize the entire obsolete graph.
+      const payloadFromDisk = validMetadata ? loadPayload() : null;
+      if (
+        validMetadata && metadataFromDisk.degraded_reason !== 'graph_partial'
+        && validatePayload(payloadFromDisk, workspaceFingerprint, sourceFingerprint)
+        && (payloadFromDisk === payloadCache || !payloadReferencesExcludedPaths(payloadFromDisk))
+      ) {
+        adoptPayload(payloadFromDisk);
         snapshot = { ...metadataFromDisk, payload_loaded: true };
         return {
           metadata: metadataFromDisk,
@@ -1143,7 +1183,11 @@ export function createWorkspacePersistentGraphStore(
     const callEdges: GraphCallEdgeRecord[] = [];
 
     let unsupportedFiles = 0;
-    let partialFailure = false;
+    const previous = !refreshOptions?.forceRebuild && snapshot.graph_status === 'ready'
+      && JSON.stringify(snapshot.feature_flags_snapshot) === JSON.stringify(featureFlagsSnapshot)
+      ? payloadCache : null;
+    const nextParsedFiles: typeof parsedFiles = new Map();
+    const reused = new Set<string>();
 
     for (const sourceFile of sourceFiles) {
       if (!sourceFile.language) {
@@ -1151,59 +1195,65 @@ export function createWorkspacePersistentGraphStore(
         continue;
       }
 
-      const absolutePath = path.join(workspacePath, sourceFile.path);
-      let content = '';
-      try {
-        content = fs.readFileSync(absolutePath, 'utf8');
-      } catch {
-        partialFailure = true;
-        continue;
+      const rawHash = collected.rawHashes.get(sourceFile.path);
+      if (!rawHash) {
+        return applyDegradedRefresh('degraded', 'graph_partial', workspaceFingerprint, featureFlagsSnapshot);
       }
-
-      const fileRecord: GraphFileRecord = {
+      files.push({
         id: buildGraphFileId(sourceFile.path),
         path: sourceFile.path,
         hash: sourceFile.hash,
         language: sourceFile.language,
-      };
-      files.push(fileRecord);
+      });
+      nextParsedFiles.set(sourceFile.path, { rawHash, symbolOffset: symbols.length });
 
-      let chunks: ChunkRecord[] = [];
+      // Graph v1 resolves symbols and imports within one file. Definitions
+      // parallel symbols in source order; the other arrays are sorted by ID.
+      // If cross-file resolution is introduced this reuse boundary must change.
+      const prior = parsedFiles.get(sourceFile.path);
+      if (previous && prior?.rawHash === rawHash) {
+        reused.add(sourceFile.path);
+        for (let i = prior.symbolOffset; previous.symbols[i]?.path === sourceFile.path; i++) {
+          symbols.push(previous.symbols[i]);
+          definitions.push(previous.definitions[i]);
+        }
+        continue;
+      }
+
+      let content: string;
+      let chunks: ChunkRecord[];
       try {
+        content = readVerifiedSource(workspacePath, sourceFile.path, rawHash);
         chunks = chunkParser.parse(content, { path: sourceFile.path });
       } catch {
-        partialFailure = true;
-        chunks = [];
+        // A partial replacement must not erase the last good artifacts or
+        // make a failed parse permanently reusable on the next refresh.
+        return applyDegradedRefresh('degraded', 'graph_partial', workspaceFingerprint, featureFlagsSnapshot);
       }
 
       const fileSymbols = buildSymbolsFromChunks(sourceFile.path, sourceFile.language, chunks);
-      const fileDefinitions = buildDefinitions(fileSymbols);
-      const fileContainments = buildContainments(sourceFile.path, fileSymbols, chunks);
       const fileImports = getImportRecords(sourceFile.path, sourceFile.language, content);
       const fileReferencesAndCalls = buildReferencesAndCalls(
-        sourceFile.path,
-        sourceFile.language,
-        content,
-        fileSymbols,
-        fileImports
+        sourceFile.path, sourceFile.language, content, fileSymbols, fileImports
       );
-
       symbols.push(...fileSymbols);
-      definitions.push(...fileDefinitions);
-      containments.push(...fileContainments);
+      definitions.push(...buildDefinitions(fileSymbols));
+      containments.push(...buildContainments(sourceFile.path, fileSymbols, chunks));
       imports.push(...fileImports);
       references.push(...fileReferencesAndCalls.references);
       callEdges.push(...fileReferencesAndCalls.call_edges);
     }
 
-    const graphStatus: GraphStatus =
-      files.length === 0
-        ? (unsupportedFiles > 0 ? 'degraded' : 'empty')
-        : (partialFailure ? 'degraded' : 'ready');
+    if (previous && reused.size) {
+      for (const row of previous.references) if (reused.has(row.path)) references.push(row);
+      for (const row of previous.imports) if (reused.has(row.path)) imports.push(row);
+      for (const row of previous.containments) if (reused.has(row.path)) containments.push(row);
+      for (const row of previous.call_edges) if (reused.has(row.path)) callEdges.push(row);
+    }
+
+    const graphStatus: GraphStatus = files.length ? 'ready' : unsupportedFiles ? 'degraded' : 'empty';
     const degradedReason: GraphDegradedReason | null =
-      files.length === 0 && unsupportedFiles > 0
-        ? 'graph_unsupported_language'
-        : (partialFailure ? 'graph_partial' : null);
+      graphStatus === 'degraded' ? 'graph_unsupported_language' : null;
 
     const payload: GraphPayloadFile = {
       version: GRAPH_ARTIFACT_SCHEMA_VERSION,
@@ -1242,9 +1292,17 @@ export function createWorkspacePersistentGraphStore(
       payload_file: payloadRelativePath,
     };
 
-    safeWriteJson(payloadPath, payload);
-    safeWriteJson(graphMetadataPath, metadata);
+    // Stage metadata before replacing the payload. This protects both prior
+    // files on staging failure, not a crash between the two final renames.
+    const encoded = JSON.stringify(payload, null, 2);
+    fs.mkdirSync(graphDirectoryPath, { recursive: true });
+    fs.mkdirSync(path.dirname(graphMetadataPath), { recursive: true });
+    publishIndexFile(graphMetadataPath, JSON.stringify(metadata, null, 2), () => {
+      publishIndexFile(payloadPath, encoded);
+    });
 
+    publishedDigest = sha256(encoded);
+    parsedFiles = nextParsedFiles;
     payloadCache = payload;
     snapshot = { ...metadata, payload_loaded: true };
     if (degradedReason) {
