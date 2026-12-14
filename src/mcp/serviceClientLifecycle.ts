@@ -55,55 +55,33 @@ export interface ClearLocalNativeIndexLifecycleOptions {
   logError?: (message: string, error: unknown) => void;
 }
 
-function deletePathIfPresent(
-  targetPath: string,
-  successMessage: string,
-  failureMessage: string,
-  options: Pick<ClearLocalNativeIndexLifecycleOptions, 'logInfo' | 'logError'>
-): void {
-  if (!fs.existsSync(targetPath)) {
-    return;
-  }
-
-  try {
-    fs.unlinkSync(targetPath);
-    options.logInfo?.(successMessage);
-  } catch (error) {
-    options.logError?.(failureMessage, error);
-  }
-}
-
 export async function clearLocalNativeIndexLifecycle(
   options: ClearLocalNativeIndexLifecycleOptions
 ): Promise<void> {
-  deletePathIfPresent(
-    options.fingerprintPath,
-    `Deleted index fingerprint file: ${options.fingerprintPath}`,
-    'Failed to delete index fingerprint file:',
-    options
-  );
+  let incomplete = false;
+  const remove = (targetPath: string, label: string): void => {
+    try {
+      // Preserve the old set of removable files (including ignoring a
+      // dangling link), but don't mistake permission errors for absence.
+      if (!fs.statSync(targetPath, { throwIfNoEntry: false })) return;
+      fs.unlinkSync(targetPath);
+      options.logInfo?.(`Deleted ${label}.`);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      incomplete = true;
+      // Avoid printing paths embedded in native filesystem errors.
+      options.logError?.(`Failed to delete ${label}:`, (error as NodeJS.ErrnoException).code ?? 'unknown');
+    }
+  };
 
-  for (const stateStorePath of options.stateStorePaths) {
-    deletePathIfPresent(
-      stateStorePath,
-      `Deleted index state store file: ${stateStorePath}`,
-      'Failed to delete index state store file:',
-      options
-    );
-  }
-
-  for (const stateFilePath of options.stateFilePaths) {
-    deletePathIfPresent(
-      stateFilePath,
-      `Deleted retrieval state marker file: ${stateFilePath}`,
-      'Failed to delete retrieval state marker file:',
-      options
-    );
-  }
+  remove(options.fingerprintPath, 'index fingerprint file');
+  for (const target of options.stateStorePaths) remove(target, 'index state store file');
+  for (const target of new Set(options.stateFilePaths)) remove(target, 'retrieval state marker file');
 
   options.clearCache();
   options.resetIgnorePatterns();
   await options.clearGraphArtifacts();
+  if (incomplete) throw new Error('Could not remove every saved index file.');
   options.updateIndexStatus({
     status: 'idle',
     lastIndexed: null,

@@ -2444,9 +2444,10 @@ export class ContextServiceClient {
       partial.status === 'idle' &&
       partial.lastIndexed !== undefined &&
       partial.lastIndexed !== null;
+    const isCompletedClear = partial.status === 'idle' && partial.lastIndexed === null && partial.fileCount === 0;
     const shouldClearLastError = Object.prototype.hasOwnProperty.call(partial, 'lastError')
       && partial.lastError === undefined
-      && isSuccessfulIndexCycle;
+      && (isSuccessfulIndexCycle || isCompletedClear);
     const normalizedPartial: Partial<IndexStatus> = { ...partial };
     if (
       !shouldClearLastError &&
@@ -4350,7 +4351,9 @@ export class ContextServiceClient {
       }
     };
     const policy = watchedPolicy(this);
-    return policy ? policy.serialize(run) : run();
+    // An initial build has no prior revision: a later clear must wait for
+    // publication, just as it already waits for incremental writes.
+    return policy ? policy.serialize(run) : this.enqueueIndexing(run);
   }
 
   /**
@@ -4686,13 +4689,21 @@ export class ContextServiceClient {
    */
   async clearIndex(): Promise<void> {
     const policy = watchedPolicy(this);
-    if (policy) {
-      return policy.serialize(async () => {
+    const clear = async () => {
+      try {
         await this.retrievalProvider.clearIndex();
-        policy.publish(policy.rules);
-      });
-    }
-    await this.enqueueIndexing(() => this.retrievalProvider.clearIndex());
+        if (policy) policy.publish(policy.rules);
+      } catch (cause) {
+        // Cleanup may have removed only part of the previous generation.
+        // Do not certify it as either healthy or fully cleared.
+        this.indexStatusDiskHydrated = false;
+        this.clearGraphStoreCache();
+        const lastError = 'Index clear incomplete. Check file access and retry clear_index.';
+        this.updateIndexStatus({ status: 'error', lastError, lastIndexed: null, fileCount: 0 });
+        throw new Error(lastError, { cause });
+      }
+    };
+    return policy ? policy.serialize(clear) : this.enqueueIndexing(clear);
   }
 
   private async clearIndexWithProviderRuntime(options?: { localNative?: boolean }): Promise<void> {
@@ -4722,6 +4733,11 @@ export class ContextServiceClient {
       logInfo: (message) => console.error(message),
       logError: (message, error) => console.error(message, error),
     });
+    // The preferred marker can mask a legacy marker until removal. Never
+    // silently expand this clear to paths that were not originally selected.
+    if (fs.existsSync(this.getReadableStateFilePath())) {
+      throw new Error('A retrieval state marker is still present.');
+    }
   }
 
   /**
