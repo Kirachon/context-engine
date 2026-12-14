@@ -17,7 +17,6 @@
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
-import { Minimatch } from 'minimatch';
 import { createRequire } from 'module';
 import { fileURLToPath } from 'url';
 import { Worker } from 'worker_threads';
@@ -26,7 +25,7 @@ import { featureEnabled } from '../config/features.js';
 import { envInt, envMs } from '../config/env.js';
 import { resetWatchedScope, watchedPolicy, watchedScope } from '../internal/discovery/watchedPolicy.js';
 import { checkPathEligibility } from '../internal/discovery/discoveryManifest.js';
-import type { CompiledIgnoreRules } from '../internal/discovery/ignoreCompiler.js';
+import { IgnoreGlobMatcher, type CompiledIgnoreRules } from '../internal/discovery/ignoreCompiler.js';
 import { incCounter, observeDurationMs, setGauge } from '../metrics/metrics.js';
 import { formatRequestLogPrefix } from '../telemetry/requestContext.js';
 import { assertPathInsideWorkspace, resolveRealPathInsideWorkspace } from '../workspace/pathValidation.js';
@@ -1803,7 +1802,7 @@ export class ContextServiceClient {
 
   /** Loaded ignore patterns (from .gitignore and .contextignore) */
   private ignorePatterns: string[] = [];
-  private readonly ignoreGlobMatchers = new Map<string, Minimatch>();
+  private readonly ignoreGlobMatchers = new IgnoreGlobMatcher();
 
   /** Flag to track if ignore patterns have been loaded */
   private ignorePatternsLoaded: boolean = false;
@@ -2555,20 +2554,6 @@ export class ContextServiceClient {
     return this.runtimeAccess.isOfflineMode();
   }
 
-  /** Reuse compiled globs, not path decisions: every scan still checks the current files. */
-  private matchesIgnoreGlob(relativePath: string, pattern: string, matchBase = false): boolean {
-    const key = (matchBase ? 'base:' : 'path:') + pattern;
-    let matcher = this.ignoreGlobMatchers.get(key);
-    if (!matcher) {
-      matcher = new Minimatch(pattern, { dot: true, matchBase });
-      // Bound retained workspace rules and avoid keeping large brace expansions.
-      if (this.ignoreGlobMatchers.size < 512 && pattern.length <= 512 && !pattern.includes('{')) {
-        this.ignoreGlobMatchers.set(key, matcher);
-      }
-    }
-    return matcher.match(relativePath);
-  }
-
   /**
    * Check if a path should be ignored based on loaded patterns
    *
@@ -2618,26 +2603,7 @@ export class ContextServiceClient {
         continue;
       }
 
-      // For glob patterns, use minimatch
-      try {
-        // If root-anchored, match from the start
-        if (isRootAnchored) {
-          if (this.matchesIgnoreGlob(normalizedPath, pattern)) {
-            return true;
-          }
-        } else {
-          // Match anywhere in path (using matchBase for simple patterns)
-          if (this.matchesIgnoreGlob(normalizedPath, pattern, !pattern.includes('/'))) {
-            return true;
-          }
-          // Also try matching with ** prefix for patterns without it
-          if (!pattern.startsWith('**') && this.matchesIgnoreGlob(normalizedPath, `**/${pattern}`)) {
-            return true;
-          }
-        }
-      } catch {
-        // Invalid pattern, skip
-      }
+      if (this.ignoreGlobMatchers.matches(normalizedPath, fileName, pattern, isRootAnchored)) return true;
     }
     return false;
   }
