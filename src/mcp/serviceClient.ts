@@ -2400,7 +2400,10 @@ export class ContextServiceClient {
       currentFiles,
     });
 
-    if (assessment.currentGenerationFingerprint !== this.indexStatus.currentGenerationFingerprint) {
+    // An empty unindexed corpus has no generation. Two null values are not
+    // proof that answers collected during an interrupted build are current.
+    if (assessment.currentGenerationFingerprint === null ||
+        assessment.currentGenerationFingerprint !== this.indexStatus.currentGenerationFingerprint) {
       this.invalidateCorpusResults();
     }
     this.indexStatus = {

@@ -80,6 +80,31 @@ describe('safe local full rebuild publication', () => {
     expect(during).toContain('null');
   });
 
+  it.each(['abort', 'read failure'])('drops an answer from a failed first build after deleting the last file (%s)', async failure => {
+    expect(JSON.parse(await handleClearIndex({}, client))).toMatchObject({ success: true });
+    const restarted = new ContextServiceClient(root);
+    const query = { query: 'BaselineValue', top_k: 3 };
+    const file = path.join(root, 'first.ts');
+    const controller = new AbortController();
+    const subject = restarted as any;
+    let during: unknown;
+    jest.spyOn(subject, 'readFileContentsAsync').mockImplementationOnce(async () => {
+      during = (await handleCodebaseRetrieval(query, restarted)).structuredContent?.results[0]?.content;
+      fs.unlinkSync(file);
+      if (failure === 'abort') controller.abort();
+      return { content: null, outcome: 'read_error', skipReason: 'read_error' };
+    });
+    const attempt = handleIndexWorkspace({ force: true }, restarted, controller.signal);
+    if (failure === 'abort') await expect(attempt).rejects.toThrow(/abort/i);
+    else expect(JSON.parse(await attempt)).toMatchObject({ success: false });
+    expect(during).toContain('true');
+    expect(restarted.getIndexStatus().currentGenerationFingerprint).toBeNull();
+    for (let i = 0; i < 2; i++) {
+      const result = await handleCodebaseRetrieval(query, restarted);
+      expect(result.structuredContent?.results).toEqual([]);
+    }
+  });
+
   it('keeps warmed search results current when queried during indexing', async () => {
     const query = { query: 'BaselineValue', top_k: 3 };
     const find = () => handleCodebaseRetrieval(query, client);
