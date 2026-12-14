@@ -70,6 +70,7 @@ All arms get the same first five snippets and a 600-character cap per snippet;
 only fully verified source lines count. File coverage and actual visible evidence
 are separate measures.
 
+The report hashes each build’s launcher, search service and retrieval module.
 The arms and the first question rotate across rounds. The report separates
 index setup, first request after opening a new server, other new requests,
 and repeated requests. Quality summaries use the first round to avoid counting

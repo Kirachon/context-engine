@@ -166,8 +166,13 @@ const paired = latest.map(([key, row]) => {
 console.log(JSON.stringify({
   schema: 1, node: process.version, platform: process.platform, env,
   topK: TOP_K, maxVisibleCharactersPerSnippet: VISIBLE_CHARACTERS, independentQuestions: questions.length,
-  entrypoints: Object.fromEntries(arms.filter(arm => arm.server).map(arm =>
-    [arm.name, sha256Hex(readFileSync(arm.server!, 'utf8'))])),
+  buildHashes: Object.fromEntries(arms.flatMap(({ name, server }) => !server ? [] : [
+    [name, Object.fromEntries([
+      ['entrypoint', server],
+      ['service', join(dirname(server), 'mcp/serviceClient.js')],
+      ['retrieval', join(dirname(server), 'internal/retrieval/retrieve.js')],
+    ].map(([key, file]) => [key, sha256Hex(readFileSync(file, 'utf8'))]))],
+  ])),
   fixtureHash: sha256Hex(JSON.stringify({ checksums, questions })),
   buildParity: {
     compared: paired.length,
