@@ -136,9 +136,21 @@ describe('live graph symbol navigation', () => {
     expect(await client.symbolSearch(replacement)).toEqual([]);
   });
 
-  it('does not promote an orphan import to a replacement declaration', async () => {
-    fs.writeFileSync(at('other/use.ts'), "import { driftBeacon } from '../src/relay';\nexport const value = driftBeacon();\n");
+  it.each([
+    "import { driftBeacon } from '../src/relay';\nexport const value = driftBeacon();",
+    'driftBeacon();',
+    'driftBeacon()',
+    '// export function driftBeacon() { return true; }',
+    'console.log("function driftBeacon() was retired");',
+  ])('does not promote a mention to a replacement definition: %s', async mention => {
+    fs.writeFileSync(at('other/use.ts'), mention);
     fs.unlinkSync(at(file));
     expect((await client.symbolDefinition(symbol)).found).toBe(false);
+  });
+
+  it('accepts a moved method with a real body after the original declaration disappears', async () => {
+    fs.unlinkSync(at(file));
+    fs.writeFileSync(at('other/use.ts'), 'export class Signal {\n  driftBeacon() { return true; }\n}\n');
+    expect(await client.symbolDefinition(symbol)).toMatchObject({ found: true, file: 'other/use.ts', line: 2, kind: 'method' });
   });
 });

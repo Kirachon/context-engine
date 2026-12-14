@@ -92,6 +92,7 @@ import {
 } from '../internal/connectors/registry.js';
 import {
   createHeuristicChunkParser,
+  extractDeclarationMetadata,
   type ChunkRecord,
 } from '../internal/retrieval/chunking.js';
 import { createTreeSitterChunkParser } from '../internal/retrieval/treeSitterChunkParser.js';
@@ -5448,8 +5449,15 @@ export class ContextServiceClient {
 
         const trimmedLine = line.trim();
         const isImport = /^import\b/.test(trimmedLine);
-        // An unresolved import is not evidence of a replacement definition.
-        if (stale && (isImport || /^export\s+(?:type\s+)?\{/.test(trimmedLine))) continue;
+        if (stale) {
+          // The old declaration vanished. A quoted signature, comment,
+          // import or bare invocation must not become its replacement.
+          const header = extractDeclarationMetadata(trimmedLine);
+          const method = /^(?:(?:async|get|set)\s+)?\*?([\w$]+)\s*\(/.exec(trimmedLine)?.[1];
+          if (header.symbolName !== trimmedSymbol && method !== trimmedSymbol) continue;
+          if ((header.symbolKind === 'method' || method === trimmedSymbol) &&
+              !/\)\s*(?::[^;{}]*)?\s*\{/.test(trimmedLine)) continue;
+        }
         const exactCase = line.includes(trimmedSymbol);
         const kind = isImport ? 'unknown' : classifySymbolDefinitionKind(line, trimmedSymbol);
         const columnIndex = line.indexOf(trimmedSymbol);
