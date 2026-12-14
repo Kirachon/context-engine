@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from '@jest/globals';
+import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -13,6 +13,7 @@ describe('discoveryManifest', () => {
   const tempDirs: string[] = [];
 
   afterEach(() => {
+    jest.restoreAllMocks();
     while (tempDirs.length > 0) {
       const next = tempDirs.pop();
       if (next) fs.rmSync(next, { recursive: true, force: true });
@@ -35,6 +36,128 @@ describe('discoveryManifest', () => {
     const { generated_at: _generatedAt, ...rest } = manifest;
     return rest;
   }
+
+  it('bounds strict reads, drains each directory and preserves the serial manifest', async () => {
+    const workspacePath = createTempWorkspace();
+    for (const name of ['a', 'b', 'child/c', 'child/d', 'child/e', 'child/f', 'child/g', 'i', 'j']) {
+      writeFile(workspacePath, name + '.ts', name);
+    }
+    writeFile(workspacePath, 'node_modules/excluded.ts', 'excluded');
+    fs.writeFileSync(path.join(workspacePath, 'k.ts'), Buffer.from([0xff, 0x00, 0x80]));
+    const expected = await produceDiscoveryManifest({ workspacePath });
+    const read = fs.promises.readFile;
+    const pending = new Set<string>();
+    let peak = 0;
+    let crossedDirectory = false;
+    const spy = jest.spyOn(fs.promises, 'readFile').mockImplementation(async (...args) => {
+      const name = String(args[0]);
+      if ([...pending].some(other => path.dirname(other) !== path.dirname(name))) crossedDirectory = true;
+      pending.add(name);
+      peak = Math.max(peak, pending.size);
+      try {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        return await Reflect.apply(read, fs.promises, args);
+      } finally {
+        pending.delete(name);
+      }
+    });
+    const actual = await produceDiscoveryManifest({ workspacePath, readMode: 'strict' });
+    expect(stripGeneratedAt(actual)).toEqual(stripGeneratedAt(expected));
+    expect(spy).toHaveBeenCalledTimes(expected.file_count);
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(4);
+    expect(crossedDirectory).toBe(false);
+    expect(pending.size).toBe(0);
+    peak = 0;
+    await produceDiscoveryManifest({ workspacePath });
+    expect(peak).toBe(1);
+  });
+
+  it('settles in-flight strict reads before rejecting a failed batch and never starts the next', async () => {
+    const workspacePath = createTempWorkspace();
+    for (const name of ['a', 'b', 'c', 'd', 'e']) writeFile(workspacePath, name + '.ts', name);
+    const read = fs.promises.readFile;
+    const finished: string[] = [];
+    const spy = jest.spyOn(fs.promises, 'readFile').mockImplementation(async (...args) => {
+      const name = path.basename(String(args[0]));
+      if (name === 'a.ts') throw new Error('read failed');
+      await new Promise<void>(resolve => setImmediate(resolve));
+      const value = await Reflect.apply(read, fs.promises, args);
+      finished.push(name);
+      return value;
+    });
+    await expect(produceDiscoveryManifest({ workspacePath, readMode: 'strict' })).rejects.toThrow('Incomplete discovery');
+    expect(spy).toHaveBeenCalledTimes(4);
+    expect(finished.sort()).toEqual(['b.ts', 'c.ts', 'd.ts']);
+  });
+
+  it('drains failed strict metadata checks without opening any pending file', async () => {
+    const workspacePath = createTempWorkspace();
+    for (const name of ['a', 'b', 'c', 'd', 'e']) writeFile(workspacePath, name + '.ts', name);
+    const read = jest.spyOn(fs.promises, 'readFile');
+    const inspect = fs.promises.lstat;
+    const finished: string[] = [];
+    jest.spyOn(fs.promises, 'lstat').mockImplementation(async (...args) => {
+      const name = path.basename(String(args[0]));
+      if (name === 'a.ts') throw new Error('metadata unavailable');
+      await new Promise<void>(resolve => setImmediate(resolve));
+      const result = await Reflect.apply(inspect, fs.promises, args);
+      finished.push(name);
+      return result;
+    });
+    await expect(produceDiscoveryManifest({ workspacePath, readMode: 'strict' })).rejects.toThrow('Incomplete discovery');
+    expect(finished.sort()).toEqual(['b.ts', 'c.ts', 'd.ts']);
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('fails closed on an unknown directory entry before launching a partial batch', async () => {
+    const workspacePath = createTempWorkspace();
+    writeFile(workspacePath, 'a.ts', 'a');
+    writeFile(workspacePath, 'b.ts', 'b');
+    const isFile = fs.Dirent.prototype.isFile;
+    jest.spyOn(fs.Dirent.prototype, 'isFile').mockImplementation(function (this: fs.Dirent) {
+      return this.name !== 'b.ts' && isFile.call(this);
+    });
+    const read = jest.spyOn(fs.promises, 'readFile');
+    const inspect = jest.spyOn(fs.promises, 'lstat').mockRejectedValue(new Error('entry type unknown'));
+    await expect(produceDiscoveryManifest({ workspacePath, readMode: 'strict' })).rejects.toThrow('entry type unknown');
+    expect(inspect).toHaveBeenCalledWith(path.join(workspacePath, 'b.ts'));
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('preserves serial reads without extra size checks in sparse directories', async () => {
+    const workspacePath = createTempWorkspace();
+    for (const name of ['a', 'b', 'c']) writeFile(workspacePath, name + '/index.ts', name);
+    const inspect = jest.spyOn(fs.promises, 'lstat');
+    const expected = await produceDiscoveryManifest({ workspacePath });
+    const serialChecks = inspect.mock.calls.length; // Dirent type may be unknown.
+    inspect.mockClear();
+    const actual = await produceDiscoveryManifest({ workspacePath, readMode: 'strict' });
+    expect(stripGeneratedAt(actual)).toEqual(stripGeneratedAt(expected));
+    expect(inspect).toHaveBeenCalledTimes(serialChecks);
+  });
+
+  it('does not overlap oversized source reads in strict scans', async () => {
+    const workspacePath = createTempWorkspace();
+    writeFile(workspacePath, 'a.ts', 'a');
+    writeFile(workspacePath, 'b.ts', 'b'.repeat(1024 * 1024 + 1));
+    writeFile(workspacePath, 'c.ts', 'c');
+    const expected = await produceDiscoveryManifest({ workspacePath });
+    const read = fs.promises.readFile;
+    let pending = 0;
+    let peak = 0;
+    jest.spyOn(fs.promises, 'readFile').mockImplementation(async (...args) => {
+      peak = Math.max(peak, ++pending);
+      try {
+        return await Reflect.apply(read, fs.promises, args);
+      } finally {
+        pending--;
+      }
+    });
+    const actual = await produceDiscoveryManifest({ workspacePath, readMode: 'strict' });
+    expect(stripGeneratedAt(actual)).toEqual(stripGeneratedAt(expected));
+    expect(peak).toBe(1);
+  });
 
   it('includes eligible files and excludes default-excluded directories/patterns', async () => {
     const workspacePath = createTempWorkspace();
