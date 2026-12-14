@@ -161,6 +161,57 @@ describe('local question passage rollout', () => {
     expect(compact.results[0]).not.toHaveProperty('content');
   });
 
+  it.each(['successful', 'unavailable'])('finds the decision on an AI-capable local client (%s provider)', async mode => {
+    delete process.env.CONTEXT_ENGINE_OFFLINE_ONLY;
+    const original = 'How does Context Engine decide whether its saved index is out of date?';
+    const implementation = fs.readFileSync(path.resolve('src/mcp/tooling/corpusFreshness.ts'), 'utf8');
+    const decoys = Array.from({ length: 10 }, (_, n) => ({
+      path: 'context' + n + '.ts', content: '// ' + original, lines: '1-1', relevanceScore: 1 - n / 40,
+    }));
+    for (const item of decoys) fs.writeFileSync(path.join(root, item.path), item.content);
+    await withDailyProfile(implementation);
+    const provider = jest.spyOn(client, 'searchAndAsk');
+    if (mode === 'successful') provider.mockResolvedValue(JSON.stringify(decoys));
+    else provider.mockRejectedValue(new Error('unavailable'));
+
+    for (const prompt of [original, 'What makes an index stale even if it was built recently?']) {
+      const ask = async () => (await handleCodebaseRetrieval({ query: prompt, top_k: 10 }, client))
+        .structuredContent as CodebaseRetrievalOutput;
+      const first = await ask();
+      expect(first.results[0].file).toBe('collector.ts');
+      expect(first.results[0].content).toContain("causes.add('generation_changed')");
+      expect(first.results[0]).not.toHaveProperty('decisionPassage');
+      expect((await ask()).results).toEqual(first.results);
+      expect((await client.semanticSearch(prompt, 10))[0].content).toContain("causes.add('files_added')");
+    }
+    expect(provider).not.toHaveBeenCalled();
+    if (mode === 'successful') {
+      const direct = await client.semanticSearch('How does the collector report invoices?', 5);
+      expect(direct[0]).toMatchObject({ path: decoys[0].path, matchType: 'semantic' });
+      expect(provider).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('retains successful online answers for weak mentions, restricted requests and unrelated questions', async () => {
+    delete process.env.CONTEXT_ENGINE_OFFLINE_ONLY;
+    const prompt = 'When does a price quote become stale?';
+    await withDailyProfile('// A stale price quote is flagged elsewhere.\n');
+    const provider = jest.spyOn(client, 'searchAndAsk')
+      .mockResolvedValue(JSON.stringify([{ path: 'other.ts', content: 'From the provider', lines: '1-1' }]));
+    expect((await client.localKeywordSearch(prompt, 5))[0].questionPassage).toBe(true);
+    const controls: Array<[string, number, { includePaths?: string[] }]> = [
+      [prompt, 5, {}],
+      [prompt, 5, { includePaths: ['other.ts'] }],
+      [prompt, 11, {}],
+      ['How does the invoice collector work?', 5, {}],
+    ];
+    for (const [q, k, options] of controls) {
+      const results = await client.semanticSearch(q, k, { ...options, bypassCache: true });
+      expect(results[0]).toMatchObject({ path: 'other.ts', content: 'From the provider', matchType: 'semantic' });
+    }
+    expect(provider).toHaveBeenCalledTimes(4);
+  });
+
   it('handles a different domain and never replays decision bodies after edits, rebuilds or deletion', async () => {
     const prompt = 'When does a price quote become stale?';
     const sample = '// how does a quote work? İ 😀\n'.repeat(36)
