@@ -6,6 +6,7 @@ import { FEATURE_FLAGS } from '../../src/config/features.js';
 import { ContextServiceClient } from '../../src/mcp/serviceClient.js';
 import { JsonIndexStateStore, hashIndexStateContent } from '../../src/mcp/indexStateStore.js';
 import { handleIndexWorkspace } from '../../src/mcp/tools/index.js';
+import { handleCodebaseRetrieval } from '../../src/mcp/tools/codebaseRetrieval.js';
 import { handleClearIndex, handleReindexWorkspace } from '../../src/mcp/tools/lifecycle.js';
 import { createTaskManager, executeIndexingTask } from '../../src/mcp/tasks/taskManager.js';
 
@@ -42,6 +43,70 @@ describe('safe local full rebuild publication', () => {
       }
       fs.rmSync(work, { recursive: true, force: true });
     }
+  });
+
+  it.each([false, true])('skips the redundant full preflight before index_workspace (force=%s)', async force => {
+    const restarted = new ContextServiceClient(root);
+    const subject = restarted as any;
+    const scan = jest.spyOn(subject, 'refreshCorpusFreshness');
+    const old = path.join(root, 'first.ts');
+    const mtime = fs.statSync(old).mtime;
+    const replacement = 'export const ChangedValue1 = true;\n';
+    fs.writeFileSync(old, replacement);
+    fs.utimesSync(old, mtime, mtime);
+    expect(JSON.parse(await handleIndexWorkspace({ force }, restarted))).toMatchObject({ success: true });
+    expect(scan).not.toHaveBeenCalled();
+    expect(new JsonIndexStateStore(root).load().files['first.ts'].hash).toBe(hashIndexStateContent(replacement));
+    expect(restarted.getIndexStatus().isStale).toBe(false);
+    expect(scan).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a cold build from inheriting another client’s old search result', async () => {
+    const query = { query: 'BaselineValue', top_k: 3 };
+    expect((await handleCodebaseRetrieval(query, client)).structuredContent?.results[0]?.content).toContain('true');
+    const restarted = new ContextServiceClient(root);
+    const file = path.join(root, 'first.ts');
+    const mtime = fs.statSync(file).mtime;
+    fs.writeFileSync(file, 'export const BaselineValue = null;\n');
+    fs.utimesSync(file, mtime, mtime);
+    const subject = restarted as any;
+    const read = subject.readFileContentsAsync.bind(restarted);
+    let during: unknown;
+    jest.spyOn(subject, 'readFileContentsAsync').mockImplementationOnce(async (...args: unknown[]) => {
+      during = (await handleCodebaseRetrieval(query, restarted)).structuredContent?.results[0]?.content;
+      return read(...args);
+    });
+    expect(JSON.parse(await handleIndexWorkspace({ force: true }, restarted))).toMatchObject({ success: true });
+    expect(during).toContain('null');
+  });
+
+  it('keeps warmed search results current when queried during indexing', async () => {
+    const query = { query: 'BaselineValue', top_k: 3 };
+    const find = () => handleCodebaseRetrieval(query, client);
+    const before = await find();
+    expect(before.structuredContent?.results[0]?.content).toContain('true');
+    await find();
+    const file = path.join(root, 'first.ts');
+    const mtime = fs.statSync(file).mtime;
+    fs.writeFileSync(file, 'export const BaselineValue = null;\n');
+    fs.utimesSync(file, mtime, mtime);
+    const subject = client as any;
+    const read = subject.readFileContentsAsync.bind(client);
+    let receipt: unknown;
+    let during: Awaited<ReturnType<typeof find>> | undefined;
+    jest.spyOn(subject, 'readFileContentsAsync').mockImplementationOnce(async (...args: unknown[]) => {
+      receipt = JSON.parse(await handleIndexWorkspace({}, client));
+      during = await find();
+      return read(...args);
+    });
+    expect(JSON.parse(await handleIndexWorkspace({ force: true }, client))).toMatchObject({ success: true });
+    expect(receipt).toMatchObject({
+      success: true,
+      message: 'Indexing already in progress',
+      freshness: 'indexing',
+      freshness_message: 'Indexing is currently in progress; results may be incomplete.',
+    });
+    expect(during?.structuredContent?.results[0]?.content).toContain('null');
   });
 
   it.each([true, false])('orders a clear after an in-flight first build (store=%s)', async persisted => {

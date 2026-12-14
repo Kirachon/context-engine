@@ -4367,7 +4367,7 @@ export class ContextServiceClient {
    * Run workspace indexing in a background worker thread.
    */
   async indexWorkspaceInBackground(): Promise<void> {
-    const currentStatus = this.getIndexStatus();
+    const currentStatus = this.getIndexStatusBeforeStarting();
     if (currentStatus.status === 'indexing') {
       return;
     }
@@ -4516,9 +4516,26 @@ export class ContextServiceClient {
     });
   }
 
-  /**
-   * Get current index status metadata
-   */
+  /** A cold offline client has no earlier corpus or rules to invalidate. */
+  getIndexStatusBeforeStarting(): IndexStatus {
+    // Keep checking warm clients. Reads can arrive during indexing, when
+    // the usual status scan is suspended and old results could be reused.
+    if (this.indexStatusDiskHydrated || this.ignorePatternsLoaded ||
+        this.indexStatus.currentGenerationFingerprint != null ||
+        this.indexStatus.status === 'indexing' || !this.pollLocalIgnorePatterns() ||
+        this.searchCache.size > 0 || this.semanticSearchInFlight.size > 0 ||
+        this.keywordFallbackSearchCache.size > 0 || this.keywordFallbackSearchInFlight.size > 0 ||
+        this.fallbackDiscoverFilesCache || this.fallbackDiscoverFilesInFlight) {
+      return this.getIndexStatus();
+    }
+    this.hydrateIndexStatusFromDisk();
+    // Without a verified generation, fallback must not inherit a sibling
+    // client's in-memory sources or discovery during a build.
+    this.indexStatus = { ...this.indexStatus, currentGenerationFingerprint: null };
+    return { ...this.indexStatus };
+  }
+
+  /** Get current index metadata, checking the corpus where configured. */
   getIndexStatus(options?: { session?: SessionHealthInput }): IndexStatus {
     this.hydrateIndexStatusFromDisk();
     // Refresh age + corpus/generation staleness (R4).

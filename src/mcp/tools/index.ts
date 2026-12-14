@@ -42,10 +42,9 @@ export async function handleIndexWorkspace(
   
   try {
     console.error(`[index_workspace] Starting workspace indexing (force=${force})...`);
-    const currentStatus = serviceClient.getIndexStatus();
-    const freshness = evaluateIndexFreshness(currentStatus);
-
-    if (!force && freshness.code === 'indexing') {
+    const currentStatus = serviceClient.getIndexStatusBeforeStarting?.() ?? serviceClient.getIndexStatus();
+    if (!force && currentStatus.status === 'indexing') {
+      const freshness = evaluateIndexFreshness(currentStatus);
       return JSON.stringify({
         success: true,
         message: 'Indexing already in progress',
