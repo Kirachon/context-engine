@@ -6,7 +6,7 @@
 
 import { ContextServiceClient } from '../serviceClient.js';
 import { internalRetrieveCode } from '../../internal/handlers/retrieval.js';
-import { internalIndexStatus } from '../../internal/handlers/utilities.js';
+import { internalIndexStatus, localRetrievalStatus } from '../../internal/handlers/utilities.js';
 import { featureEnabled } from '../../config/features.js';
 import type { RankingDiagnostics } from '../../internal/handlers/types.js';
 import type { ContextEngineToolResult } from '../types/toolResult.js';
@@ -141,6 +141,8 @@ export async function handleSemanticSearch(
     signal,
   };
 
+  signal?.throwIfAborted();
+  const localStatus = localRetrievalStatus(serviceClient);
   const retrieval = await internalRetrieveCode(validQuery, serviceClient, retrievalOptions);
   const results = retrieval.results;
   const fallbackDiagnostics = getFallbackDiagnostics(serviceClient);
@@ -149,7 +151,7 @@ export async function handleSemanticSearch(
     fallbackDiagnostics,
     retrieval
   );
-  const status = internalIndexStatus(serviceClient);
+  const status = localStatus ?? internalIndexStatus(serviceClient);
   const freshnessWarning = getIndexFreshnessWarning(status, { prefix: '⚠️ ' });
 
   const structuredContent = buildSemanticSearchStructuredContent({

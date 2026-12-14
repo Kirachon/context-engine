@@ -21,7 +21,7 @@ import { assembleContextPack } from '../../context/contextPackAssembler.js';
 import type { ContextPackV3 } from '../../context/types/contextPack.js';
 import { ContextServiceClient, ContextOptions, ContextBundle } from '../serviceClient.js';
 import { internalContextBundle } from '../../internal/handlers/context.js';
-import { internalIndexStatus } from '../../internal/handlers/utilities.js';
+import { internalIndexStatus, localRetrievalStatus } from '../../internal/handlers/utilities.js';
 import { featureEnabled } from '../../config/features.js';
 import { buildActivePlanHandoff, type ActivePlanHandoffEnvelope } from '../handoff/activePlan.js';
 import { getContextForPromptOutputSchema } from '../schemas/convertedToolOutputSchemas.js';
@@ -599,11 +599,12 @@ export async function handleGetContext(
     externalSources: normalizedExternalSources,
   };
 
+  const localStatus = localRetrievalStatus(serviceClient);
   const contextBundle = await internalContextBundle(normalizedQuery, serviceClient, options);
   const handoff = activePlanHandoff
     ? await buildActivePlanHandoff(serviceClient, activePlanHandoff)
     : undefined;
-  const status = internalIndexStatus(serviceClient);
+  const status = localStatus ?? internalIndexStatus(serviceClient);
   const freshnessWarning = getIndexFreshnessWarning(status, {
     prefix: '⚠️ ',
     subject: 'Context',

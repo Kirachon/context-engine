@@ -927,8 +927,11 @@ const FALLBACK_SEARCH_READ_CONCURRENCY = envInt('CE_FALLBACK_SEARCH_READ_CONCURR
   max: 16,
 });
 
+// An old read in client A can finish after client B observed new bytes.
+// Never let a late shared entry replace B's view of the current corpus.
 type SharedFallbackFileList = {
   workspacePath: string;
+  corpus?: string | null;
   cacheKey: string;
   cachedAt: number;
   files: string[];
@@ -947,6 +950,7 @@ function clearSharedFallbackFileListCache(workspacePath: string): void {
 
 type SharedFallbackFileContent = {
   workspacePath: string;
+  corpus?: string | null;
   mtimeMs: number;
   size: number;
   cachedAt: number;
@@ -1854,11 +1858,7 @@ export class ContextServiceClient {
   private aiProvider: AIProvider | null = null;
   private lastSearchDiagnostics: SearchDiagnostics | null = null;
   private lastSymbolNavigationDiagnostics: SymbolNavigationDiagnostics | null = null;
-  private fallbackDiscoverFilesCache: {
-    cacheKey: string;
-    cachedAt: number;
-    files: string[];
-  } | null = null;
+  private fallbackDiscoverFilesCache: SharedFallbackFileList | null = null;
   private fallbackDiscoverFilesInFlight: {
     cacheKey: string; scope?: string; request: Promise<string[]>;
   } | null = null;
@@ -2004,8 +2004,10 @@ export class ContextServiceClient {
   }
 
   private async getCachedFallbackFiles(options?: { bypassCache?: boolean }): Promise<string[]> {
-    const bypassCache = options?.bypassCache === true;
     const cacheKey = this.getFallbackDiscoverFilesCacheKey();
+    const corpus = this.indexStatus.currentGenerationFingerprint;
+    // Two failed scans do not establish a shared generation.
+    const bypassCache = options?.bypassCache === true || (corpus === null && featureEnabled('index_state_store'));
     const scope = watchedScope(this);
     const now = Date.now();
     const cached = this.fallbackDiscoverFilesCache;
@@ -2020,6 +2022,7 @@ export class ContextServiceClient {
       !bypassCache
       && cached
       && cached.cacheKey === cacheKey
+      && cached.corpus === corpus
       && (now - cached.cachedAt) <= FALLBACK_DISCOVER_FILES_CACHE_TTL_MS
     ) {
       return cached.files;
@@ -2031,6 +2034,7 @@ export class ContextServiceClient {
         sharedCached
         && sharedCached.workspacePath === path.resolve(this.workspacePath)
         && sharedCached.cacheKey === cacheKey
+        && sharedCached.corpus === corpus
         && (now - sharedCached.cachedAt) <= FALLBACK_DISCOVER_FILES_CACHE_TTL_MS
       ) {
         this.fallbackDiscoverFilesCache = sharedCached;
@@ -2057,6 +2061,7 @@ export class ContextServiceClient {
     if (publish) {
       const sharedCacheEntry = {
         workspacePath: path.resolve(this.workspacePath),
+        corpus,
         cacheKey,
         cachedAt: Date.now(),
         files,
@@ -2072,10 +2077,13 @@ export class ContextServiceClient {
     const workspacePath = path.resolve(this.workspacePath);
     const candidatePath = path.resolve(this.workspacePath, filePath);
     const scope = watchedScope(this);
+    const generation = this.keywordFallbackSearchCacheGeneration;
+    const corpus = this.indexStatus.currentGenerationFingerprint;
+    const cacheable = !bypassCache && !(corpus === null && featureEnabled('index_state_store'));
 
-    if (!bypassCache) {
+    if (cacheable) {
       const cached = sharedFallbackFileContentCache.get(candidatePath);
-      if (cached && cached.workspacePath === workspacePath) {
+      if (cached && cached.workspacePath === workspacePath && cached.corpus === corpus) {
         try {
           const safeFullPath = resolveRealPathInsideWorkspace(this.workspacePath, candidatePath);
           const stats = fs.statSync(safeFullPath);
@@ -2098,7 +2106,8 @@ export class ContextServiceClient {
     if (content === null) return null;
     // A cancelled read can finish after its replacement and see the new
     // file's timestamp while still holding the old bytes.
-    if (!bypassCache && !signal?.aborted && scope === watchedScope(this)) {
+    if (cacheable && !signal?.aborted
+        && generation === this.keywordFallbackSearchCacheGeneration && scope === watchedScope(this)) {
       try {
         const fullPath = this.validateFilePath(filePath);
         const safeFullPath = resolveRealPathInsideWorkspace(this.workspacePath, fullPath);
@@ -2112,6 +2121,7 @@ export class ContextServiceClient {
           }
           sharedFallbackFileContentCache.set(path.resolve(safeFullPath), {
             workspacePath,
+            corpus,
             mtimeMs: stats.mtimeMs,
             size: stats.size,
             cachedAt: Date.now(),
@@ -2340,7 +2350,9 @@ export class ContextServiceClient {
     // A failed read cannot establish a new generation or any file deltas.
     // Keep the last known index, but never certify a partial scan as fresh.
     const markIncomplete = () => {
-      if (this.indexStatus.currentGenerationFingerprint != null) this.invalidateFallbackCorpusCache();
+      // An incomplete scan cannot vouch for answers from any previous scan,
+      // including another incomplete one.
+      this.invalidateCorpusResults();
       this.indexStatus = {
         ...this.indexStatus,
         isStale: true,
@@ -2379,7 +2391,7 @@ export class ContextServiceClient {
     });
 
     if (assessment.currentGenerationFingerprint !== this.indexStatus.currentGenerationFingerprint) {
-      this.invalidateFallbackCorpusCache();
+      this.invalidateCorpusResults();
     }
     this.indexStatus = {
       ...this.indexStatus,
@@ -3120,8 +3132,11 @@ export class ContextServiceClient {
     });
   }
 
-  /** Drop fallback results once status observes a different source generation. */
-  private invalidateFallbackCorpusCache(): void {
+  /** Invalidate result and in-flight layers together, without resetting policy or hit counters. */
+  private invalidateCorpusResults(): void {
+    this.searchCache.clear();
+    this.semanticSearchCacheGeneration += 1;
+    this.semanticSearchInFlight.clear();
     this.keywordFallbackSearchCacheGeneration += 1;
     this.keywordFallbackSearchCache.clear();
     this.keywordFallbackSearchInFlight.clear();
@@ -3135,20 +3150,11 @@ export class ContextServiceClient {
    */
   clearCache(): void {
     resetWatchedScope(this);
-    this.searchCache.clear();
-    this.semanticSearchCacheGeneration += 1;
-    this.semanticSearchInFlight.clear();
-    this.keywordFallbackSearchCacheGeneration += 1;
-    this.keywordFallbackSearchCache.clear();
-    this.keywordFallbackSearchInFlight.clear();
+    this.invalidateCorpusResults();
     this.clearChunkSearchEngineCache();
     this.clearLexicalSqliteSearchEngineCache();
-    clearSharedFallbackFileListCache(this.workspacePath);
-    clearSharedFallbackFileContentCache(this.workspacePath);
     this.cacheHits = 0;
     this.cacheMisses = 0;
-    this.fallbackDiscoverFilesCache = null;
-    this.fallbackDiscoverFilesInFlight = null;
   }
 
   private isChunkAwareExactSearchEnabled(): boolean {
@@ -3679,6 +3685,18 @@ export class ContextServiceClient {
     } catch {
       return 'unknown';
     }
+  }
+
+  // The index marker rotates on publication, not on edits. Only reuse disk
+  // answers for a verified local generation; a dirty, incomplete or not-yet-
+  // observed workspace must not replay (or populate) the last good namespace.
+  private getResultCacheFingerprint(): string | null {
+    const checked = this.isLocalNativeRetrievalProvider() && featureEnabled('index_state_store');
+    const { currentGenerationFingerprint: current, indexedGenerationFingerprint: indexed } = this.indexStatus;
+    if (checked && (!current || current !== indexed || this.indexStatus.status !== 'idle')) return null;
+    const marker = this.getIndexFingerprint();
+    if (marker === 'no-state' || marker === 'unknown') return null;
+    return checked ? `${marker}:corpus=${current}` : marker;
   }
 
   private getPersistentSearch(cacheKey: string): SearchResult[] | null {
@@ -4771,10 +4789,8 @@ export class ContextServiceClient {
       }
     }
 
-    const indexFingerprint = this.getIndexFingerprint();
-    const persistentCacheKey = (indexFingerprint !== 'no-state' && indexFingerprint !== 'unknown')
-      ? `${indexFingerprint}:${memoryCacheKey}`
-      : null;
+    const indexFingerprint = this.getResultCacheFingerprint();
+    const persistentCacheKey = indexFingerprint ? `${indexFingerprint}:${memoryCacheKey}` : null;
 
     if (!bypassCache && persistentCacheKey) {
       const persistent = this.getPersistentSearch(persistentCacheKey);
@@ -7131,10 +7147,12 @@ export class ContextServiceClient {
     const commitPrefix = (this.commitCacheEnabled && this.currentCommitHash)
       ? `${this.currentCommitHash.substring(0, 12)}:`
       : '';
-    const indexFingerprint = this.getIndexFingerprint();
+    const generation = this.semanticSearchCacheGeneration;
+    const indexFingerprint = this.getResultCacheFingerprint();
     const connectorSignals = await this.connectorRegistry.collectSignals(this.workspacePath);
     const connectorFingerprint = buildConnectorFingerprint(connectorSignals);
-    const persistentCacheKey = (indexFingerprint !== 'no-state' && indexFingerprint !== 'unknown')
+    const stillCurrent = () => generation === this.semanticSearchCacheGeneration && watchScope === watchedScope(this);
+    const persistentCacheKey = indexFingerprint && stillCurrent()
       ? `${indexFingerprint}:${connectorFingerprint}:${commitPrefix}context:${query}:${JSON.stringify(normalizedCacheOptions)}`
       : null;
 
@@ -7504,7 +7522,7 @@ export class ContextServiceClient {
       },
     };
 
-    if (!bypassCache && persistentCacheKey && watchScope === watchedScope(this)) {
+    if (!bypassCache && persistentCacheKey && stillCurrent()) {
       this.setPersistentContextBundle(persistentCacheKey, bundle);
     }
     incCounter(
