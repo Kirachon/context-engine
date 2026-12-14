@@ -21,6 +21,7 @@ interface Question {
   matches: RegExp;
   tests: boolean;
   definition: boolean;
+  decision?: boolean;
 }
 
 // Only opt in to ordinary English questions; leave literal names, search
@@ -43,9 +44,7 @@ export function parseQuestion(query: string): Question | undefined {
     if (stem.length >= 3) terms.set(stem, named ? NAME_WEIGHT : 1 + Math.min(1, stem.length / 10));
   }
   if (!terms.size || terms.size > MAX_TERMS || (terms.size < 2 && !names.size)) return;
-  // All alternatives are bounded, literal ASCII words. Longest first keeps
-  // an explicit symbol from being swallowed by a shorter prefix.
-  const matches = new RegExp([...terms.keys()].sort((a, b) => b.length - a.length).join('|'), 'gi');
+  const matches = matcher([...terms.keys()]);
   return {
     terms, matches,
     tests: /\b(?:tests?|specs?)\b/i.test(query),
@@ -53,17 +52,46 @@ export function parseQuestion(query: string): Question | undefined {
   };
 }
 
+// Only bounded, literal ASCII words and fixed phrases. Longest first
+// keeps an explicit symbol from being swallowed by a shorter prefix.
+function matcher(terms: string[]): RegExp {
+  return new RegExp(terms.sort((a, b) => b.length - a.length).join('|'), 'gi');
+}
+
+// The general question pilot remains opt-in. This narrower route handles
+// one common vocabulary gap across projects, not specific files or symbols.
+const FRESHNESS = /\b(?:out[ -]of[ -]date|up[ -]to[ -]date|stale(?:ness)?|freshness|outdated)\b/i;
+const ALIASES = new Set(['stale', 'freshness', 'outdated', 'outofdate', 'uptodate', 'out of date', 'up to date', 'out-of-date', 'up-to-date']);
+const DECISION_CHARS = 2000;
+
+export function parseFreshnessQuestion(query: string): Question | undefined {
+  if (query.length > 320 || !FRESHNESS.test(query)) return;
+  // Normalization must not erase a qualified name or a literal constant.
+  if (/\.[A-Za-z0-9_$]|[a-z][A-Z]|[_$0-9]|\b[A-Z]{2,}\b/.test(query)) return;
+  const normalized = query.replace(FRESHNESS, 'freshness');
+  if (normalized.includes('-')) return;
+  const q = parseQuestion(normalized.replace(/^when\s/i, 'what ')
+    .replace(/\b(?:whether|decide|determine|detect|make|makes|even|was|were|will|would|could|should)\b/gi, ' '));
+  if (!q || q.definition || q.tests) return;
+  q.terms.set('freshness', 3);
+  return { ...q, matches: matcher([...new Set([...q.terms.keys(), ...ALIASES])]), decision: true };
+}
+
 export function questionPathScore(q: Question, path: string): number {
   let score = DOC.test(path) ? -5 : TEST.test(path) ? (q.tests ? 0 : -3) : 0;
-  for (const [term, weight] of q.terms) if (path.includes(term)) score += weight;
+  for (const [term, weight] of q.terms) {
+    const hit = q.decision && term === 'freshness'
+      ? [...ALIASES].some(alias => path.includes(alias)) : path.includes(term);
+    if (hit) score += weight;
+  }
   return score;
 }
 
 // Use the original string's offsets: lowercasing an entire Unicode source
 // can change its length. Keep whole lines whenever they fit in the preview.
-function excerpt(content: string, first: number, last: number) {
-  let start = Math.max(0, first - Math.floor((MAX_CHARS - (last - first)) / 3));
-  let end = Math.min(content.length, start + MAX_CHARS);
+function excerpt(content: string, first: number, last: number, bodyLength?: number) {
+  let start = bodyLength ? first : Math.max(0, first - Math.floor((MAX_CHARS - (last - first)) / 3));
+  let end = Math.min(content.length, start + (bodyLength ?? MAX_CHARS));
   const next = content.indexOf('\n', start);
   if (start && content[start - 1] !== '\n' && next >= start && next < first) start = next + 1;
   const previous = content.lastIndexOf('\n', end);
@@ -76,6 +104,22 @@ function excerpt(content: string, first: number, last: number) {
   return { content: snippet, lines: line + '-' + (line + snippet.split('\n').length - 1) };
 }
 
+// For a named decision function that mentions the requested subject, show
+// its checks instead of a detached comment or type. Inspect only a bounded
+// neighborhood of a hit using the source string we already read.
+function decisionBody(q: Question, content: string, at: number) {
+  const prefix = content.slice(Math.max(0, at - 100), at);
+  if (!/(?:^|\n)[ \t]*(?:(?:export|default|async|pub|public|private|static)[ \t]+)*(?:function|fn|def|func)[ \t]+[\w$]*$/.test(prefix)) return;
+  const body = content.slice(at, at + DECISION_CHARS + 400).split(/\n(?:}|(?:export|def|fn|func|function)\s)/, 1)[0];
+  const first = body.search(/^[ \t]*(?:if|unless|switch|match|return)\b/m);
+  if (first < 0 || first > 400) return;
+  const text = body.slice(first, first + DECISION_CHARS);
+  const lower = text.toLowerCase();
+  if (![...q.terms.keys()].some(t => t !== 'freshness' && lower.includes(t))) return;
+  const guards = text.match(/^[ \t]*(?:if|unless|switch|match|case)\b/gm)?.length ?? 0;
+  return { start: at + first, length: guards > 1 ? text.length : Math.min(text.length, MAX_CHARS), bonus: 3 + Math.min(8, guards) };
+}
+
 // Choose a dense passage during the existing file read, not a second scan.
 // Repeating a word cannot beat covering several different query concepts.
 export function questionPassage(q: Question, path: string, content: string) {
@@ -83,6 +127,7 @@ export function questionPassage(q: Question, path: string, content: string) {
   const seen = new Map<string, number>();
   let left = 0;
   let weight = 0;
+  let decision: ReturnType<typeof decisionBody>;
   let best = 0;
   let first = 0;
   let last = 0;
@@ -91,9 +136,15 @@ export function questionPassage(q: Question, path: string, content: string) {
     const match = q.matches.exec(content);
     if (!match) break;
     const at = match.index;
-    const term = match[0].toLowerCase();
+    const raw = match[0].toLowerCase();
+    // Alternative spellings cover one concept, not several independent hits.
+    const term = q.decision && ALIASES.has(raw) ? 'freshness' : raw;
+    if (q.decision && term === 'freshness') {
+      const body = decisionBody(q, content, at);
+      if (body && (!decision || body.bonus > decision.bonus)) decision = body;
+    }
     const value = q.terms.get(term)!;
-    const end = at + term.length;
+    const end = at + raw.length;
     const named = value === NAME_WEIGHT && !/\w/.test(content[end] ?? '') && !/\w/.test(content[at - 1] ?? '');
     const declares = named && DECLARATION.test(content.slice(Math.max(0, at - 40), at));
     const assigns = named && /^\s*=(?!=|>)/.test(content.slice(end, end + 10));
@@ -118,5 +169,10 @@ export function questionPassage(q: Question, path: string, content: string) {
   if (!best) return null;
   const factor = DOC.test(path) ? 0.4 : !q.tests && TEST.test(path) ? 0.65 : 1;
   const score = factor * (best + seen.size * 0.4 + Math.max(0, questionPathScore(q, path.toLowerCase())) * 0.5);
+  if (decision) {
+    const { start, length, bonus } = decision;
+    const hit = excerpt(content, start, start + 1, length);
+    return { path, ...hit, __score: score + factor * bonus };
+  }
   return { path, ...excerpt(content, first, last), __score: score };
 }
