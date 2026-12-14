@@ -22,7 +22,7 @@ import { fileURLToPath } from 'url';
 import { Worker } from 'worker_threads';
 import type { WorkerMessage } from '../worker/messages.js';
 import { featureEnabled } from '../config/features.js';
-import { envBool, envInt, envMs } from '../config/env.js';
+import { envBool, envInt, envMs, envPerfProfile } from '../config/env.js';
 import { resetWatchedScope, watchedPolicy, watchedScope } from '../internal/discovery/watchedPolicy.js';
 import { checkPathEligibility } from '../internal/discovery/discoveryManifest.js';
 import { IgnoreGlobMatcher, type CompiledIgnoreRules } from '../internal/discovery/ignoreCompiler.js';
@@ -80,6 +80,7 @@ import {
 } from '../retrieval/providers/semanticRuntime.js';
 import { describeEmbeddingRuntimeStatus, type EmbeddingRuntimeStatus } from '../internal/retrieval/embeddingRuntime.js';
 import { scoreLexicalCandidates } from '../internal/retrieval/lexical.js';
+import { parseQuestion, questionPassage, questionPathScore } from '../internal/retrieval/questionPassage.js';
 import {
   snapshotRetrievalV2FeatureFlags,
   type RetrievalArtifactV2Metadata,
@@ -138,6 +139,8 @@ export interface SearchResult {
   matchType?: 'semantic' | 'keyword' | 'hybrid';
   retrievedAt?: string;
   chunkId?: string;
+  /** Internal local snippets whose ranking already uses term proximity. */
+  questionPassage?: true;
 }
 
 export type { IndexStaleCause };
@@ -1861,6 +1864,7 @@ export class ContextServiceClient {
   private fallbackDiscoverFilesInFlight: {
     cacheKey: string; scope?: string; request: Promise<string[]>;
   } | null = null;
+  private readonly questionPassages: boolean;
   private keywordFallbackSearchCacheGeneration = 0;
   private keywordFallbackSearchCache: Map<string, CacheEntry<SearchResult[]>> = new Map();
   private keywordFallbackSearchInFlight: Map<string, KeywordFallbackSearchInFlightRequest> = new Map();
@@ -1898,6 +1902,15 @@ export class ContextServiceClient {
       callbacks: this.createRetrievalProviderCallbacks(),
     });
     this.retrievalProviderId = this.retrievalProvider.id;
+    // This is a request-only experiment. Do not invalidate the stored index
+    // or let another retrieval provider consume experimental rankings.
+    this.questionPassages = envBool('CE_RETRIEVAL_QUESTION_PASSAGES_V1', false)
+      && this.retrievalProviderId === 'local_native' && envBool('CONTEXT_ENGINE_OFFLINE_ONLY', false)
+      && envPerfProfile() === 'default' && featureEnabled('index_state_store') && !featureEnabled('rollout_kill_switch')
+      && !featureEnabled('retrieval_request_memo_v2') && !envBool('CE_INTERNAL_REQUEST_CACHE', false)
+      && !this.isLexicalSqliteSearchEnabled() && !this.isChunkAwareExactSearchEnabled()
+      && !featureEnabled('retrieval_hybrid_v1') && !featureEnabled('retrieval_lancedb_v1')
+      && !envBool('CE_WATCHER_POLICY_REFRESH', false);
     this.indexStatus = {
       workspace: workspacePath,
       status: 'idle',
@@ -3693,7 +3706,8 @@ export class ContextServiceClient {
     if (checked && (!current || current !== indexed || this.indexStatus.status !== 'idle')) return null;
     const marker = this.getIndexFingerprint();
     if (marker === 'no-state' || marker === 'unknown') return null;
-    return checked ? `${marker}:corpus=${current}` : marker;
+    const key = checked ? `${marker}:corpus=${current}` : marker;
+    return this.questionPassages ? key + ':question-passages-v1' : key;
   }
 
   private getPersistentSearch(cacheKey: string): SearchResult[] | null {
@@ -6437,6 +6451,13 @@ export class ContextServiceClient {
       }
     }
 
+    // One-pass experimental mode: never reinterpret explicit filters, refill
+    // a scoped search differently, or change optional indexed backends.
+    const question = this.questionPassages && !normalizedScope && topK <= 10
+      && !this.indexStatus.isStale && this.indexStatus.status === 'idle'
+      && this.indexStatus.currentGenerationFingerprint
+      && this.indexStatus.currentGenerationFingerprint === this.indexStatus.indexedGenerationFingerprint
+      ? parseQuestion(rawQuery) : undefined;
     const computeKeywordFallbackSearch = async (): Promise<SearchResult[]> => {
       const allFiles = await this.getCachedFallbackFiles(options);
       const scopedFiles = this.filterPathsByScope(allFiles, normalizedScope);
@@ -6473,6 +6494,7 @@ export class ContextServiceClient {
               return null;
             }
 
+            if (question) return { filePath, score: questionPathScore(question, normalizedPath) };
             const lowerPath = filePath.toLowerCase();
             let score = 0;
             if (lowerPath.includes(normalizedQuery)) score += 8;
@@ -6504,7 +6526,11 @@ export class ContextServiceClient {
           Math.max(topK * 30, 120),
           ranked.length
         );
-        const candidates = ranked.slice(0, scanLimit);
+        const window = ranked.slice(0, scanLimit);
+        // The relaxed pass only admits previously excluded artifacts. Every
+        // other file in this window was read on the first pass.
+        const candidates = question && !allowHardExclusions
+          ? window.filter(item => /^artifacts[\\/]/i.test(item.filePath)) : window;
         const retrievedAt = new Date().toISOString();
         const scoredResults: Array<SearchResult & { __score: number }> = [];
 
@@ -6514,6 +6540,10 @@ export class ContextServiceClient {
           try {
             const content = await this.getFallbackSearchFileContent(candidate.filePath, bypassCache, options?.signal);
             if (content === null) return null;
+            if (question) {
+              const passage = questionPassage(question, candidate.filePath.replace(/\\/g, '/'), content);
+              return passage ? { ...passage, questionPassage: true, matchType: 'keyword', retrievedAt } : null;
+            }
             const lowerContent = content.toLowerCase();
             let matchIndex = lowerContent.indexOf(normalizedQuery);
             if (matchIndex === -1) {

@@ -67,7 +67,8 @@ jobs:
             'tests/mcp/localIndexEligibility.test.ts',
             'tests/mcp/localIgnoreReload.test.ts',
             'tests/mcp/rootsManager.test.ts',
-            'tests/mcp/corpusFreshness.test.ts'
+            'tests/mcp/corpusFreshness.test.ts',
+            'tests/mcp/questionPassages.test.ts'
           )
           foreach ($suite in $suites) {
             if (-not (Test-Path -LiteralPath $suite -PathType Leaf)) {

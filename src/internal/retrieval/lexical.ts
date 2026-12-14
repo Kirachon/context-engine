@@ -27,6 +27,21 @@ export function scoreLexicalCandidates(
 ): InternalSearchResult[] {
   if (results.length === 0) return [];
 
+  // Re-scoring already ranked question windows as bag-of-words documents
+  // counts conversational filler again and promotes snippets with repeated text.
+  if (results.every(result => result.questionPassage)) {
+    return results.map(result => ({
+      ...result,
+      queryVariant: options.queryVariant,
+      variantIndex: options.variantIndex,
+      variantWeight: options.variantWeight,
+      retrievalSource: 'lexical',
+      lexicalScore: result.relevanceScore,
+      combinedScore: result.relevanceScore,
+      tieBreakPath: result.path,
+      tieBreakLine: parseLineStart(result.lines),
+    }));
+  }
   const tokens = tokenizeSearchInput(options.query);
   if (tokens.length === 0) {
     return results.map((result) => ({

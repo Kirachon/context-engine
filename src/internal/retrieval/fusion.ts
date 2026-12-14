@@ -42,6 +42,9 @@ function clampWeight(value: number | undefined, fallback: number): number {
 }
 
 function chunkAffinityBonus(result: InternalSearchResult): number {
+  // A fixed character budget gives minified or long-line files fewer lines
+  // by construction. This says nothing about relevance for question windows.
+  if (result.questionPassage) return 0;
   let bonus = 0;
   if (typeof result.chunkId === 'string' && result.chunkId.trim().length > 0) {
     bonus += FUSION_CALIBRATION.chunkIdBonus;
