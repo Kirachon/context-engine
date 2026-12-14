@@ -84,19 +84,26 @@ export async function handleClearIndex(
   _args: ClearIndexArgs,
   serviceClient: ContextServiceClient
 ): Promise<string> {
-  await serviceClient.clearIndex();
+  let success = true;
+  try {
+    await serviceClient.clearIndex();
+  } catch {
+    success = false;
+    console.error('[clear_index] Index clear incomplete; check local file access.');
+  }
   const status = serviceClient.getIndexStatus();
   const freshness = evaluateIndexFreshness(status);
   return JSON.stringify(
     {
-      success: true,
-      message: 'Index cleared. Re-run index_workspace to rebuild.',
+      success,
+      message: success ? 'Index cleared. Re-run index_workspace to rebuild.'
+        : 'Index clear incomplete. Check file access and retry clear_index.',
       index_status: status.status,
       is_stale: status.isStale,
       last_indexed: status.lastIndexed,
       freshness: freshness.code,
       freshness_message: freshness.summary,
-      freshness_guidance: freshness.guidance,
+      freshness_guidance: success ? freshness.guidance : ['Check file access, then retry `clear_index`.'],
       last_error: status.lastError ?? null,
     },
     null,

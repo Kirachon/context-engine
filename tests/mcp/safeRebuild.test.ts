@@ -4,9 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { FEATURE_FLAGS } from '../../src/config/features.js';
 import { ContextServiceClient } from '../../src/mcp/serviceClient.js';
-import { JsonIndexStateStore } from '../../src/mcp/indexStateStore.js';
+import { JsonIndexStateStore, hashIndexStateContent } from '../../src/mcp/indexStateStore.js';
 import { handleIndexWorkspace } from '../../src/mcp/tools/index.js';
-import { handleReindexWorkspace } from '../../src/mcp/tools/lifecycle.js';
+import { handleClearIndex, handleReindexWorkspace } from '../../src/mcp/tools/lifecycle.js';
 import { createTaskManager, executeIndexingTask } from '../../src/mcp/tasks/taskManager.js';
 
 describe('safe local full rebuild publication', () => {
@@ -42,6 +42,125 @@ describe('safe local full rebuild publication', () => {
       }
       fs.rmSync(work, { recursive: true, force: true });
     }
+  });
+
+  it.each([true, false])('orders a clear after an in-flight first build (store=%s)', async persisted => {
+    // Start without a saved revision. A revision check alone cannot see a
+    // clear that ran while both the old index and its marker were absent.
+    await client.clearIndex();
+    FEATURE_FLAGS.index_state_store = persisted;
+    FEATURE_FLAGS.skip_unchanged_indexing = persisted;
+    const subject = client as any;
+    const read = subject.readFileContentsAsync.bind(client);
+    let clearing: Promise<string> | undefined;
+    jest.spyOn(subject, 'readFileContentsAsync').mockImplementationOnce(async (...args: unknown[]) => {
+      const result = await read(...args);
+      clearing = handleClearIndex({}, client);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      return result;
+    });
+    const rebuild = JSON.parse(await handleReindexWorkspace({}, client));
+    expect(rebuild.success).toBe(true);
+    expect(clearing).toBeDefined();
+    expect(JSON.parse(await clearing!)).toMatchObject({ success: true, freshness: 'unindexed' });
+    for (const name of ['index-state.json', 'index-fingerprint.json', 'context-state.json', 'graph-index.json']) {
+      expect(fs.existsSync(path.join(root, '.context-engine-' + name))).toBe(false);
+    }
+    expect(new ContextServiceClient(root).getIndexStatus()).toMatchObject({
+      status: 'idle', fileCount: 0, lastIndexed: null, isStale: true,
+    });
+  });
+
+  it('serializes a watcher edit arriving during a rebuild without a spurious conflict', async () => {
+    const subject = client as any;
+    const read = subject.readFileContentsAsync.bind(client);
+    const next = 'export const BaselineValue = false;\n';
+    let edit: Promise<unknown> | undefined;
+    jest.spyOn(subject, 'readFileContentsAsync').mockImplementationOnce(async (...args: unknown[]) => {
+      const result = await read(...args);
+      fs.writeFileSync(path.join(root, 'first.ts'), next);
+      edit = client.applyWorkspaceChanges([{ type: 'change', path: 'first.ts' }]).catch(error => error);
+      // Let any competing writer run before the original read completes.
+      await new Promise<void>(resolve => setImmediate(resolve));
+      return result;
+    });
+    const rebuild = await client.indexWorkspace({ force: true });
+    expect(edit).toBeDefined();
+    expect(await edit).toBeUndefined();
+    expect(rebuild.errors).toEqual([]);
+    expect(client.getIndexStatus()).toMatchObject({ status: 'idle', isStale: false });
+    expect(new JsonIndexStateStore(root).load().files['first.ts'].hash).toBe(hashIndexStateContent(next));
+  });
+
+  it('does not scan or commit a cancelled queued rebuild and accepts later work', async () => {
+    const subject = client as any;
+    const read = subject.readFileContentsAsync.bind(client);
+    const controller = new AbortController();
+    let cancelled: Promise<unknown> | undefined;
+    const reader = jest.spyOn(subject, 'readFileContentsAsync').mockImplementationOnce(async (...args: unknown[]) => {
+      cancelled = client.indexWorkspace({ force: true, signal: controller.signal }).catch(error => error);
+      controller.abort();
+      return read(...args);
+    });
+    expect((await client.indexWorkspace({ force: true })).errors).toEqual([]);
+    expect(await cancelled).toMatchObject({ name: 'AbortError' });
+    expect(reader).toHaveBeenCalledTimes(1);
+    expect(client.getIndexStatus()).toMatchObject({ status: 'idle', isStale: false });
+    expect((await client.indexWorkspace({ force: true })).errors).toEqual([]);
+  });
+
+  it.each([true, false])('reports an incomplete clear, then recovers on retry (store=%s)', async persisted => {
+    if (!persisted) {
+      await client.clearIndex();
+      FEATURE_FLAGS.index_state_store = false;
+      FEATURE_FLAGS.skip_unchanged_indexing = false;
+      expect((await client.indexWorkspace()).errors).toEqual([]);
+    }
+    const target = persisted ? indexPath : path.join(root, '.context-engine-context-state.json');
+    // A non-removable entry gives a deterministic unlink failure on Windows
+    // and POSIX without relying on a particular user's file permissions.
+    fs.renameSync(target, target + '.held');
+    fs.mkdirSync(target);
+    const log = jest.spyOn(console, 'error').mockImplementation(() => {});
+    const result = JSON.parse(await handleClearIndex({}, client));
+    expect(result).toMatchObject({ success: false, freshness: 'error', index_status: 'error', is_stale: true });
+    expect(result.message).toMatch(/incomplete|failed/i);
+    expect(result.last_error).not.toContain(root);
+    expect(log.mock.calls.flat().join(' ')).not.toContain(root);
+    expect(fs.existsSync(target)).toBe(true);
+    expect(fs.existsSync(path.join(root, '.context-engine-index-fingerprint.json'))).toBe(false);
+    expect(client.getIndexStatus().status).toBe('error');
+    fs.rmdirSync(target);
+    fs.renameSync(target + '.held', target);
+    expect(JSON.parse(await handleClearIndex({}, client))).toMatchObject({
+      success: true, freshness: 'unindexed', index_status: 'idle', last_error: null,
+    });
+    expect(fs.existsSync(target)).toBe(false);
+    expect(client.getIndexStatus()).toMatchObject({ status: 'idle', fileCount: 0, lastIndexed: null });
+    log.mockRestore();
+  });
+
+  it('does not certify a clear while a legacy marker is still readable', async () => {
+    const legacy = path.join(root, '.augment-context-state.json');
+    fs.writeFileSync(legacy, '{}');
+    expect(JSON.parse(await handleClearIndex({}, client))).toMatchObject({
+      success: false, freshness: 'error', index_status: 'error',
+    });
+    // The clear must not expand its deletion set to unseen legacy files.
+    expect(fs.readFileSync(legacy, 'utf8')).toBe('{}');
+    expect(JSON.parse(await handleClearIndex({}, client))).toMatchObject({ success: true, last_error: null });
+    expect(fs.existsSync(legacy)).toBe(false);
+  });
+
+  it('keeps a failed graph clear visible to SDK clients and permits a retry', async () => {
+    const access = (client as any).graphAccess;
+    jest.spyOn(access, 'clearArtifacts').mockRejectedValueOnce(new Error('fixture graph busy'));
+    await expect(client.clearIndex()).rejects.toThrow(/clear.*incomplete/i);
+    expect(client.getIndexStatus()).toMatchObject({ status: 'error', isStale: true });
+    expect(fs.existsSync(path.join(root, '.context-engine-graph-index.json'))).toBe(true);
+    await client.clearIndex();
+    expect(client.getIndexStatus()).toMatchObject({ status: 'idle', lastError: undefined, lastIndexed: null });
+    expect(fs.existsSync(path.join(root, '.context-engine-graph-index.json'))).toBe(false);
   });
 
   it('keeps the old bytes while a forced engine rebuild runs, then replaces them', async () => {
