@@ -66,6 +66,7 @@ jobs:
             'tests/mcp/safeIncremental.test.ts',
             'tests/mcp/localIndexEligibility.test.ts',
             'tests/mcp/localIgnoreReload.test.ts',
+            'tests/mcp/liveSymbolNavigation.test.ts',
             'tests/mcp/rootsManager.test.ts',
             'tests/mcp/corpusFreshness.test.ts'
           )

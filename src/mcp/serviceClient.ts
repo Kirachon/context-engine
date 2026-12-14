@@ -25,7 +25,7 @@ import { featureEnabled } from '../config/features.js';
 import { envBool, envInt, envMs } from '../config/env.js';
 import { resetWatchedScope, watchedPolicy, watchedScope } from '../internal/discovery/watchedPolicy.js';
 import { checkPathEligibility } from '../internal/discovery/discoveryManifest.js';
-import { IgnoreGlobMatcher, type CompiledIgnoreRules } from '../internal/discovery/ignoreCompiler.js';
+import { compileIgnoreRules, IgnoreGlobMatcher, type CompiledIgnoreRules } from '../internal/discovery/ignoreCompiler.js';
 import { incCounter, observeDurationMs, setGauge } from '../metrics/metrics.js';
 import { formatRequestLogPrefix } from '../telemetry/requestContext.js';
 import { assertPathInsideWorkspace, resolveRealPathInsideWorkspace } from '../workspace/pathValidation.js';
@@ -3241,6 +3241,57 @@ export class ContextServiceClient {
     })();
   }
 
+  // A ready graph is a snapshot, not a lease on its sources. Validate just
+  // the paths in this response, once each, and build snippets from those reads.
+  private async liveGraphSnippets(
+    payload: GraphPayloadFile,
+    sites: { path: string; name: string; line: number; end?: number }[]
+  ): Promise<ReturnType<typeof buildSymbolReferenceSnippet>[] | null> {
+    const roots = this.rootsManager?.getAllowedRoots();
+    const hashes = new Map(payload.files.map(file => [file.path, file.hash]));
+    const sources = new Map<string, string>();
+    const snippets: ReturnType<typeof buildSymbolReferenceSnippet>[] = [];
+    try {
+      const rules = compileIgnoreRules({ workspacePath: this.workspacePath }, 'strict');
+      for (const site of sites) {
+        let content = sources.get(site.path);
+        if (content === undefined) {
+          if (this.rootsManager && !this.rootsManager.isRelativePathAllowed(site.path)) return null;
+          if (!(await checkPathEligibility(this.workspacePath, site.path, rules)).eligible) return null;
+          content = await this.getFile(site.path);
+          // files[].hash is the index digest (possibly EOL-normalized),
+          // not the raw-byte hash used by the graph parser's transient cache.
+          if (this.hashContent(content) !== hashes.get(site.path)) return null;
+          sources.set(site.path, content);
+        }
+        const lines = content.split(/\r?\n/);
+        const end = site.end ?? site.line;
+        if (site.line < 1 || end > lines.length ||
+            !lines.slice(site.line - 1, end).some(line => line.includes(site.name))) return null;
+        snippets.push(buildSymbolReferenceSnippet(content, site.line - 1));
+      }
+    } catch {
+      return null;
+    }
+    return roots === this.rootsManager?.getAllowedRoots() ? snippets : null;
+  }
+
+  private async symbolFallback(
+    symbol: string, topK: number, options: (PathScopeInput & { bypassCache?: boolean }) | undefined, stale: boolean
+  ): Promise<SearchResult[]> {
+    if (!stale) return this.localKeywordSearch(symbol, topK, options);
+    // Reuse the bounded, scope-first file scan, but never consult a stale
+    // result, file list, chunk or SQLite index for a rejected graph hit.
+    try {
+      const rules = watchedPolicy(this)?.readRules();
+      const patterns = rules ? undefined : this.readIgnorePatterns(true);
+      const liveSymbolFiles = await this.discoverWorkspaceFiles(rules, false, patterns);
+      return await this.keywordFallbackSearch(symbol, topK, { ...options, bypassCache: true, liveSymbolFiles });
+    } catch {
+      return [];
+    }
+  }
+
   private scoreGraphPath(pathValue: string): number {
     const normalizedPath = this.normalizeGraphPath(pathValue);
     let score = 0;
@@ -5012,12 +5063,12 @@ export class ContextServiceClient {
     }
 
     const graphState = await this.getGraphNavigationSnapshot();
+    let stale = false;
     if (graphState.payload) {
       const scope = normalizePathScopeInput({
         includePaths: options?.includePaths,
         excludePaths: options?.excludePaths,
       });
-      const fileCache = new Map<string, string>();
       const matchingSymbols = graphState.payload.symbols
         .filter((candidate) => {
           if (!matchesNormalizedPathScope(candidate.path, scope)) {
@@ -5056,34 +5107,32 @@ export class ContextServiceClient {
           };
         });
         const maxScore = Math.max(...scored.map((entry) => entry.score));
-        const results = await Promise.all(scored.map(async ({ entry, score }) => {
-          const snippet = await this.readSnippetFromFile(fileCache, entry.symbol.path, entry.definition!.start_line);
-          return {
+        const snippets = await this.liveGraphSnippets(graphState.payload, scored.map(({ entry }) => ({
+          path: entry.symbol.path, name: entry.symbol.name,
+          line: entry.definition!.start_line, end: entry.definition!.end_line,
+        })));
+        if (snippets) {
+          this.setLastSymbolNavigationDiagnostics(
+            this.buildSymbolNavigationDiagnostics('symbol_search', 'graph', graphState, null)
+          );
+          return scored.map(({ entry, score }, index) => ({
             path: this.normalizeGraphPath(entry.symbol.path),
-            content: snippet?.snippet ?? entry.symbol.name,
+            content: snippets[index].snippet,
             lines: `${entry.definition!.start_line}-${entry.definition!.end_line}`,
             relevanceScore: maxScore > 0 ? Math.max(0, Math.min(1, score / maxScore)) : 0,
             matchType: 'keyword' as const,
             retrievedAt: new Date().toISOString(),
             chunkId: `${this.normalizeGraphPath(entry.symbol.path)}#graph-symbol-${entry.definition!.start_line}`,
-          };
-        }));
-
-        this.setLastSymbolNavigationDiagnostics(
-          this.buildSymbolNavigationDiagnostics('symbol_search', 'graph', graphState, null)
-        );
-        return results;
+          }));
+        }
+        stale = true;
       }
     }
 
-    const fallbackReason = graphState.payload
+    const fallbackReason = stale ? 'graph_stale' : graphState.payload
       ? (scopeApplied({ includePaths: options?.includePaths, excludePaths: options?.excludePaths }) ? 'graph_scope_filtered' : 'graph_symbol_not_found')
       : graphState.fallbackReason;
-    const results = await this.localKeywordSearch(trimmedSymbol, topK, {
-      bypassCache: options?.bypassCache,
-      includePaths: options?.includePaths,
-      excludePaths: options?.excludePaths,
-    });
+    const results = await this.symbolFallback(trimmedSymbol, topK, options, stale);
     this.setLastSymbolNavigationDiagnostics(
       this.buildSymbolNavigationDiagnostics('symbol_search', 'heuristic_fallback', graphState, fallbackReason)
     );
@@ -5106,12 +5155,12 @@ export class ContextServiceClient {
     }
 
     const graphState = await this.getGraphNavigationSnapshot();
+    let stale = false;
     if (graphState.payload) {
       const scope = normalizePathScopeInput({
         includePaths: options?.includePaths,
         excludePaths: options?.excludePaths,
       });
-      const fileCache = new Map<string, string>();
       const definitionBySymbolId = new Map(
         graphState.payload.definitions.map((definition) => [definition.symbol_id, definition] as const)
       );
@@ -5137,36 +5186,30 @@ export class ContextServiceClient {
 
       if (referenceCandidates.length > 0) {
         const maxScore = Math.max(...referenceCandidates.map((entry) => entry.score));
-        const results = await Promise.all(referenceCandidates.map(async ({ reference, score }) => {
-          const snippet = await this.readSnippetFromFile(fileCache, reference.path, reference.line);
-          return {
+        const snippets = await this.liveGraphSnippets(graphState.payload, referenceCandidates.map(({ reference }) => ({
+          path: reference.path, name: reference.symbol_name, line: reference.line,
+        })));
+        if (snippets) {
+          this.setLastSymbolNavigationDiagnostics(
+            this.buildSymbolNavigationDiagnostics('symbol_references', 'graph', graphState, null)
+          );
+          return referenceCandidates.map(({ reference, score }, index) => ({
             path: this.normalizeGraphPath(reference.path),
-            content: snippet?.snippet ?? trimmedSymbol,
-            lines: snippet ? `${snippet.startLine}-${snippet.endLine}` : `${reference.line}-${reference.line}`,
+            content: snippets[index].snippet,
+            lines: `${snippets[index].startLine}-${snippets[index].endLine}`,
             relevanceScore: maxScore > 0 ? Math.max(0, Math.min(1, score / maxScore)) : 0,
             matchType: 'keyword' as const,
             retrievedAt: new Date().toISOString(),
             chunkId: `${this.normalizeGraphPath(reference.path)}#graph-ref-L${reference.line}`,
-          };
-        }));
-
-        this.setLastSymbolNavigationDiagnostics(
-          this.buildSymbolNavigationDiagnostics('symbol_references', 'graph', graphState, null)
-        );
-        return results;
+          }));
+        }
+        stale = true;
       }
     }
 
+    const fallbackReason = stale ? 'graph_stale' : graphState.payload ? 'graph_reference_not_found' : graphState.fallbackReason;
     const candidateLimit = Math.min(Math.max(topK * 12, 60), 200);
-    const keywordCandidates = await this.localKeywordSearch(trimmedSymbol, candidateLimit, {
-      bypassCache: options?.bypassCache,
-      includePaths: options?.includePaths,
-      excludePaths: options?.excludePaths,
-    });
-    if (keywordCandidates.length === 0) {
-      return [];
-    }
-
+    const keywordCandidates = await this.symbolFallback(trimmedSymbol, candidateLimit, options, stale);
     const symbolPattern = buildSymbolUsagePattern(trimmedSymbol);
     const retrievedAt = new Date().toISOString();
     const candidates: Array<SearchResult & { __score: number }> = [];
@@ -5233,7 +5276,7 @@ export class ContextServiceClient {
           'symbol_references',
           'heuristic_fallback',
           graphState,
-          graphState.payload ? 'graph_reference_not_found' : graphState.fallbackReason
+          fallbackReason
         )
       );
       return [];
@@ -5252,7 +5295,7 @@ export class ContextServiceClient {
         'symbol_references',
         'heuristic_fallback',
         graphState,
-        graphState.payload ? 'graph_reference_not_found' : graphState.fallbackReason
+        fallbackReason
       )
     );
     return results;
@@ -5273,6 +5316,7 @@ export class ContextServiceClient {
     }
 
     const graphState = await this.getGraphNavigationSnapshot();
+    let stale = false;
     if (graphState.payload) {
       const scope = normalizePathScopeInput({
         includePaths: options?.includePaths,
@@ -5304,35 +5348,37 @@ export class ContextServiceClient {
 
       if (definitionCandidates.length > 0) {
         const best = definitionCandidates[0]!;
-        const snippet = await this.readSnippetFromFile(new Map<string, string>(), best.symbol.path, best.definition!.start_line);
-        const metadata = this.buildSymbolNavigationDiagnostics('symbol_definition', 'graph', graphState, null);
-        this.setLastSymbolNavigationDiagnostics(metadata);
-        return {
-          found: true,
-          symbol: trimmedSymbol,
-          file: this.normalizeGraphPath(best.symbol.path),
-          line: best.definition!.start_line,
-          column: 1,
-          kind: classifySymbolDefinitionKind(snippet?.snippet ?? best.symbol.name, trimmedSymbol) || 'unknown',
-          snippet: snippet?.snippet ?? best.symbol.name,
-          score: Math.round(best.score * 100) / 100,
-          metadata,
-        };
+        const snippets = await this.liveGraphSnippets(graphState.payload, [{
+          path: best.symbol.path, name: best.symbol.name, line: best.definition!.start_line, end: best.definition!.end_line,
+        }]);
+        if (snippets) {
+          const metadata = this.buildSymbolNavigationDiagnostics('symbol_definition', 'graph', graphState, null);
+          this.setLastSymbolNavigationDiagnostics(metadata);
+          return {
+            found: true,
+            symbol: trimmedSymbol,
+            file: this.normalizeGraphPath(best.symbol.path),
+            line: best.definition!.start_line,
+            column: 1,
+            kind: classifySymbolDefinitionKind(snippets[0].snippet, trimmedSymbol) || 'unknown',
+            snippet: snippets[0].snippet,
+            score: Math.round(best.score * 100) / 100,
+            metadata,
+          };
+        }
+        stale = true;
       }
     }
 
+    const fallbackReason = stale ? 'graph_stale' : graphState.payload ? 'graph_definition_not_found' : graphState.fallbackReason;
     const candidateLimit = 200;
-    const keywordCandidates = await this.localKeywordSearch(trimmedSymbol, candidateLimit, {
-      bypassCache: options?.bypassCache,
-      includePaths: options?.includePaths,
-      excludePaths: options?.excludePaths,
-    });
+    const keywordCandidates = await this.symbolFallback(trimmedSymbol, candidateLimit, options, stale);
     if (keywordCandidates.length === 0) {
       const metadata = this.buildSymbolNavigationDiagnostics(
         'symbol_definition',
         'heuristic_fallback',
         graphState,
-        graphState.payload ? 'graph_definition_not_found' : graphState.fallbackReason
+        fallbackReason
       );
       this.setLastSymbolNavigationDiagnostics(metadata);
       return { found: false, symbol: trimmedSymbol, metadata };
@@ -5406,7 +5452,7 @@ export class ContextServiceClient {
         'symbol_definition',
         'heuristic_fallback',
         graphState,
-        graphState.payload ? 'graph_definition_not_found' : graphState.fallbackReason
+        fallbackReason
       );
       this.setLastSymbolNavigationDiagnostics(metadata);
       return { found: false, symbol: trimmedSymbol, metadata };
@@ -5447,7 +5493,7 @@ export class ContextServiceClient {
       'symbol_definition',
       'heuristic_fallback',
       graphState,
-      graphState.payload ? 'graph_definition_not_found' : graphState.fallbackReason
+      fallbackReason
     );
     this.setLastSymbolNavigationDiagnostics(metadata);
     return {
@@ -6226,6 +6272,7 @@ export class ContextServiceClient {
       includePaths?: string[];
       excludePaths?: string[];
       signal?: AbortSignal;
+      liveSymbolFiles?: string[];
     }
   ): Promise<SearchResult[]> {
     const bypassCache = options?.bypassCache === true;
@@ -6359,7 +6406,7 @@ export class ContextServiceClient {
       return filterIndexedHits(chunkResults);
     };
 
-    if (this.isLexicalSqliteSearchEnabled()) {
+    if (!options?.liveSymbolFiles && this.isLexicalSqliteSearchEnabled()) {
       const lexicalSearchEngine = this.getLexicalSqliteSearchEngine();
       if (lexicalSearchEngine) {
         try {
@@ -6417,7 +6464,7 @@ export class ContextServiceClient {
       }
     }
 
-    if (!triedChunkSearch && retainedIndexedHits.length === 0 && this.isChunkAwareExactSearchEnabled()) {
+    if (!options?.liveSymbolFiles && !triedChunkSearch && retainedIndexedHits.length === 0 && this.isChunkAwareExactSearchEnabled()) {
       try {
         const scopedChunkResults = await runChunkSearch();
         if (scopedChunkResults.length > 0) {
@@ -6438,7 +6485,7 @@ export class ContextServiceClient {
     }
 
     const computeKeywordFallbackSearch = async (): Promise<SearchResult[]> => {
-      const allFiles = await this.getCachedFallbackFiles(options);
+      const allFiles = options?.liveSymbolFiles ?? await this.getCachedFallbackFiles(options);
       const scopedFiles = this.filterPathsByScope(allFiles, normalizedScope);
       let files = scopedFiles;
       if (retainedIndexedHits.length) {
