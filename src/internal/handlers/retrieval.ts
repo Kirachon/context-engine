@@ -354,14 +354,18 @@ export async function internalRetrieveCode(
     };
   };
 
-  if (normalizedOptions?.bypassCache) {
+  const passageScope = () => !normalizedScope.includePaths?.length && !normalizedScope.excludePaths?.length
+      && (normalizedOptions?.perQueryTopK ?? normalizedOptions?.topK ?? 10) <= 10
+    ? serviceClient.getQuestionMemoScope?.(query) : undefined;
+  const generation = passageScope();
+  if (normalizedOptions?.bypassCache || generation === null) {
     return resolveResultWithOptionalFallback();
   }
 
   const cache = getInternalCache();
   const scope = watchedScope(serviceClient);
   const key = buildRetrieveCacheKey(query, serviceClient, normalizedOptions);
-  const cacheKey = scope ? JSON.stringify([scope, key]) : key;
+  const cacheKey = generation ? JSON.stringify([scope, generation, key]) : scope ? JSON.stringify([scope, key]) : key;
   const cached = cache.get<InternalRetrieveResult>(cacheKey);
   if (cached) {
     const cacheFlow = createRetrievalFlowContext(query, {
@@ -411,7 +415,7 @@ export async function internalRetrieveCode(
   // an aborted signal is only a narrow tail race -- but skip the cache
   // publication defensively rather than rely solely on that upstream
   // rejection.
-  if (options?.signal?.aborted !== true && scope === watchedScope(serviceClient)) {
+  if (options?.signal?.aborted !== true && scope === watchedScope(serviceClient) && generation === passageScope()) {
     cache.set(cacheKey, stripFlowMetadata(output));
   }
   return output;

@@ -7,6 +7,7 @@ import { fuseCandidates } from '../../src/internal/retrieval/fusion.js';
 import { scoreLexicalCandidates } from '../../src/internal/retrieval/lexical.js';
 import { parseQuestion, questionPassage } from '../../src/internal/retrieval/questionPassage.js';
 import { ContextServiceClient } from '../../src/mcp/serviceClient.js';
+import { handleSemanticSearch } from '../../src/mcp/tools/search.js';
 import { handleCodebaseRetrieval, type CodebaseRetrievalOutput } from '../../src/mcp/tools/codebaseRetrieval.js';
 
 const query = 'How does the invoice collector reconcile outstanding balances?';
@@ -106,6 +107,96 @@ describe('local question passage rollout', () => {
     if (root && path.dirname(fs.realpathSync(root)) === tmp && path.basename(root).startsWith('ce-passages-')) {
       fs.rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  async function withDailyProfile(content: string) {
+    process.env.CE_RETRIEVAL_QUESTION_PASSAGES_V1 = 'false';
+    process.env.CE_INTERNAL_REQUEST_CACHE = 'true';
+    Object.assign(FEATURE_FLAGS, {
+      retrieval_hybrid_v1: true, retrieval_ranking_v3: true, retrieval_quality_guard_v1: true,
+    });
+    fs.writeFileSync(source, content);
+    client = new ContextServiceClient(root);
+    expect((await client.indexWorkspace()).errors).toEqual([]);
+    expect(client.getIndexStatus().isStale).toBe(false);
+  }
+
+  it('returns the real decision checks for freshness questions, not title words or warnings', async () => {
+    const original = 'How does Context Engine decide whether its saved index is out of date?';
+    const implementation = fs.readFileSync(path.resolve('src/mcp/tooling/corpusFreshness.ts'), 'utf8')
+      .replace(/\r?\n/g, '\r\n');
+    // The relevant code has no helpful path here. Several files repeat the
+    // exact prompt, but do not actually make a decision.
+    for (let i = 0; i < 14; i++) {
+      fs.writeFileSync(path.join(root, 'context' + i + '.ts'), '// ' + original);
+    }
+    await withDailyProfile(implementation);
+    const scan = jest.spyOn(client as any, 'discoverWorkspaceFilesSync');
+    const read = jest.spyOn(client as any, 'getFallbackSearchFileContent');
+    for (const prompt of [original, 'What makes an index stale even if it was built recently?']) {
+      const ask = async () => (await handleCodebaseRetrieval({ query: prompt, top_k: 10 }, client))
+        .structuredContent as CodebaseRetrievalOutput;
+      scan.mockClear();
+      read.mockClear();
+      const first = await ask();
+      expect(scan).toHaveBeenCalledTimes(1);
+      expect(read.mock.calls.length).toBeLessThanOrEqual(16);
+      const hit = first.results[0];
+      expect(hit.file).toBe('collector.ts');
+      expect(hit.content!.length).toBeLessThanOrEqual(2000);
+      for (const reason of ['files_added', 'files_deleted', 'content_changed', 'generation_changed']) {
+        expect(hit.content).toContain("causes.add('" + reason + "')");
+      }
+      const [a, b] = hit.lines!.split('-').map(Number);
+      expect(hit.content).toBe(implementation.split('\n').slice(a - 1, b).join('\n').trimEnd());
+      expect(hit).not.toHaveProperty('questionPassage');
+      expect((await ask()).results).toEqual(first.results);
+    }
+    const semantic = (await handleSemanticSearch({ query: original, top_k: 10 }, client)).structuredContent!;
+    expect(semantic.file_groups[0].snippets[0].content).toContain("causes.add('content_changed')");
+    const compact = (await handleCodebaseRetrieval({
+      query: original, top_k: 10, response_version: 'v2', compact: true,
+    }, client)).structuredContent as CodebaseRetrievalOutput;
+    expect(compact.results[0].preview?.length).toBeLessThanOrEqual(240);
+    expect(compact.results[0]).not.toHaveProperty('content');
+  });
+
+  it('handles a different domain and never replays decision bodies after edits, rebuilds or deletion', async () => {
+    const prompt = 'When does a price quote become stale?';
+    const sample = '// how does a quote work? İ 😀\n'.repeat(36)
+      + 'export function isOutOfDate(quote) {\n  if (quote.expired) return "version1";\n  return false;\n}\n';
+    await withDailyProfile(sample);
+    const ask = async () => (await handleCodebaseRetrieval({ query: prompt, top_k: 5 }, client))
+      .structuredContent as CodebaseRetrievalOutput;
+    const first = await ask();
+    expect(first.results[0].content).toContain('version1');
+    expect((await ask()).results).toEqual(first.results);
+    const stat = fs.statSync(source);
+    fs.writeFileSync(source, sample.replace('version1', 'version2'));
+    fs.utimesSync(source, stat.atime, stat.mtime);
+    const edited = await ask();
+    expect(edited.metadata.indexStatus?.isStale).toBe(true);
+    expect(JSON.stringify(edited.results)).not.toContain('version1');
+    expect((await client.indexWorkspace()).errors).toEqual([]);
+    expect((await ask()).results[0].content).toContain('version2');
+    fs.unlinkSync(source);
+    expect((await ask()).results.map(row => row.file)).not.toContain('collector.ts');
+  });
+
+  it('keeps literals, exact names, negations, path scopes and other questions on their regular route', async () => {
+    const prompt = 'Why is the invoice cache out-of-date?';
+    await withDailyProfile('export function cacheFreshness(invoice) {\n  return invoice.expired;\n}\n');
+    const direct = (q: string, extra = {}, topK = 5) => client.localKeywordSearch(q, topK, { bypassCache: true, ...extra });
+    expect((await direct(prompt))[0].questionPassage).toBe(true);
+    for (const value of ['cacheFreshness', '"stale"', 'Where is the stale invoice in cacheFreshness?',
+      'What invoice is not stale?', 'Which tests flag a stale invoice?', 'Where is invoice.ts stale?',
+      'How does invoice_cache mark a record stale?', 'How does the invoice cache work?', 'How is an invoice stale include:docs?']) {
+      expect((await direct(value)).some(row => row.questionPassage)).toBe(false);
+    }
+    const scoped = await direct(prompt, { excludePaths: ['collector.ts'] });
+    expect(scoped.some(r => r.path === 'collector.ts' || r.questionPassage)).toBe(false);
+    expect((await direct(prompt, { includePaths: ['collector.ts'] })).some(r => r.questionPassage)).toBe(false);
+    expect((await direct(prompt, {}, 11)).some(r => r.questionPassage)).toBe(false);
   });
 
   it('returns real source through MCP and does not replay old results on edit or deletion', async () => {

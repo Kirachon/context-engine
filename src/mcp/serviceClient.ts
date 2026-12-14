@@ -80,7 +80,7 @@ import {
 } from '../retrieval/providers/semanticRuntime.js';
 import { describeEmbeddingRuntimeStatus, type EmbeddingRuntimeStatus } from '../internal/retrieval/embeddingRuntime.js';
 import { scoreLexicalCandidates } from '../internal/retrieval/lexical.js';
-import { parseQuestion, questionPassage, questionPathScore } from '../internal/retrieval/questionPassage.js';
+import { parseFreshnessQuestion, parseQuestion, questionPassage, questionPathScore } from '../internal/retrieval/questionPassage.js';
 import {
   snapshotRetrievalV2FeatureFlags,
   type RetrievalArtifactV2Metadata,
@@ -1875,6 +1875,7 @@ export class ContextServiceClient {
     cacheKey: string; scope?: string; request: Promise<string[]>;
   } | null = null;
   private readonly questionPassages: boolean;
+  private readonly freshnessQuestions: boolean;
   private keywordFallbackSearchCacheGeneration = 0;
   private keywordFallbackSearchCache: Map<string, CacheEntry<SearchResult[]>> = new Map();
   private keywordFallbackSearchInFlight: Map<string, KeywordFallbackSearchInFlightRequest> = new Map();
@@ -1912,14 +1913,14 @@ export class ContextServiceClient {
       callbacks: this.createRetrievalProviderCallbacks(),
     });
     this.retrievalProviderId = this.retrievalProvider.id;
-    // This is a request-only experiment. Do not invalidate the stored index
-    // or let another retrieval provider consume experimental rankings.
-    this.questionPassages = envBool('CE_RETRIEVAL_QUESTION_PASSAGES_V1', false)
-      && this.retrievalProviderId === 'local_native' && envBool('CONTEXT_ENGINE_OFFLINE_ONLY', false)
-      && envPerfProfile() === 'default' && featureEnabled('index_state_store') && !featureEnabled('rollout_kill_switch')
-      && !featureEnabled('retrieval_request_memo_v2') && !envBool('CE_INTERNAL_REQUEST_CACHE', false)
+    // Neither passage scorer changes the stored index or runs on a remote provider.
+    this.freshnessQuestions = this.retrievalProviderId === 'local_native' && envBool('CONTEXT_ENGINE_OFFLINE_ONLY', false)
+      && featureEnabled('index_state_store') && !featureEnabled('rollout_kill_switch')
       && !this.isLexicalSqliteSearchEnabled() && !this.isChunkAwareExactSearchEnabled()
-      && !featureEnabled('retrieval_hybrid_v1') && !featureEnabled('retrieval_lancedb_v1')
+      && !featureEnabled('retrieval_lancedb_v1');
+    this.questionPassages = this.freshnessQuestions && envBool('CE_RETRIEVAL_QUESTION_PASSAGES_V1', false)
+      && envPerfProfile() === 'default' && !featureEnabled('retrieval_request_memo_v2')
+      && !envBool('CE_INTERNAL_REQUEST_CACHE', false) && !featureEnabled('retrieval_hybrid_v1')
       && !envBool('CE_WATCHER_POLICY_REFRESH', false);
     this.indexStatus = {
       workspace: workspacePath,
@@ -3759,16 +3760,27 @@ export class ContextServiceClient {
     }
   }
 
+  // Reuse the snapshot already checked by MCP. A handler memo outlives the
+  // service's own caches, so never serve a decision passage across an edit.
+  // Undefined leaves unrelated requests alone; null skips an unsafe memo.
+  getQuestionMemoScope(query: string): string | null | undefined {
+    if (!this.freshnessQuestions || !parseFreshnessQuestion(query)) return;
+    const { currentGenerationFingerprint: current, indexedGenerationFingerprint: indexed } = this.indexStatus;
+    return current && current === indexed && !this.indexStatus.isStale && this.indexStatus.status === 'idle'
+      ? `${current}:${this.keywordFallbackSearchCacheGeneration}` : null;
+  }
+
   // The index marker rotates on publication, not on edits. Only reuse disk
   // answers for a verified local generation; a dirty, incomplete or not-yet-
   // observed workspace must not replay (or populate) the last good namespace.
-  private getResultCacheFingerprint(): string | null {
+  private getResultCacheFingerprint(query?: string): string | null {
     const checked = this.isLocalNativeRetrievalProvider() && featureEnabled('index_state_store');
     const { currentGenerationFingerprint: current, indexedGenerationFingerprint: indexed } = this.indexStatus;
     if (checked && (!current || current !== indexed || this.indexStatus.status !== 'idle')) return null;
     const marker = this.getIndexFingerprint();
     if (marker === 'no-state' || marker === 'unknown') return null;
     const key = checked ? `${marker}:corpus=${current}` : marker;
+    if (this.freshnessQuestions && query && parseFreshnessQuestion(query)) return key + ':freshness-questions-v1';
     return this.questionPassages ? key + ':question-passages-v1' : key;
   }
 
@@ -4908,7 +4920,7 @@ export class ContextServiceClient {
       }
     }
 
-    const indexFingerprint = this.getResultCacheFingerprint();
+    const indexFingerprint = this.getResultCacheFingerprint(query);
     const persistentCacheKey = indexFingerprint ? `${indexFingerprint}:${memoryCacheKey}` : null;
 
     if (!bypassCache && persistentCacheKey) {
@@ -6552,13 +6564,14 @@ export class ContextServiceClient {
       }
     }
 
-    // One-pass experimental mode: never reinterpret explicit filters, refill
+    // One-pass passage scoring: never reinterpret explicit filters, refill
     // a scoped search differently, or change optional indexed backends.
-    const question = this.questionPassages && !normalizedScope && topK <= 10
+    const question = this.freshnessQuestions && !normalizedScope && topK <= 10
       && !this.indexStatus.isStale && this.indexStatus.status === 'idle'
       && this.indexStatus.currentGenerationFingerprint
       && this.indexStatus.currentGenerationFingerprint === this.indexStatus.indexedGenerationFingerprint
-      ? parseQuestion(rawQuery) : undefined;
+      ? parseFreshnessQuestion(rawQuery) ?? (this.questionPassages ? parseQuestion(rawQuery) : undefined)
+      : undefined;
     const computeKeywordFallbackSearch = async (): Promise<SearchResult[]> => {
       const allFiles = options?.liveSymbolFiles ?? await this.getCachedFallbackFiles(options);
       const scopedFiles = this.filterPathsByScope(allFiles, normalizedScope);
@@ -7322,7 +7335,7 @@ export class ContextServiceClient {
       ? `${this.currentCommitHash.substring(0, 12)}:`
       : '';
     const generation = this.semanticSearchCacheGeneration;
-    const indexFingerprint = this.getResultCacheFingerprint();
+    const indexFingerprint = this.getResultCacheFingerprint(query);
     const connectorSignals = await this.connectorRegistry.collectSignals(this.workspacePath);
     const connectorFingerprint = buildConnectorFingerprint(connectorSignals);
     const stillCurrent = () => generation === this.semanticSearchCacheGeneration && watchScope === watchedScope(this);
