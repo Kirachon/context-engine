@@ -7,7 +7,7 @@
 
 import { ContextServiceClient } from '../serviceClient.js';
 import { internalRetrieveCode } from '../../internal/handlers/retrieval.js';
-import { internalIndexStatus } from '../../internal/handlers/utilities.js';
+import { internalIndexStatus, localRetrievalStatus } from '../../internal/handlers/utilities.js';
 import { featureEnabled } from '../../config/features.js';
 import type { RankingDiagnostics } from '../../internal/handlers/types.js';
 import { codebaseRetrievalOutputSchema } from '../schemas/convertedToolOutputSchemas.js';
@@ -536,6 +536,8 @@ export async function handleCodebaseRetrieval(
     signal,
   };
 
+  signal?.throwIfAborted();
+  const localStatus = localRetrievalStatus(serviceClient);
   let searchResults: Awaited<ReturnType<typeof internalRetrieveCode>>['results'] = [];
   let rankingDiagnostics: RankingDiagnostics | undefined;
   let retrievalMeta: InternalRetrievalSignalMetadata | undefined;
@@ -555,7 +557,7 @@ export async function handleCodebaseRetrieval(
   }
 
   signal?.throwIfAborted();
-  const status = internalIndexStatus(serviceClient);
+  const status = localStatus ?? internalIndexStatus(serviceClient);
   // Provider/runtime failures may be swallowed into empty results by lower layers;
   // treat an unhealthy index + empty payload as an explicit provider failure receipt.
   if (!providerFailed && searchResults.length === 0 && status.status === 'error') {

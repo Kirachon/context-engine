@@ -330,6 +330,15 @@ These environment variables affect caching/telemetry:
 - `CE_PERSIST_SEARCH_CACHE_MAX_ENTRIES=500` (default)
 - `CE_PERSIST_CONTEXT_CACHE_MAX_ENTRIES=100` (default)
 
+With `CE_INDEX_STATE_STORE=true`, the local `semantic_search`, `codebase_retrieval`
+and `get_context_for_prompt` tools take their existing status snapshot **before**
+looking up cached results. This is one scan per request, not a guarantee against
+an edit during the request. A changed or unreadable corpus invalidates in-memory
+result caches. Disk search and context entries require a verified matching
+generation. Direct service callers must first refresh status or publish updates.
+The opt-in handler memo, chunk, SQLite and vector indexes have separate lifecycles;
+these checks alone do not establish freshness for those modes.
+
 Retrieval rollout feature flags (all default `false`):
 - `CE_RETRIEVAL_REWRITE_V2=true|false`
 - `CE_RETRIEVAL_RANKING_V2=true|false`
