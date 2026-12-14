@@ -1,5 +1,6 @@
 import { describe, expect, it } from '@jest/globals';
 import * as fs from 'fs';
+import * as crypto from 'crypto';
 import * as os from 'os';
 import * as path from 'path';
 import { JsonIndexStateStore } from '../../src/mcp/indexStateStore.js';
@@ -12,6 +13,16 @@ const { ContextServiceClient } = await import('../../src/mcp/serviceClient.js');
 const { FEATURE_FLAGS } = await import('../../src/config/features.js');
 
 describe('corpusFreshness (R4)', () => {
+  it('preserves canonical generation digests including collated names', () => {
+    const names = ['z.ts', '\u00e9.ts', 'e\u0301.ts', 'nested/a.ts', 'literal\\slash.ts', 'first.txt'];
+    const files = Object.fromEntries(names.map((name, i) => [name, { hash: 'value-' + i }]));
+    const oldOrder = Object.entries(files).map(([path, { hash }]) => ({ path, hash }))
+      .sort((a, b) => a.path.localeCompare(b.path))
+      .sort((a, b) => a.path.localeCompare(b.path));
+    expect(computeIndexGenerationFingerprint(files))
+      .toBe(crypto.createHash('sha256').update(JSON.stringify({ files: oldOrder })).digest('hex'));
+  });
+
   it('classifies generation/content/add/delete causes without using age', () => {
     const indexed = {
       'a.ts': { hash: 'aaa' },

@@ -37,18 +37,13 @@ export interface CorpusFreshnessAssessment {
   filesContentChanged: number;
 }
 
-function sortedPathHashEntries(
-  files: Record<string, { hash: string }>
-): Array<{ path: string; hash: string }> {
-  return Object.entries(files)
-    .map(([path, entry]) => ({ path, hash: entry.hash }))
-    .sort((left, right) => left.path.localeCompare(right.path));
-}
-
 export function computeIndexGenerationFingerprint(
   files: Record<string, { hash: string }>
 ): string {
-  return buildGenerationFingerprint(sortedPathHashEntries(files));
+  // The canonical manifest helper sorts once, including stable ordering for
+  // distinct paths that compare equal under localeCompare.
+  return buildGenerationFingerprint(Object.entries(files)
+    .map(([path, entry]) => ({ path, hash: entry.hash })));
 }
 
 /**
