@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it } from '@jest/globals';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { compileIgnoreRules } from '../../../src/internal/discovery/ignoreCompiler.js';
+import { minimatch } from 'minimatch';
+import { compileIgnoreRules, DEFAULT_EXCLUDED_FILE_PATTERNS, IgnoreGlobMatcher } from '../../../src/internal/discovery/ignoreCompiler.js';
 
 describe('compileIgnoreRules', () => {
   const tempDirs: string[] = [];
@@ -19,6 +20,40 @@ describe('compileIgnoreRules', () => {
     tempDirs.push(dir);
     return dir;
   }
+
+  it('keeps built-in glob results identical to minimatch on nested, hidden and near-miss names', () => {
+    const globs = new IgnoreGlobMatcher();
+    for (const pattern of DEFAULT_EXCLUDED_FILE_PATTERNS.filter(raw => raw.includes('*'))) {
+      const suffix = pattern.slice(1);
+      for (const name of [suffix, 'a' + suffix, '.hidden' + suffix, 'a' + suffix + '.ts', 'a' + suffix.toUpperCase()]) {
+        const file = 'nested/deep/' + name;
+        const expected = minimatch(file, pattern, { dot: true, matchBase: true }) ||
+          minimatch(file, `**/${pattern}`, { dot: true });
+        expect(globs.matches(file, name, pattern, false)).toBe(expected);
+      }
+    }
+  });
+
+  it('keeps anchors, directory-only rules, negations and custom glob fallbacks in order across rescans', () => {
+    const workspacePath = createTempWorkspace();
+    const extra = ['!*.generated.ts', '/*.generated.ts', 'pack*/out-?.{js,ts}', 'tmp-*/', '!keep.generated.ts'];
+    const first = compileIgnoreRules({ workspacePath, additionalPatterns: extra });
+    const check = () => [
+      first.matchesIgnoreRule('x.generated.ts', 'file'),
+      first.matchesIgnoreRule('nested\\x.generated.ts', 'file'),
+      first.matchesIgnoreRule('keep.generated.ts', 'file'),
+      first.matchesIgnoreRule('nested/package/out-a.ts', 'file'),
+      first.matchesIgnoreRule('nested/package/out-ab.ts', 'file'),
+      first.matchesIgnoreRule('nested/tmp-one', 'directory'),
+      first.matchesIgnoreRule('nested/tmp-one', 'file'),
+    ];
+    expect(check()).toEqual([true, false, false, true, false, true, false]);
+    fs.writeFileSync(path.join(workspacePath, '.contextignore'), 'new-*.ts\n');
+    const second = compileIgnoreRules({ workspacePath, additionalPatterns: extra });
+    expect(second.matchesIgnoreRule('nested/new-entry.ts', 'file')).toBe(true);
+    expect(first.matchesIgnoreRule('nested/new-entry.ts', 'file')).toBe(false);
+    expect(check()).toEqual([true, false, false, true, false, true, false]);
+  });
 
   it('hard-excludes default directory names and never lets negation override them', () => {
     const workspacePath = createTempWorkspace();

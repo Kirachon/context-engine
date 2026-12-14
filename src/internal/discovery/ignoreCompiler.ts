@@ -16,7 +16,7 @@
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
-import { minimatch } from 'minimatch';
+import { Minimatch } from 'minimatch';
 
 /**
  * Bump whenever the *semantics* of ignore-rule compilation or matching
@@ -189,31 +189,57 @@ function compileRule(raw: string, source: string): CompiledIgnoreRule | null {
   return { raw, negated, rootAnchored, directoryOnly, pattern, source };
 }
 
-function matchesSinglePattern(relativePath: string, rule: CompiledIgnoreRule): boolean {
-  const fileName = path.basename(relativePath);
+// The built-in globs are literal suffixes. With dot + matchBase they test
+// exactly the last path component, including for nested or hidden names.
+// Do not apply this shortcut to anchored, compound, or arbitrary user globs.
+const defaultSuffixes = new Map(
+  DEFAULT_EXCLUDED_FILE_PATTERNS
+    .filter(pattern => /^\*[A-Za-z0-9._~-]+$/.test(pattern))
+    .map(pattern => [pattern, pattern.slice(1)])
+);
+
+/** Per-policy compiled glob cache. Never cache path decisions or file metadata. */
+export class IgnoreGlobMatcher {
+  private readonly matchers = new Map<string, Minimatch>();
+
+  private match(relativePath: string, pattern: string, matchBase = false): boolean {
+    const key = (matchBase ? 'base:' : 'path:') + pattern;
+    let matcher = this.matchers.get(key);
+    if (!matcher) {
+      matcher = new Minimatch(pattern, { dot: true, matchBase });
+      // Bound retained workspace rules and avoid keeping large brace expansions.
+      if (this.matchers.size < 512 && pattern.length <= 512 && !pattern.includes('{')) {
+        this.matchers.set(key, matcher);
+      }
+    }
+    return matcher.match(relativePath);
+  }
+
+  matches(relativePath: string, fileName: string, pattern: string, rootAnchored: boolean): boolean {
+    try {
+      if (rootAnchored) return this.match(relativePath, pattern);
+      const suffix = defaultSuffixes.get(pattern);
+      if (suffix !== undefined) return fileName.endsWith(suffix);
+      return this.match(relativePath, pattern, !pattern.includes('/')) ||
+        (!pattern.startsWith('**') && this.match(relativePath, `**/${pattern}`));
+    } catch {
+      return false;
+    }
+  }
+
+  clear(): void {
+    this.matchers.clear();
+  }
+}
+
+function matchesSinglePattern(
+  relativePath: string, fileName: string, rule: CompiledIgnoreRule, globs: IgnoreGlobMatcher
+): boolean {
   const { pattern, rootAnchored } = rule;
-
   if (!pattern.includes('/') && !pattern.includes('*') && !pattern.includes('?')) {
-    if (rootAnchored) {
-      return relativePath === pattern;
-    }
-    return fileName === pattern || relativePath === pattern;
+    return relativePath === pattern || (!rootAnchored && fileName === pattern);
   }
-
-  try {
-    if (rootAnchored) {
-      return minimatch(relativePath, pattern, { dot: true });
-    }
-    if (minimatch(relativePath, pattern, { dot: true, matchBase: !pattern.includes('/') })) {
-      return true;
-    }
-    if (!pattern.startsWith('**') && minimatch(relativePath, `**/${pattern}`, { dot: true })) {
-      return true;
-    }
-    return false;
-  } catch {
-    return false;
-  }
+  return globs.matches(relativePath, fileName, pattern, rootAnchored);
 }
 
 /**
@@ -245,6 +271,7 @@ export function compileIgnoreRules(
   ]);
 
   const rules: CompiledIgnoreRule[] = [];
+  const globs = new IgnoreGlobMatcher();
   const fileSources: Array<{ name: string; lines: string[] }> = [];
 
   for (const rawPattern of DEFAULT_EXCLUDED_FILE_PATTERNS) {
@@ -300,10 +327,11 @@ export function compileIgnoreRules(
     },
     matchesIgnoreRule(relativePath: string, kind: IgnoreEntryKind): boolean {
       const normalized = normalizeDiscoveryPath(relativePath);
+      const fileName = path.basename(normalized);
       let ignored = false;
       for (const rule of rules) {
         if (rule.directoryOnly && kind !== 'directory') continue;
-        if (matchesSinglePattern(normalized, rule)) {
+        if (matchesSinglePattern(normalized, fileName, rule, globs)) {
           ignored = !rule.negated;
         }
       }
