@@ -2395,7 +2395,7 @@ export class ContextServiceClient {
       ageIsStale,
       // Always derive from normalized indexed path keys so Windows '\\' vs '/'
       // never leaves a healthy corpus marked generation_changed.
-      indexedGenerationFingerprint: computeIndexGenerationFingerprint(indexedFiles),
+      indexedGenerationFingerprint: Object.keys(indexedFiles).length ? null : computeIndexGenerationFingerprint(indexedFiles),
       indexedFiles,
       currentFiles,
     });
