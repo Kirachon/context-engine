@@ -20,7 +20,7 @@ Exact previous candidate and optimized compiled source, deterministic fictional 
 | 3,000 | 407.0 | 189.1 | 53.5% | 12/12 |
 | 10,000 | 1,407.9 | 469.1 | 66.7% | 12/12 |
 
-With rescue disabled this intentionally difficult query still missed 0/12 across both versions. Disabled-path medians varied between processes; no speedup claimed for normal search. Maximum 10k pilot sample was 1,759.6ms prior vs 627.6ms candidate; small samples are not p95 guarantees.
+With rescue disabled this intentionally difficult query returned 0/12 correct top-1 hits in both versions (12/12 misses). Disabled-path medians varied between processes; no speedup claimed for normal search. Maximum 10k pilot sample was 1,759.6ms prior vs 627.6ms candidate; small samples are not p95 guarantees.
 
 The forced asynchronous fallback on Linux (one independent process, 6 samples, not a Windows benchmark) recovered 6/6 at 1,000 and 10,000 files, medians 185.5ms and 1,176.7ms. The mixed corpus with one oversized file per 100 (1,000 files total) returned no rare rescue in either version or forced async mode. This is a conservative limitation, not proven successful mixed-corpus speed. Direct tests still verify bytes and same-size edits in large-file discovery. End-of-process RSS samples are not peak memory measurements.
 
