@@ -107,6 +107,11 @@ export class ServiceClientGraphAccess {
     };
   }
 
+  // Never force hydration or clone a complete graph for the optional fast rescue.
+  peekUniqueExactDefinition(symbol: string, indexedFiles: Record<string, { hash: string }>) {
+    return this.graphStore?.getUniqueExactDefinition(symbol, indexedFiles) ?? null;
+  }
+
   getStore(): Promise<WorkspacePersistentGraphStore | null> {
     // A cold read is not an unavailable store. Readers, refresh and clear
     // must all wait for this same validation instead of skipping work.

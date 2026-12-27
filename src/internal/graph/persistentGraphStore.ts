@@ -14,7 +14,7 @@ import {
   type ChunkParser,
   type ChunkRecord,
 } from '../retrieval/chunking.js';
-import { createTreeSitterChunkParser } from '../retrieval/treeSitterChunkParser.js';
+import { createTreeSitterChunkParser, TREE_SITTER_CHUNK_PARSER_ID } from '../retrieval/treeSitterChunkParser.js';
 import { snapshotRetrievalV2FeatureFlags, type RetrievalV2FeatureFlagsSnapshot } from '../retrieval/v2Contracts.js';
 import {
   buildGraphCanonicalPathSet,
@@ -207,7 +207,18 @@ export interface GraphRefreshOptions {
   indexedFiles?: Record<string, { hash: string; indexed_at?: string }>;
 }
 
+export interface UniqueExactGraphDefinition {
+  path: string;
+  hash: string;
+  name: string;
+  startLine: number;
+  endLine: number;
+  manifestGeneration: string;
+}
+
 export interface WorkspacePersistentGraphStore {
+  /** Read only a unique exact declaration from a currently verified, complete graph. */
+  getUniqueExactDefinition: (symbol: string, indexedFiles: Record<string, { hash: string }>) => UniqueExactGraphDefinition | null;
   refresh: (options?: GraphRefreshOptions) => Promise<GraphRefreshResult>;
   /**
    * Safe cold-start load: validates workspace, schema, corpus/source, and
@@ -1326,6 +1337,39 @@ export function createWorkspacePersistentGraphStore(
     hydrate,
     getSnapshot: () => ({ ...snapshot }),
     getGraph: () => copyGraphData(payloadCache),
+    getUniqueExactDefinition: (name, indexedFiles) => {
+      if (!payloadCache || !publishedDigest || parsedFiles.size !== snapshot.files_indexed ||
+          snapshot.graph_status !== 'ready' || snapshot.degraded_reason ||
+          !snapshot.payload_loaded || !snapshot.manifest_generation_fingerprint ||
+          snapshot.unsupported_files !== 0 || snapshot.files_indexed !== Object.keys(indexedFiles).length) return null;
+      const flags = buildFeatureFlagsSnapshot();
+      const expected = resolveCanonicalSourceFingerprint(indexStatePath, flags, indexedFiles);
+      if (!expected.available || expected.sourceFingerprint !== snapshot.source_fingerprint ||
+          payloadCache.source_fingerprint !== snapshot.source_fingerprint) return null;
+      // Claim uniqueness only within a complete, supported, AST-backed corpus.
+      // A partial or duplicated artifact is never a reason to promote a hit.
+      const paths = new Set<string>();
+      if (payloadCache.files.length !== Object.keys(indexedFiles).length ||
+          payloadCache.files.some(file => {
+            if (paths.has(file.path)) return true;
+            paths.add(file.path);
+            return (file.language !== 'typescript' && file.language !== 'tsx') ||
+              !Object.hasOwn(indexedFiles, file.path) || indexedFiles[file.path].hash !== file.hash;
+          }) || payloadCache.symbols.some(symbol => symbol.parser_source !== TREE_SITTER_CHUNK_PARSER_ID)) return null;
+      const matches = payloadCache.symbols.filter(symbol => symbol.name === name);
+      if (matches.length !== 1) return null;
+      const symbol = matches[0];
+      // Restrict the pilot to TypeScript, where the live header is re-parsed.
+      if (symbol.language !== 'typescript' && symbol.language !== 'tsx') return null;
+      const definitions = payloadCache.definitions.filter(row => row.symbol_id === symbol.id);
+      const definition = definitions[0];
+      const file = payloadCache.files.find(row => row.path === symbol.path);
+      if (definitions.length !== 1 || !definition || !file || definition.path !== file.path ||
+          symbol.file_id !== file.id || definition.start_line !== symbol.start_line ||
+          definition.end_line !== symbol.end_line || definition.language !== symbol.language) return null;
+      return { path: file.path, hash: file.hash, name, startLine: definition.start_line, endLine: definition.end_line,
+        manifestGeneration: snapshot.manifest_generation_fingerprint };
+    },
     clear,
   };
 }

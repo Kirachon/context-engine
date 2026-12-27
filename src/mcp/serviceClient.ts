@@ -100,13 +100,15 @@ import {
   extractDeclarationMetadata,
   type ChunkRecord,
 } from '../internal/retrieval/chunking.js';
-import { createTreeSitterChunkParser } from '../internal/retrieval/treeSitterChunkParser.js';
+import { createTreeSitterChunkParser, TREE_SITTER_CHUNK_PARSER_ID } from '../internal/retrieval/treeSitterChunkParser.js';
 import {
   type GraphDegradedReason,
   type GraphPayloadFile,
   type GraphStatus,
   type GraphStoreSnapshot,
 } from '../internal/graph/persistentGraphStore.js';
+import { resolveGraphCanonicalManifest } from '../internal/graph/discoveryAdapter.js';
+import { scanContentForSecrets } from '../security/secretScanner.js';
 import { isOperationalDocsQuery } from '../retrieval/providers/queryHeuristics.js';
 import {
   ServiceClientGraphAccess,
@@ -5178,10 +5180,11 @@ export class ContextServiceClient {
       promise: Promise.resolve().then(async () => {
         try {
           providerOptions?.signal?.throwIfAborted();
-          const searchResults = this.filterSearchResultsByScope(
+          const baselineResults = this.filterSearchResultsByScope(
             await this.retrievalProvider.search(query, topK, providerOptions),
             normalizedScope
           );
+          const searchResults = await this.rescueExactGraphDefinition(query, baselineResults, topK, providerOptions);
 
           if (
             sharedRequest.generation === this.semanticSearchCacheGeneration &&
@@ -5259,6 +5262,74 @@ export class ContextServiceClient {
     return this.retrievalAccess.searchWithProviderRuntime(query, topK, options);
   }
 
+  /** Experimental bounded rescue: only an explicitly uncached, offline exact
+   * identifier request may use an already-loaded, fully verified graph.
+   * Never hydrate, invoke models, widen paths, or cache this result. */
+  private async rescueExactGraphDefinition(
+    query: string, results: SearchResult[], topK: number,
+    options?: { bypassCache?: boolean; includePaths?: string[]; excludePaths?: string[]; signal?: AbortSignal }
+  ): Promise<SearchResult[]> {
+    const name = query.trim();
+    const current = this.indexStatus.currentGenerationFingerprint;
+    const verified = () => this.lookupPolicyVerified === true && this.canUseSavedRetrievalIndexes() &&
+      !this.indexStatus.isStale && !this.indexStatus.freshnessCheckIncomplete &&
+      this.indexStatus.status === 'idle' && current != null &&
+      current === this.indexStatus.currentGenerationFingerprint && current === this.indexStatus.indexedGenerationFingerprint;
+    if (results.length !== 0 || !envBool('CE_FAST_EXACT_GRAPH_RESCUE', false) || envPerfProfile() !== 'fast' || !options?.bypassCache ||
+        options?.includePaths?.length || options?.excludePaths?.length || options?.signal?.aborted ||
+        !this.isOfflineMode() || !this.isLocalNativeRetrievalProvider() || this.rootsManager?.isEnforcementActive() ||
+        !/^[A-Za-z_][A-Za-z0-9_]{7,79}$/.test(name) || !/[a-z][A-Z]|_[a-zA-Z]/.test(name) ||
+        !Number.isInteger(topK) || topK < 1 || topK > 10 || !verified()) return results;
+    const accessCurrent = this.captureLookupAccessScope();
+    try {
+      const store = this.getIndexStateStore();
+      if (!store || !accessCurrent()) return results;
+      const indexed = this.indexStateForActiveProvider(store.loadWithMetadata()).files;
+      if (computeIndexGenerationFingerprint(indexed) !== current) return results;
+      const candidate = this.graphAccess.peekUniqueExactDefinition(name, indexed);
+      if (!candidate || results.some(row => row.path === candidate.path) ||
+          candidate.path.replace(/\\/g, '/').toLowerCase().startsWith('artifacts/') ||
+          !this.isLookupPathAllowed(candidate.path)) return results;
+      const { rules, allowed } = this.symbolReadScope();
+      if (!allowed(candidate.path) || !(await checkPathEligibility(this.workspacePath, candidate.path, rules)).eligible) return results;
+      const content = await this.getFile(candidate.path);
+      options.signal?.throwIfAborted();
+      if (this.hashContent(content) !== candidate.hash || !accessCurrent() || !verified() ||
+          scanContentForSecrets(content).contentHasSecrets) return results;
+      const parser = createTreeSitterChunkParser();
+      const declarations = parser?.parse(content, { path: candidate.path }).filter(chunk =>
+        chunk.kind === 'declaration' && chunk.parserSource === TREE_SITTER_CHUNK_PARSER_ID && chunk.symbolName === name);
+      if (declarations?.length !== 1 || declarations[0].startLine !== candidate.startLine ||
+          declarations[0].endLine !== candidate.endLine) return results;
+      const lines = content.split(/\r?\n/);
+      const header = lines[candidate.startLine - 1]?.trim();
+      if (!header || candidate.startLine < 1 || candidate.endLine > lines.length ||
+          extractDeclarationMetadata(header).symbolName !== name) return results;
+      // One additional bounded read at most; preserve all other ranking and cap.
+      const snippet = lines.slice(candidate.startLine - 1, Math.min(candidate.endLine, candidate.startLine + 7)).join('\n').slice(0, 600).trimEnd();
+      if (!snippet.includes(name)) return results;
+      // A new declaration elsewhere can invalidate uniqueness even if a large
+      // file retained its size/mtime. Verify fresh raw bytes for the complete
+      // eligible graph corpus (only for an otherwise viable rescue).
+      const manifest = await resolveGraphCanonicalManifest({ workspacePath: this.workspacePath });
+      options.signal?.throwIfAborted();
+      if (!manifest || manifest.generation_fingerprint !== candidate.manifestGeneration ||
+          manifest.files.length !== Object.keys(indexed).length ||
+          manifest.files.some(file => !Object.hasOwn(indexed, file.path))) return results;
+      const latestIndexed = this.indexStateForActiveProvider(store.loadWithMetadata()).files;
+      if (computeIndexGenerationFingerprint(latestIndexed) !== current) return results;
+      const recheck = this.graphAccess.peekUniqueExactDefinition(name, latestIndexed);
+      if (!recheck || JSON.stringify(recheck) !== JSON.stringify(candidate) || !accessCurrent() || !verified()) return results;
+      return [{
+        path: candidate.path, content: snippet, lines: `${candidate.startLine}-${candidate.startLine + snippet.split('\n').length - 1}`,
+        relevanceScore: 1, matchType: 'keyword' as const, retrievedAt: new Date().toISOString(),
+      }, ...results].slice(0, topK);
+    } catch {
+      options?.signal?.throwIfAborted();
+      return results;
+    }
+  }
+
   /**
    * Deterministic local retrieval path for internal callers that should not depend on provider output format.
    */
@@ -5280,7 +5351,8 @@ export class ContextServiceClient {
       excludePaths: options?.excludePaths,
       signal: options?.signal,
     });
-    return accessCurrent() ? results : [];
+    const rescued = await this.rescueExactGraphDefinition(query, results, topK, options);
+    return accessCurrent() ? rescued : [];
   }
 
   /**
@@ -7641,7 +7713,7 @@ export class ContextServiceClient {
     const useLocalKeywordSearchFirst = preferLocalSearch || isOperationalDocsQuery(query);
     const runDefaultSearch = () => (
       useLocalKeywordSearchFirst
-        ? this.localKeywordSearch(query, maxFiles * 3, normalizedScope)
+        ? this.localKeywordSearch(query, maxFiles * 3, { ...normalizedScope, bypassCache })
             .then(results => (results.length > 0 ? results : semanticSearch(query, maxFiles * 3)))
             .catch(() => semanticSearch(query, maxFiles * 3))
         : semanticSearch(query, maxFiles * 3)
