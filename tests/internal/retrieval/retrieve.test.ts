@@ -16,6 +16,21 @@ describe('retrieve internal pipeline', () => {
   const originalQualityGuard = FEATURE_FLAGS.retrieval_quality_guard_v1;
   const originalLanceDbFlag = FEATURE_FLAGS.retrieval_lancedb_v1;
 
+  // These pipeline unit tests use small mocked retrievals. A long in-band
+  // test run can retain substantial unrelated Jest/TS compiler heap/RSS and
+  // trigger real production memory adaptation, hiding the code under test.
+  // Set a deterministic normal-pressure threshold only for this suite. The
+  // dedicated pressure case below still forces critical and checks guardrails;
+  // production thresholds are not changed.
+  beforeEach(() => {
+    process.env.CE_MEMORY_PRESSURE_RSS_ELEVATED_BYTES = '9007199254740991';
+    process.env.CE_MEMORY_PRESSURE_RSS_HIGH_BYTES = '9007199254740991';
+    process.env.CE_MEMORY_PRESSURE_RSS_CRITICAL_BYTES = '9007199254740991';
+    process.env.CE_MEMORY_PRESSURE_HEAP_ELEVATED_RATIO = '1';
+    process.env.CE_MEMORY_PRESSURE_HEAP_HIGH_RATIO = '1';
+    process.env.CE_MEMORY_PRESSURE_HEAP_CRITICAL_RATIO = '1';
+  });
+
   afterEach(() => {
     process.env = { ...originalEnv };
     FEATURE_FLAGS.retrieval_quality_guard_v1 = originalQualityGuard;
