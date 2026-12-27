@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import * as fs from 'fs';
+import { spawnSync } from 'node:child_process';
 import * as os from 'os';
 import * as path from 'path';
 import {
@@ -71,6 +72,235 @@ describe('discoveryManifest', () => {
     peak = 0;
     await produceDiscoveryManifest({ workspacePath });
     expect(peak).toBe(1);
+  });
+
+  it.each([8, 16] as const)('verifies every raw hash with bounded %i-file reads and identical generation', async width => {
+    const workspacePath = createTempWorkspace();
+    for (let i = 0; i < 18; i++) writeFile(workspacePath, 'x' + String(i).padStart(2, '0') + '.ts', 'source ' + i);
+    fs.writeFileSync(path.join(workspacePath, 'utf8.ts'), Buffer.from([0xff, 0x00, 0x80]));
+    writeFile(workspacePath, 'child/a.ts', 'descendant');
+    const baseline = await produceDiscoveryManifest({ workspacePath, readMode: 'strict' });
+    const expected = new Map(baseline.files.map(file => [file.path, file.hash]));
+    const read = fs.promises.readFile;
+    let peak = 0;
+    let active = 0;
+    const spy = jest.spyOn(fs.promises, 'readFile').mockImplementation(async (...args) => {
+      active++;
+      peak = Math.max(peak, active);
+      try {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        return await Reflect.apply(read, fs.promises, args);
+      } finally {
+        active--;
+      }
+    });
+    const actual = await produceDiscoveryManifest({ workspacePath, readMode: 'strict',
+      strictVerification: { expectedRawHash: relative => expected.get(relative), hashConcurrency: width } });
+    expect(stripGeneratedAt(actual)).toEqual(stripGeneratedAt(baseline));
+    expect(spy).toHaveBeenCalledTimes(baseline.file_count);
+    expect(peak).toBe(width);
+    expect(active).toBe(0);
+  });
+
+  it('preserves all raw hashes in cooperative local proof or the async fallback', async () => {
+    const workspacePath = createTempWorkspace();
+    for (let i = 0; i < 20; i++) writeFile(workspacePath, 'x' + String(i).padStart(2, '0') + '.ts', 'raw ' + i);
+    fs.writeFileSync(path.join(workspacePath, 'odd.ts'), Buffer.from([0xff, 0x00, 0x80, 0x0d, 0x0a]));
+    writeFile(workspacePath, 'child/large.ts', 'x'.repeat(1024 * 1024 + 1));
+    const baseline = await produceDiscoveryManifest({ workspacePath, readMode: 'strict' });
+    const expected = new Map(baseline.files.map(file => [file.path, file.hash]));
+    const read = jest.spyOn(fs.promises, 'readFile');
+    const options = { workspacePath, readMode: 'strict' as const,
+      strictVerification: { expectedRawHash: (file: string) => expected.get(file), hashConcurrency: 16 as const, cooperativeLocalReads: true } };
+    const actual = await produceDiscoveryManifest(options);
+    expect(stripGeneratedAt(actual)).toEqual(stripGeneratedAt(baseline));
+    const device = fs.statSync(workspacePath).dev;
+    const local = process.platform === 'linux' && typeof fs.promises.statfs === 'function' &&
+      typeof fs.constants.O_NOFOLLOW === 'number' && typeof fs.constants.O_NONBLOCK === 'number' &&
+      Number.isSafeInteger(device) && [0xef53, 0x58465342, 0x794c7630, 0x01021994].includes(fs.statfsSync(workspacePath).type);
+    if (local) {
+      const asyncFiles = baseline.files.filter(row => {
+        const stats = fs.lstatSync(path.join(workspacePath, row.path));
+        return stats.dev !== device || !stats.ino || !Number.isSafeInteger(stats.ino) || stats.size > 64 * 1024;
+      }).map(row => path.basename(row.path)).sort();
+      expect(read.mock.calls.map(call => path.basename(String(call[0]))).sort()).toEqual(asyncFiles);
+    }
+    const victim = path.join(workspacePath, 'x00.ts');
+    const stats = fs.statSync(victim);
+    fs.writeFileSync(victim, 'bad 0');
+    fs.utimesSync(victim, stats.atime, stats.mtime);
+    await expect(produceDiscoveryManifest(options)).rejects.toThrow('does not match');
+  });
+
+  it('does not follow a synthetic leaf replaced by a symlink during a local proof', async () => {
+    if (process.platform !== 'linux' || typeof fs.statfsSync !== 'function') return;
+    const workspacePath = createTempWorkspace();
+    if (![0xef53, 0x58465342, 0x794c7630, 0x01021994].includes(fs.statfsSync(workspacePath).type)) return;
+    const outside = createTempWorkspace();
+    writeFile(workspacePath, 'a.ts', 'same fictional bytes');
+    writeFile(outside, 'outside.ts', 'same fictional bytes');
+    const baseline = await produceDiscoveryManifest({ workspacePath, readMode: 'strict' });
+    let replaced = false;
+    const read = jest.spyOn(fs.promises, 'readFile');
+    await expect(produceDiscoveryManifest({ workspacePath, readMode: 'strict',
+      strictVerification: { cooperativeLocalReads: true, hashConcurrency: 16, expectedRawHash: file => {
+        if (!replaced) {
+          replaced = true;
+          fs.unlinkSync(path.join(workspacePath, 'a.ts'));
+          fs.symlinkSync(path.join(outside, 'outside.ts'), path.join(workspacePath, 'a.ts'));
+        }
+        return baseline.files.find(entry => entry.path === file)?.hash;
+      } } })).rejects.toThrow('could not inspect');
+    expect(replaced).toBe(true);
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('rejects a replacement FIFO without waiting for a writer on local Linux', () => {
+    if (process.platform !== 'linux' || typeof fs.promises.statfs !== 'function') return;
+    // Native ESM bindings are shared differently across Jest VM realms.
+    // Use an actual isolated Node process and a hard timeout around the race.
+    const fixture = path.resolve('tests/internal/discovery/cooperativeFifo.fixture.ts');
+    const result = spawnSync(process.execPath, ['--import', 'tsx', fixture], {
+      cwd: process.cwd(), encoding: 'utf8', timeout: 10000,
+    });
+    expect(result.error).toBeUndefined();
+    if (result.status !== 0) throw new Error(result.stderr || result.stdout || 'FIFO regression failed');
+    expect(result.stdout).toMatch(/FIFO_PROOF_OK|FIFO_PROOF_UNSUPPORTED_FS/);
+  });
+
+  it('lets an event-loop heartbeat run before subsequent raw proof batches', async () => {
+    const workspacePath = createTempWorkspace();
+    for (let i = 0; i < 40; i++) writeFile(workspacePath, 'x' + String(i).padStart(2, '0') + '.ts', 'raw');
+    const baseline = await produceDiscoveryManifest({ workspacePath, readMode: 'strict' });
+    const expected = new Map(baseline.files.map(file => [file.path, file.hash]));
+    let calls = 0, heartbeat = false, heartbeatObserved = false;
+    const actual = await produceDiscoveryManifest({ workspacePath, readMode: 'strict',
+      strictVerification: { cooperativeLocalReads: true, hashConcurrency: 16,
+        expectedRawHash: relative => {
+          if (++calls === 1) setImmediate(() => { heartbeat = true; });
+          if (calls > 32 && heartbeat) heartbeatObserved = true;
+          return expected.get(relative);
+        } } });
+    expect(actual.generation_fingerprint).toBe(baseline.generation_fingerprint);
+    expect(heartbeatObserved).toBe(true);
+  });
+
+  it('stops cooperative proof at cancellation and yields before later batches', async () => {
+    const workspacePath = createTempWorkspace();
+    for (let i = 0; i < 32; i++) writeFile(workspacePath, 'x' + String(i).padStart(2, '0') + '.ts', 'raw');
+    const baseline = await produceDiscoveryManifest({ workspacePath, readMode: 'strict' });
+    const expected = new Map(baseline.files.map(file => [file.path, file.hash]));
+    const controller = new AbortController();
+    let calls = 0;
+    await expect(produceDiscoveryManifest({ workspacePath, readMode: 'strict',
+      strictVerification: { cooperativeLocalReads: true, signal: controller.signal, hashConcurrency: 16,
+        expectedRawHash: relative => {
+          if (++calls === 17) controller.abort();
+          return expected.get(relative);
+        } } })).rejects.toMatchObject({ name: 'AbortError' });
+    expect(calls).toBe(17);
+  });
+
+  it('stops after a changed raw hash, even when size and timestamp are identical', async () => {
+    const workspacePath = createTempWorkspace();
+    for (let i = 0; i < 20; i++) writeFile(workspacePath, 'x' + String(i).padStart(2, '0') + '.ts', 'old');
+    const baseline = await produceDiscoveryManifest({ workspacePath, readMode: 'strict' });
+    const expected = new Map(baseline.files.map(file => [file.path, file.hash]));
+    const victim = path.join(workspacePath, 'x00.ts');
+    const stats = fs.statSync(victim);
+    fs.writeFileSync(victim, 'new');
+    fs.utimesSync(victim, stats.atime, stats.mtime);
+    const read = fs.promises.readFile;
+    let completed = 0;
+    const spy = jest.spyOn(fs.promises, 'readFile').mockImplementation(async (...args) => {
+      try { return await Reflect.apply(read, fs.promises, args); } finally { completed++; }
+    });
+    await expect(produceDiscoveryManifest({ workspacePath, readMode: 'strict',
+      strictVerification: { expectedRawHash: relative => expected.get(relative), hashConcurrency: 8 } }))
+      .rejects.toThrow('does not match');
+    expect(spy).toHaveBeenCalledTimes(8);
+    expect(completed).toBe(8);
+  });
+
+  it('serializes a proof batch containing a large file and detects a same-size raw edit', async () => {
+    const workspacePath = createTempWorkspace();
+    writeFile(workspacePath, 'a.ts', 'small');
+    writeFile(workspacePath, 'b.ts', 'b'.repeat(1024 * 1024 + 1));
+    writeFile(workspacePath, 'c.ts', 'small');
+    const baseline = await produceDiscoveryManifest({ workspacePath, readMode: 'strict' });
+    const expected = new Map(baseline.files.map(file => [file.path, file.hash]));
+    const read = fs.promises.readFile;
+    let active = 0, peak = 0;
+    jest.spyOn(fs.promises, 'readFile').mockImplementation(async (...args) => {
+      active++; peak = Math.max(peak, active);
+      try { return await Reflect.apply(read, fs.promises, args); } finally { active--; }
+    });
+    const options = { workspacePath, readMode: 'strict' as const,
+      strictVerification: { expectedRawHash: (relative: string) => expected.get(relative), hashConcurrency: 16 as const } };
+    const result = await produceDiscoveryManifest(options);
+    expect(result.generation_fingerprint).toBe(baseline.generation_fingerprint);
+    expect(peak).toBe(1);
+    const large = path.join(workspacePath, 'b.ts');
+    const stats = fs.statSync(large);
+    const fd = fs.openSync(large, 'r+');
+    try { fs.writeSync(fd, Buffer.from('X'), 0, 1, 123456); } finally { fs.closeSync(fd); }
+    fs.utimesSync(large, stats.atime, stats.mtime);
+    await expect(produceDiscoveryManifest(options)).rejects.toThrow('does not match');
+    expect(active).toBe(0);
+  });
+
+  it('rejects unexpected paths before reading them and disallows best-effort proof', async () => {
+    const workspacePath = createTempWorkspace();
+    writeFile(workspacePath, 'z.ts', 'known');
+    const baseline = await produceDiscoveryManifest({ workspacePath, readMode: 'strict' });
+    const expected = new Map(baseline.files.map(file => [file.path, file.hash]));
+    writeFile(workspacePath, 'a.ts', 'unexpected');
+    const read = jest.spyOn(fs.promises, 'readFile');
+    const strictVerification = { expectedRawHash: (relative: string) => expected.get(relative), hashConcurrency: 8 as const };
+    await expect(produceDiscoveryManifest({ workspacePath, readMode: 'strict', strictVerification })).rejects.toThrow('unexpected eligible path');
+    expect(read).not.toHaveBeenCalled();
+    await expect(produceDiscoveryManifest({ workspacePath, strictVerification })).rejects.toThrow('requires strict discovery');
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('drains the proof read batch on cancellation without reading later paths', async () => {
+    const workspacePath = createTempWorkspace();
+    for (let i = 0; i < 20; i++) writeFile(workspacePath, 'x' + String(i).padStart(2, '0') + '.ts', 'raw');
+    const baseline = await produceDiscoveryManifest({ workspacePath, readMode: 'strict' });
+    const expected = new Map(baseline.files.map(file => [file.path, file.hash]));
+    const controller = new AbortController();
+    const read = fs.promises.readFile;
+    let active = 0;
+    const spy = jest.spyOn(fs.promises, 'readFile').mockImplementation(async (...args) => {
+      active++;
+      try {
+        controller.abort();
+        return await Reflect.apply(read, fs.promises, args);
+      } finally { active--; }
+    });
+    await expect(produceDiscoveryManifest({ workspacePath, readMode: 'strict',
+      strictVerification: { expectedRawHash: relative => expected.get(relative), signal: controller.signal, hashConcurrency: 8 } }))
+      .rejects.toMatchObject({ name: 'AbortError' });
+    expect(spy).toHaveBeenCalledTimes(8);
+    expect(active).toBe(0);
+  });
+
+  it('cancels after the proof metadata batch before starting any source read', async () => {
+    const workspacePath = createTempWorkspace();
+    for (let i = 0; i < 20; i++) writeFile(workspacePath, 'x' + String(i).padStart(2, '0') + '.ts', 'raw');
+    const baseline = await produceDiscoveryManifest({ workspacePath, readMode: 'strict' });
+    const expected = new Map(baseline.files.map(file => [file.path, file.hash]));
+    const controller = new AbortController();
+    const inspect = fs.promises.lstat;
+    jest.spyOn(fs.promises, 'lstat').mockImplementation(async (...args) => {
+      controller.abort();
+      return await Reflect.apply(inspect, fs.promises, args);
+    });
+    const read = jest.spyOn(fs.promises, 'readFile');
+    await expect(produceDiscoveryManifest({ workspacePath, readMode: 'strict',
+      strictVerification: { expectedRawHash: relative => expected.get(relative), signal: controller.signal, hashConcurrency: 16 } }))
+      .rejects.toMatchObject({ name: 'AbortError' });
+    expect(read).not.toHaveBeenCalled();
   });
 
   it('settles in-flight strict reads before rejecting a failed batch and never starts the next', async () => {

@@ -5,11 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 
 // Tree-sitter's native binding shares state across separate Jest VM contexts
-// when suites execute in-band. Running the real eight AST-backed cases in
+// when suites execute in-band. Running the real nine AST-backed cases in
 // their own test process avoids perturbing other grammar tests and tests the
 // pilot with an actual fresh native runtime. No source/dependency mocks.
 describe('optional exact graph rescue — isolated native runtime', () => {
-  it('passes all eight actual offline graph-rescue regression cases', () => {
+  it('passes all nine actual offline graph-rescue regression cases', () => {
     const root = process.cwd();
     const temp = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'ce-rescue-result-'));
     const output = path.join(temp, 'results.json');
@@ -29,8 +29,8 @@ describe('optional exact graph rescue — isolated native runtime', () => {
       }
       const results = JSON.parse(readFileSync(output, 'utf8'));
       expect(results.numFailedTests).toBe(0);
-      expect(results.numPassedTests).toBe(8);
-      expect(results.numTotalTests).toBe(8);
+      expect(results.numPassedTests).toBe(9);
+      expect(results.numTotalTests).toBe(9);
     } finally {
       rmSync(temp, { force: true, recursive: true });
     }

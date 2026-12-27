@@ -218,7 +218,9 @@ export interface UniqueExactGraphDefinition {
 
 export interface WorkspacePersistentGraphStore {
   /** Read only a unique exact declaration from a currently verified, complete graph. */
-  getUniqueExactDefinition: (symbol: string, indexedFiles: Record<string, { hash: string }>) => UniqueExactGraphDefinition | null;
+  getUniqueExactDefinition: (symbol: string, getIndexedFiles: () => Record<string, { hash: string }> | null) => UniqueExactGraphDefinition | null;
+  /** Opaque raw hash proof from this store's locally parsed snapshot only. */
+  getExactRawHashProof: (manifestGeneration: string) => ((relativePath: string) => string | undefined) | null;
   refresh: (options?: GraphRefreshOptions) => Promise<GraphRefreshResult>;
   /**
    * Safe cold-start load: validates workspace, schema, corpus/source, and
@@ -1337,11 +1339,38 @@ export function createWorkspacePersistentGraphStore(
     hydrate,
     getSnapshot: () => ({ ...snapshot }),
     getGraph: () => copyGraphData(payloadCache),
-    getUniqueExactDefinition: (name, indexedFiles) => {
+    getExactRawHashProof: generation => {
+      if (!payloadCache || !publishedDigest || snapshot.graph_status !== 'ready' ||
+          snapshot.degraded_reason || snapshot.manifest_generation_fingerprint !== generation ||
+          parsedFiles.size !== snapshot.files_indexed) return null;
+      // Capture the generation's private raw hash table, not index-normalized
+      // hashes or file timestamps. Refresh/clear invalidates the callback.
+      const current = parsedFiles;
+      const payload = payloadCache;
+      return relativePath => current === parsedFiles && payload === payloadCache &&
+        snapshot.manifest_generation_fingerprint === generation && publishedDigest
+        ? current.get(relativePath)?.rawHash : undefined;
+    },
+    getUniqueExactDefinition: (name, getIndexedFiles) => {
       if (!payloadCache || !publishedDigest || parsedFiles.size !== snapshot.files_indexed ||
           snapshot.graph_status !== 'ready' || snapshot.degraded_reason ||
           !snapshot.payload_loaded || !snapshot.manifest_generation_fingerprint ||
-          snapshot.unsupported_files !== 0 || snapshot.files_indexed !== Object.keys(indexedFiles).length) return null;
+          snapshot.unsupported_files !== 0) return null;
+      // Reject absent or ambiguous names before opening or parsing the index
+      // sidecar. Every emitted declaration must come from the real AST parser.
+      let symbol: GraphSymbolRecord | undefined;
+      for (const row of payloadCache.symbols) {
+        if (row.parser_source !== TREE_SITTER_CHUNK_PARSER_ID) return null;
+        if (row.name === name) {
+          if (symbol) return null;
+          symbol = row;
+        }
+      }
+      if (!symbol || (symbol.language !== 'typescript' && symbol.language !== 'tsx')) return null;
+      const indexedFiles = getIndexedFiles();
+      if (!indexedFiles) return null;
+      const indexedCount = Object.keys(indexedFiles).length;
+      if (snapshot.files_indexed !== indexedCount) return null;
       const flags = buildFeatureFlagsSnapshot();
       const expected = resolveCanonicalSourceFingerprint(indexStatePath, flags, indexedFiles);
       if (!expected.available || expected.sourceFingerprint !== snapshot.source_fingerprint ||
@@ -1349,18 +1378,13 @@ export function createWorkspacePersistentGraphStore(
       // Claim uniqueness only within a complete, supported, AST-backed corpus.
       // A partial or duplicated artifact is never a reason to promote a hit.
       const paths = new Set<string>();
-      if (payloadCache.files.length !== Object.keys(indexedFiles).length ||
+      if (payloadCache.files.length !== indexedCount ||
           payloadCache.files.some(file => {
             if (paths.has(file.path)) return true;
             paths.add(file.path);
             return (file.language !== 'typescript' && file.language !== 'tsx') ||
               !Object.hasOwn(indexedFiles, file.path) || indexedFiles[file.path].hash !== file.hash;
-          }) || payloadCache.symbols.some(symbol => symbol.parser_source !== TREE_SITTER_CHUNK_PARSER_ID)) return null;
-      const matches = payloadCache.symbols.filter(symbol => symbol.name === name);
-      if (matches.length !== 1) return null;
-      const symbol = matches[0];
-      // Restrict the pilot to TypeScript, where the live header is re-parsed.
-      if (symbol.language !== 'typescript' && symbol.language !== 'tsx') return null;
+          })) return null;
       const definitions = payloadCache.definitions.filter(row => row.symbol_id === symbol.id);
       const definition = definitions[0];
       const file = payloadCache.files.find(row => row.path === symbol.path);

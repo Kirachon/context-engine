@@ -12,7 +12,7 @@ describe('optional uncached exact graph rescue', () => {
   const env = {
     CE_RETRIEVAL_PROVIDER: 'local_native', CONTEXT_ENGINE_OFFLINE_ONLY: '1',
     CE_INTERNAL_REQUEST_CACHE: 'false', CE_WATCHER_POLICY_REFRESH: 'false',
-    CE_PERF_PROFILE: 'fast', CE_FAST_EXACT_GRAPH_RESCUE: 'false',
+    CE_PERF_PROFILE: 'fast', CE_FAST_EXACT_GRAPH_RESCUE: 'false', CE_FAST_EXACT_GRAPH_ASYNC_ONLY: 'false',
   };
   const original = Object.keys(env).map(key => [key, process.env[key]] as const);
   const symbol = 'InvoiceLedgerReconciler';
@@ -53,6 +53,9 @@ describe('optional uncached exact graph rescue', () => {
     const access = (client as any).graphAccess;
     const store = await access.getStore();
     expect(store.getSnapshot().graph_status).toBe('ready');
+    const needlessSidecar = jest.fn(() => null);
+    expect(access.peekUniqueExactDefinition('MissingRareName', needlessSidecar)).toBeNull();
+    expect(needlessSidecar).not.toHaveBeenCalled();
     const fullGraph = jest.spyOn(store, 'getGraph');
     const hydrate = jest.spyOn(access, 'getStore');
     const reads = jest.spyOn(client as any, 'getFile');
@@ -62,15 +65,49 @@ describe('optional uncached exact graph rescue', () => {
     expect(fullGraph).not.toHaveBeenCalled();
     expect(hydrate).not.toHaveBeenCalled();
     expect(reads.mock.calls.length).toBeLessThanOrEqual(151);
+    process.env.CE_FAST_EXACT_GRAPH_ASYNC_ONLY = 'true';
+    const asyncResult = await client.localKeywordSearch(symbol, 5, options);
+    expect(asyncResult.map(({ path, content }) => [path, content])).toEqual(results.map(({ path, content }) => [path, content]));
+    process.env.CE_FAST_EXACT_GRAPH_ASYNC_ONLY = 'false';
     expect(await client.localKeywordSearch(symbol, 5)).toEqual([]);
     process.env.CE_PERF_PROFILE = 'default';
     expect(await client.localKeywordSearch(symbol, 5, options)).toEqual([]);
     process.env.CE_PERF_PROFILE = 'fast';
+    const fingerprint = jest.spyOn(client as any, 'getResultCacheFingerprint');
     const search = await handleSemanticSearch({ query: symbol, top_k: 5, bypass_cache: true }, client);
     expect(JSON.stringify(search.structuredContent)).toContain(target);
     const context = await handleGetContext({ query: symbol, max_files: 1, bypass_cache: true, include_related: false }, client);
     expect(JSON.stringify(context.structuredContent)).toContain(target);
+    expect(fingerprint).not.toHaveBeenCalled();
     jest.restoreAllMocks();
+  });
+
+  it('fails closed if index metadata is rewritten during the raw proof', async () => {
+    const state = path.join(root, '.context-engine-index-state.json');
+    const originalState = fs.readFileSync(state, 'utf8');
+    // Same length and valid JSON, but different exact bytes.
+    const changedState = originalState.replace(/("updated_at"\s*:\s*")([0-9])/, (_, prefix, digit) => prefix + (digit === '9' ? '8' : '9'));
+    expect(changedState.length).toBe(originalState.length);
+    expect(changedState).not.toBe(originalState);
+    const access = (client as any).graphAccess;
+    const original = access.peekExactRawHashProof.bind(access);
+    const spy = jest.spyOn(access, 'peekExactRawHashProof').mockImplementation((generation: unknown) => {
+      const proof = original(generation);
+      if (!proof) return null;
+      let changed = false;
+      return (file: string) => {
+        if (!changed) { fs.writeFileSync(state, changedState); changed = true; }
+        return proof(file);
+      };
+    });
+    try {
+      expect(await client.localKeywordSearch(symbol, 5, { bypassCache: true })).toEqual([]);
+      expect(spy).toHaveBeenCalled();
+    } finally {
+      fs.writeFileSync(state, originalState);
+      spy.mockRestore();
+    }
+    expect(client.getIndexStatus().isStale).toBe(false);
   });
 
   it('does not displace an existing lexical hit', async () => {
@@ -130,6 +167,9 @@ describe('optional uncached exact graph rescue', () => {
     const graph = await client.getGraphNavigationSnapshot();
     expect(graph.snapshot?.graph_status).toBe('ready');
     expect(graph.payload?.symbols.filter(row => row.name === symbol)).toHaveLength(2);
+    const needlessSidecar = jest.fn(() => null);
+    expect((client as any).graphAccess.peekUniqueExactDefinition(symbol, needlessSidecar)).toBeNull();
+    expect(needlessSidecar).not.toHaveBeenCalled();
     expect(await client.localKeywordSearch(symbol, 5, { bypassCache: true })).toEqual([]);
   });
 
@@ -139,8 +179,14 @@ describe('optional uncached exact graph rescue', () => {
     expect((await client.indexWorkspace()).errors).toEqual([]);
     expect(client.getIndexStatus().isStale).toBe(false);
     expect((await client.localKeywordSearch(symbol, 5, { bypassCache: true }))[0]?.path).toBe(target);
+    const access = (client as any).graphAccess;
+    const generation = access.peekCachedSnapshot().snapshot.manifest_generation_fingerprint;
+    const proof = access.peekExactRawHashProof(generation);
+    expect(proof?.(target)).toBeTruthy();
     fs.writeFileSync(path.join(root, '.gitignore'), target + '\n');
     expect(await client.localKeywordSearch(symbol, 5, { bypassCache: true })).toEqual([]);
+    access.clearCache();
+    expect(proof?.(target)).toBeUndefined();
   });
 
   it('does not promote a source containing a synthetic secret-like test token', async () => {

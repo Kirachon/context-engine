@@ -36,6 +36,7 @@ import {
   produceDiscoveryManifest,
   type DiscoveryIgnoreOptions,
   type DiscoveryManifest,
+  type StrictDiscoveryVerification,
 } from '../discovery/discoveryManifest.js';
 
 /**
@@ -56,6 +57,7 @@ export interface GraphCanonicalManifestOptions {
   readonly workspacePath: string;
   readonly indexingRoots?: readonly string[];
   readonly ignore?: DiscoveryIgnoreOptions;
+  readonly strictVerification?: StrictDiscoveryVerification;
 }
 
 /**
@@ -79,6 +81,7 @@ export async function resolveGraphCanonicalManifest(
       ignore: options.ignore,
       // Never publish or hydrate a graph from a partial directory/hash pass.
       readMode: 'strict',
+      strictVerification: options.strictVerification,
     });
   } catch {
     return null;

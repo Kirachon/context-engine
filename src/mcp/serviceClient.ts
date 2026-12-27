@@ -5117,7 +5117,7 @@ export class ContextServiceClient {
       }
     }
 
-    const indexFingerprint = this.getResultCacheFingerprint(query);
+    const indexFingerprint = bypassCache ? null : this.getResultCacheFingerprint(query);
     const persistentCacheKey = indexFingerprint ? `${indexFingerprint}:${memoryCacheKey}` : null;
 
     if (!bypassCache && persistentCacheKey) {
@@ -5282,12 +5282,22 @@ export class ContextServiceClient {
         !Number.isInteger(topK) || topK < 1 || topK > 10 || !verified()) return results;
     const accessCurrent = this.captureLookupAccessScope();
     try {
-      const store = this.getIndexStateStore();
-      if (!store || !accessCurrent()) return results;
-      const indexed = this.indexStateForActiveProvider(store.loadWithMetadata()).files;
-      if (computeIndexGenerationFingerprint(indexed) !== current) return results;
-      const candidate = this.graphAccess.peekUniqueExactDefinition(name, indexed);
-      if (!candidate || results.some(row => row.path === candidate.path) ||
+      const observed: { store?: JsonIndexStateStore; indexed?: Record<string, { hash: string }>; revision?: string; flags?: string; provider?: string } = {};
+      const candidate = this.graphAccess.peekUniqueExactDefinition(name, () => {
+        const store = this.getIndexStateStore();
+        if (!store || !accessCurrent()) return null;
+        const loaded = store.loadWithMetadata({ forUpdate: true });
+        const indexed = this.indexStateForActiveProvider(loaded).files;
+        if (!loaded.revision || computeIndexGenerationFingerprint(indexed) !== current) return null;
+        observed.store = store;
+        observed.indexed = indexed;
+        observed.revision = loaded.revision;
+        observed.flags = this.getCurrentIndexStateFeatureFlagsSnapshot();
+        observed.provider = this.retrievalProviderId;
+        return indexed;
+      });
+      const { store, indexed, revision, flags, provider } = observed;
+      if (!candidate || !store || !indexed || !revision ||
           candidate.path.replace(/\\/g, '/').toLowerCase().startsWith('artifacts/') ||
           !this.isLookupPathAllowed(candidate.path)) return results;
       const { rules, allowed } = this.symbolReadScope();
@@ -5311,14 +5321,22 @@ export class ContextServiceClient {
       // A new declaration elsewhere can invalidate uniqueness even if a large
       // file retained its size/mtime. Verify fresh raw bytes for the complete
       // eligible graph corpus (only for an otherwise viable rescue).
-      const manifest = await resolveGraphCanonicalManifest({ workspacePath: this.workspacePath });
+      const expectedRawHash = this.graphAccess.peekExactRawHashProof(candidate.manifestGeneration);
+      if (!expectedRawHash) return results;
+      const manifest = await resolveGraphCanonicalManifest({
+        workspacePath: this.workspacePath,
+        strictVerification: { expectedRawHash, signal: options.signal, hashConcurrency: 16, cooperativeLocalReads: !envBool('CE_FAST_EXACT_GRAPH_ASYNC_ONLY', false) },
+      });
       options.signal?.throwIfAborted();
       if (!manifest || manifest.generation_fingerprint !== candidate.manifestGeneration ||
           manifest.files.length !== Object.keys(indexed).length ||
           manifest.files.some(file => !Object.hasOwn(indexed, file.path))) return results;
-      const latestIndexed = this.indexStateForActiveProvider(store.loadWithMetadata()).files;
-      if (computeIndexGenerationFingerprint(latestIndexed) !== current) return results;
-      const recheck = this.graphAccess.peekUniqueExactDefinition(name, latestIndexed);
+      // The exact same sidecar bytes prove that its already verified path/hash
+      // set is unchanged. Reject even metadata-only writes; do not reuse a
+      // parsed generation when the sidecar, active provider or flags changed.
+      if (this.getIndexStateStore() !== store || store.revision() !== revision ||
+          this.retrievalProviderId !== provider || this.getCurrentIndexStateFeatureFlagsSnapshot() !== flags) return results;
+      const recheck = this.graphAccess.peekUniqueExactDefinition(name, () => indexed);
       if (!recheck || JSON.stringify(recheck) !== JSON.stringify(candidate) || !accessCurrent() || !verified()) return results;
       return [{
         path: candidate.path, content: snippet, lines: `${candidate.startLine}-${candidate.startLine + snippet.split('\n').length - 1}`,
@@ -7675,9 +7693,9 @@ export class ContextServiceClient {
       ? `${this.currentCommitHash.substring(0, 12)}:`
       : '';
     const generation = this.semanticSearchCacheGeneration;
-    const indexFingerprint = this.getResultCacheFingerprint(query);
+    const indexFingerprint = bypassCache ? null : this.getResultCacheFingerprint(query);
     const connectorSignals = await this.connectorRegistry.collectSignals(this.workspacePath);
-    const connectorFingerprint = buildConnectorFingerprint(connectorSignals);
+    const connectorFingerprint = indexFingerprint ? buildConnectorFingerprint(connectorSignals) : null;
     const stillCurrent = () => generation === this.semanticSearchCacheGeneration && watchScope === watchedScope(this) && accessCurrent();
     const memoryCacheSafe = () => !includeDraftMemories && (!includeMemories || !this.hasApprovedMemoryState());
     const persistentCacheKey = indexFingerprint && stillCurrent() && memoryCacheSafe()
