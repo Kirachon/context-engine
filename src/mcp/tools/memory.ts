@@ -2,17 +2,16 @@
  * Layer 3: MCP Interface Layer - Memory Tool
  *
  * Provides persistent cross-session memory storage using markdown files.
- * Memories are stored in .memories/ directory and indexed for
- * semantic retrieval alongside code context.
+ * Memories are stored separately under .memories/ and matched locally for
+ * context bundles, never inserted into the source-code index.
  *
  * Responsibilities:
  * - Add memories to appropriate category files
- * - Trigger incremental reindexing after memory updates
+ * - Make approved memories available without reindexing source code
  * - Provide memory listing and management
  */
 
-import * as fs from 'fs';
-import * as path from 'path';
+import { scanContentForSecrets } from '../../security/secretScanner.js';
 import { ContextServiceClient } from '../serviceClient.js';
 import { validateMaxLength, validateNonEmptyString, validateOneOf } from '../tooling/validation.js';
 
@@ -45,8 +44,9 @@ export interface ListMemoriesArgs {
 
 export interface PersistMemoryResult {
   relativePath: string;
-  indexed: boolean;
-  indexError?: string;
+  /** Always false: approved memories are not source-code index entries. */
+  indexed: false;
+  contextAvailable: boolean;
 }
 
 // ============================================================================
@@ -73,14 +73,6 @@ const VALID_PRIORITIES: MemoryPriority[] = ['critical', 'helpful', 'archive'];
 // Helper Functions
 // ============================================================================
 
-export function ensureMemoriesDir(workspacePath: string): string {
-  const memoriesPath = path.join(workspacePath, MEMORIES_DIR);
-  if (!fs.existsSync(memoriesPath)) {
-    fs.mkdirSync(memoriesPath, { recursive: true });
-  }
-  return memoriesPath;
-}
-
 function normalizeStringArray(values?: string[]): string[] | undefined {
   if (!values) return undefined;
   const normalized = values
@@ -104,7 +96,10 @@ export function formatMemoryEntry(content: string, title: string | undefined, me
   const lines = content.trim().split('\n');
   for (const line of lines) {
     const trimmed = line.trim();
-    if (trimmed && !trimmed.startsWith('-') && !trimmed.startsWith('*') && !trimmed.startsWith('#')) {
+    if (/^(?:###\s+\[|-\s+\[meta\]\s+)/iu.test(trimmed)) {
+      // A note's literal text must not impersonate record boundaries or metadata.
+      entry += `- ${trimmed.replace('[', '\\[')}\n`;
+    } else if (trimmed && !trimmed.startsWith('-') && !trimmed.startsWith('*') && !trimmed.startsWith('#')) {
       entry += `- ${trimmed}\n`;
     } else {
       entry += `${line}\n`;
@@ -139,7 +134,7 @@ export function validateAddMemoryArgs(args: AddMemoryArgs): AddMemoryArgs {
     'Content is required and must be a non-empty string'
   );
 
-  if (!args.category || !CATEGORY_FILES[args.category as MemoryCategory]) {
+  if (!args.category || !Object.hasOwn(CATEGORY_FILES, args.category)) {
     validateOneOf(
       args.category,
       Object.keys(CATEGORY_FILES) as MemoryCategory[],
@@ -160,6 +155,11 @@ export function validateAddMemoryArgs(args: AddMemoryArgs): AddMemoryArgs {
   }
   if (args.updated_at && Number.isNaN(Date.parse(args.updated_at))) {
     throw new Error('updated_at must be a valid ISO timestamp');
+  }
+  const metadataFields = [args.title, args.subtype, args.source, args.evidence, args.owner,
+    args.created_at, args.updated_at, ...(args.tags ?? []), ...(args.linked_files ?? []), ...(args.linked_plans ?? [])];
+  if (metadataFields.some(value => value && /[\r\n\0]/u.test(value))) {
+    throw new Error('Memory metadata fields must be single-line text.');
   }
   for (const value of args.tags ?? []) {
     validateMaxLength(value, 50, 'Tag too long: maximum 50 characters');
@@ -183,36 +183,16 @@ export async function persistMemoryEntry(
   serviceClient: ContextServiceClient
 ): Promise<PersistMemoryResult> {
   const validated = validateAddMemoryArgs(args);
-  const workspacePath = serviceClient.getWorkspacePath();
-  const memoriesPath = ensureMemoriesDir(workspacePath);
-  const filePath = path.join(memoriesPath, CATEGORY_FILES[validated.category]);
-  const relativePath = path.join(MEMORIES_DIR, CATEGORY_FILES[validated.category]);
-
+  const relativePath = `${MEMORIES_DIR}/${CATEGORY_FILES[validated.category]}`;
   const formattedEntry = formatMemoryEntry(validated.content, validated.title, validated);
+  const header = `# ${validated.category.charAt(0).toUpperCase() + validated.category.slice(1)}\n\n` +
+    `This file stores ${CATEGORY_DESCRIPTIONS[validated.category]}.\n`;
+  serviceClient.appendApprovedMemoryFile(relativePath, header, formattedEntry);
+  // The write succeeded, but report context availability only when a bounded
+  // policy-checked readback actually observes the stored entry.
+  const contextAvailable = serviceClient.readApprovedMemoryFile(relativePath)?.content.includes(formattedEntry) === true;
+  return { relativePath, indexed: false, contextAvailable };
 
-  if (!fs.existsSync(filePath)) {
-    const header = `# ${validated.category.charAt(0).toUpperCase() + validated.category.slice(1)}\n\n` +
-      `This file stores ${CATEGORY_DESCRIPTIONS[validated.category]}.\n`;
-    fs.writeFileSync(filePath, header, 'utf-8');
-  }
-
-  fs.appendFileSync(filePath, formattedEntry, 'utf-8');
-
-  try {
-    await serviceClient.indexFiles([relativePath]);
-    return {
-      relativePath,
-      indexed: true,
-    };
-  } catch (error) {
-    const indexError = error instanceof Error ? error.message : String(error);
-    console.error('[add_memory] Failed to reindex memory file:', error);
-    return {
-      relativePath,
-      indexed: false,
-      indexError,
-    };
-  }
 }
 
 // ============================================================================
@@ -244,9 +224,10 @@ export async function handleAddMemory(
     `| **Title** | ${validated.title || '(none)'} |\n` +
     `| **Timestamp** | ${timestamp} |\n` +
     `| **Metadata** | ${metadataSummary.length > 0 ? metadataSummary.join('; ') : '(none)'} |\n` +
-    `| **Indexed** | ${persistResult.indexed ? 'Yes' : 'Pending'} |\n\n` +
+    `| **Available in context** | ${persistResult.contextAvailable ? (validated.priority === 'archive' ? 'Archive (explicit listing only)' : 'Yes, when relevant') : 'Saved; not verified readable'} |\n` +
+    `| **Source-code indexed** | No (separate approved memory category) |\n\n` +
     `**Content:**\n\`\`\`\n${validated.content.trim()}\n\`\`\`\n\n` +
-    `_This memory will be automatically retrieved when relevant to future queries._`;
+    `_Use \`get_context_for_prompt\` for relevant approved memories, or \`list_memories\` for explicit listing._`;
 }
 
 /**
@@ -257,14 +238,9 @@ export async function handleListMemories(
   serviceClient: ContextServiceClient
 ): Promise<string> {
   const { category } = args;
-  const workspacePath = serviceClient.getWorkspacePath();
-  const memoriesPath = path.join(workspacePath, MEMORIES_DIR);
-
-  // Check if memories directory exists
-  if (!fs.existsSync(memoriesPath)) {
-    return `# 📚 Memories\n\n` +
-      `_No memories found. The \`.memories/\` directory does not exist yet._\n\n` +
-      `Use the \`add_memory\` tool to start storing memories.`;
+  if (category && !Object.hasOwn(CATEGORY_FILES, category)) throw new Error('Invalid memory category.');
+  if (!serviceClient.hasApprovedMemoryState()) {
+    return `# 📚 Memories\n\n_No available memories yet._\n\nUse the \`add_memory\` tool to start storing memories.`;
   }
 
   const categories = category ? [category] : (Object.keys(CATEGORY_FILES) as MemoryCategory[]);
@@ -273,28 +249,22 @@ export async function handleListMemories(
   let totalMemories = 0;
 
   for (const cat of categories) {
-    const filePath = path.join(memoriesPath, CATEGORY_FILES[cat]);
-    const relativePath = path.join(MEMORIES_DIR, CATEGORY_FILES[cat]);
-
-    if (!fs.existsSync(filePath)) {
-      output += `## ${cat.charAt(0).toUpperCase() + cat.slice(1)}\n\n`;
-      output += `_No memories in this category yet._\n\n`;
+    const relativePath = `${MEMORIES_DIR}/${CATEGORY_FILES[cat]}`;
+    const data = serviceClient.readApprovedMemoryFile(relativePath);
+    if (!data || scanContentForSecrets(data.content).contentHasSecrets) {
+      output += `## ${cat.charAt(0).toUpperCase() + cat.slice(1)}\n\n_No available memories in this category (missing, unsafe, ignored, or outside current roots)._\n\n`;
       continue;
     }
-
-    const content = fs.readFileSync(filePath, 'utf-8');
+    const content = data.content;
     const lines = content.split('\n').filter(l => l.trim());
     const memoryCount = lines.filter(l => l.trim().startsWith('-') || l.trim().startsWith('###')).length;
     totalMemories += memoryCount;
-
-    const stats = fs.statSync(filePath);
-    const lastModified = stats.mtime.toISOString();
-
+    const lastModified = data.lastModified;
     output += `## ${cat.charAt(0).toUpperCase() + cat.slice(1)}\n\n`;
     output += `| Property | Value |\n`;
     output += `|----------|-------|\n`;
     output += `| **File** | \`${relativePath}\` |\n`;
-    output += `| **Size** | ${stats.size} bytes |\n`;
+    output += `| **Size** | ${data.size} bytes |\n`;
     output += `| **Last Modified** | ${lastModified} |\n`;
     output += `| **Entries** | ~${memoryCount} |\n\n`;
 
@@ -316,7 +286,7 @@ export async function handleListMemories(
 
 export const addMemoryTool = {
   name: 'add_memory',
-  description: `Store a memory for future sessions. Memories are persisted as markdown files and automatically retrieved via semantic search when relevant.
+  description: `Store a memory for future sessions. Memories are persisted as Markdown files and matched locally when relevant to get_context_for_prompt. Ordinary semantic_search searches source code, not hidden memories.
 
 **Categories:**
 - \`preferences\`: Coding style, tool preferences, personal workflow choices
@@ -333,7 +303,7 @@ Optional metadata fields improve ranking and traceability across sessions:
 - \`priority\`: \`critical\`, \`helpful\`, or \`archive\`
 - \`tags\`, \`source\`, \`linked_files\`, \`linked_plans\`, \`evidence\`, \`owner\`, timestamps
 
-Memories are stored in \`.memories/\` directory and indexed for semantic retrieval.`,
+Memories are stored only in the approved categories of \`.memories/\`; they are not source-code index entries. Current access and ignore rules apply.`,
   inputSchema: {
     type: 'object',
     properties: {

@@ -7,6 +7,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { assertPlanDirectory, atomicPlanWrite, readPlanFile, safePlanFileExists, withPlanHistoryLock } from './planStoreSafety.js';
 import {
   EnhancedPlanOutput,
   PlanVersion,
@@ -41,14 +42,16 @@ const MAX_VERSIONS_PER_HISTORY = 20;
 export class PlanHistoryService {
   private histories: Map<string, PlanHistory> = new Map();
   private historyDir: string;
+  private workspace: string;
   private legacyHistoryDir: string;
 
   /** Track last access time for LRU eviction */
   private lastAccessTime: Map<string, number> = new Map();
 
   constructor(workspaceRoot: string, historyDir?: string) {
-    this.historyDir = path.join(workspaceRoot, historyDir || '.context-engine-plans', 'history');
-    this.legacyHistoryDir = path.join(workspaceRoot, '.augment-plans', 'history');
+    this.workspace = path.resolve(workspaceRoot);
+    this.historyDir = path.resolve(this.workspace, historyDir || '.context-engine-plans', 'history');
+    this.legacyHistoryDir = path.join(this.workspace, '.augment-plans', 'history');
   }
 
   // ============================================================================
@@ -126,9 +129,7 @@ export class PlanHistoryService {
   // ============================================================================
 
   private ensureDirectory(): void {
-    if (!fs.existsSync(this.historyDir)) {
-      fs.mkdirSync(this.historyDir, { recursive: true });
-    }
+    assertPlanDirectory(this.workspace, this.historyDir, true);
   }
 
   private getHistoryFilePath(planId: string | undefined | null): string {
@@ -154,7 +155,16 @@ export class PlanHistoryService {
     changeSummary: string,
     changedBy?: string
   ): PlanVersion {
-    let history = this.histories.get(plan.id);
+    this.ensureDirectory();
+    return withPlanHistoryLock(this.historyDir, () => this.recordVersionLocked(plan, changeType, changeSummary, changedBy));
+  }
+
+  private recordVersionLocked(
+    plan: EnhancedPlanOutput, changeType: PlanVersion['change_type'], changeSummary: string, changedBy?: string,
+  ): PlanVersion {
+    if (typeof plan.id !== 'string' || !plan.id.trim()) throw new Error('Version history requires a persisted plan ID.');
+    // Reload disk state under the writer lock, including after a process restart.
+    let history = this.loadHistory(plan.id) ?? undefined;
 
     if (!history) {
       history = {
@@ -171,6 +181,9 @@ export class PlanHistoryService {
       this.evictIfNeeded();
     }
 
+    this.histories.set(plan.id, history);
+    this.touchHistory(plan.id);
+    this.evictIfNeeded();
     const version: PlanVersion = {
       version: plan.version,
       created_at: new Date().toISOString(),
@@ -200,25 +213,16 @@ export class PlanHistoryService {
    * Get history for a plan
    */
   getHistory(planId: string, options: HistoryOptions = {}): PlanHistory | null {
-    // Try to load from cache first
-    let history: PlanHistory | null | undefined = this.histories.get(planId);
-
-    // Try to load from disk
+    // Never let a prior process-local cache hide an on-disk update or deletion.
+    const history = this.loadHistory(planId);
     if (!history) {
-      history = this.loadHistory(planId);
-      if (history) {
-        this.histories.set(planId, history);
-        // Touch the history first so it has an access time for LRU eviction
-        this.touchHistory(planId);
-        // Check if we need to evict old histories
-        this.evictIfNeeded();
-      }
+      this.histories.delete(planId);
+      this.lastAccessTime.delete(planId);
+      return null;
     }
-
-    if (!history) return null;
-
-    // Update access time (for already-cached histories)
+    this.histories.set(planId, history);
     this.touchHistory(planId);
+    this.evictIfNeeded();
 
     // Apply filters
     let versions = [...history.versions];
@@ -255,14 +259,18 @@ export class PlanHistoryService {
   getVersion(planId: string, version: number): PlanVersion | null {
     const history = this.getHistory(planId, { include_plans: true });
     if (!history) return null;
-    return history.versions.find(v => v.version === version) || null;
+    const matches = history.versions.filter(v => v.version === version);
+    if (matches.length > 1 && new Set(matches.map(entry => JSON.stringify(entry.plan))).size > 1) {
+      throw new Error('Plan version number is ambiguous; review history and save a distinct numbered revision.');
+    }
+    return matches[0] || null;
   }
 
   /**
    * Get the current version number
    */
   getCurrentVersion(planId: string): number {
-    const history = this.histories.get(planId) || this.loadHistory(planId);
+    const history = this.loadHistory(planId);
     return history?.current_version || 0;
   }
 
@@ -364,41 +372,26 @@ export class PlanHistoryService {
    * Rollback to a previous version
    */
   rollback(planId: string, options: RollbackOptions): RollbackResult {
-    const targetVersion = this.getVersion(planId, options.target_version);
-    if (!targetVersion) {
-      return {
-        success: false,
-        error: `Version ${options.target_version} not found for plan ${planId}`,
+    this.ensureDirectory();
+    return withPlanHistoryLock(this.historyDir, () => {
+      const history = this.loadHistory(planId);
+      const matches = history?.versions.filter(version => version.version === options.target_version) ?? [];
+      if (matches.length > 1 && new Set(matches.map(entry => JSON.stringify(entry.plan))).size > 1) {
+        return { success: false, error: 'Plan version number is ambiguous; review history and save a distinct numbered revision.' };
+      }
+      const targetVersion = matches[0];
+      if (!history || !targetVersion) {
+        return { success: false, error: `Version ${options.target_version} not found for plan ${planId}` };
+      }
+      const rolledBackPlan: EnhancedPlanOutput = {
+        ...JSON.parse(JSON.stringify(targetVersion.plan)),
+        version: history.current_version + 1,
+        updated_at: new Date().toISOString(),
       };
-    }
-
-    const history = this.histories.get(planId);
-    if (!history) {
-      return {
-        success: false,
-        error: `No history found for plan ${planId}`,
-      };
-    }
-
-    // Create rolled-back plan with new version number
-    const rolledBackPlan: EnhancedPlanOutput = {
-      ...JSON.parse(JSON.stringify(targetVersion.plan)),
-      version: history.current_version + 1,
-      updated_at: new Date().toISOString(),
-    };
-
-    // Record the rollback as a new version
-    this.recordVersion(
-      rolledBackPlan,
-      'rolled_back',
-      `Rolled back to version ${options.target_version}${options.reason ? `: ${options.reason}` : ''}`,
-    );
-
-    return {
-      success: true,
-      plan: rolledBackPlan,
-      new_version: rolledBackPlan.version,
-    };
+      this.recordVersionLocked(rolledBackPlan, 'rolled_back',
+        `Rolled back to version ${options.target_version}${options.reason ? `: ${options.reason}` : ''}`);
+      return { success: true, plan: rolledBackPlan, new_version: rolledBackPlan.version };
+    });
   }
 
   // ============================================================================
@@ -408,46 +401,50 @@ export class PlanHistoryService {
   private saveHistory(history: PlanHistory): void {
     this.ensureDirectory();
     const filePath = this.getHistoryFilePath(history.plan_id);
-    fs.writeFileSync(filePath, JSON.stringify(history, null, 2));
+    atomicPlanWrite(filePath, JSON.stringify(history, null, 2));
   }
 
   private loadHistory(planId: string): PlanHistory | null {
-    const preferredPath = this.getHistoryFilePath(planId);
-    const legacyPath = path.join(this.legacyHistoryDir, `${planId.replace(/[^a-zA-Z0-9_-]/g, '_')}${HISTORY_FILE_SUFFIX}`);
-    const filePath = fs.existsSync(preferredPath)
-      ? preferredPath
-      : fs.existsSync(legacyPath)
-        ? legacyPath
-        : preferredPath;
-    if (!fs.existsSync(filePath)) return null;
-
-    try {
-      const content = fs.readFileSync(filePath, 'utf-8');
-      return JSON.parse(content) as PlanHistory;
-    } catch {
-      return null;
+    const name = path.basename(this.getHistoryFilePath(planId));
+    for (const dir of [this.historyDir, this.legacyHistoryDir]) {
+      if (!assertPlanDirectory(this.workspace, dir)) continue;
+      const file = path.join(dir, name);
+      if (!safePlanFileExists(file)) continue;
+      const value: unknown = JSON.parse(readPlanFile(file));
+      if (!value || typeof value !== 'object' || (value as PlanHistory).plan_id !== planId ||
+          !Array.isArray((value as PlanHistory).versions)) {
+        throw new Error('Plan history is corrupt or belongs to a different plan; preserve it for recovery.');
+      }
+      const history = value as PlanHistory;
+      if (history.versions.some(version => !version?.plan || version.plan.id !== planId)) {
+        throw new Error('Plan history version identity mismatch; preserve it for recovery.');
+      }
+      return history;
     }
+    return null;
   }
 
-  /**
-   * Delete history for a plan
-   */
+  /** Delete only verified history belonging to the selected plan. */
   deleteHistory(planId: string): boolean {
-    this.histories.delete(planId);
-    const preferredPath = this.getHistoryFilePath(planId);
-    const legacyPath = path.join(
-      this.legacyHistoryDir,
-      `${planId.replace(/[^a-zA-Z0-9_-]/g, '_')}${HISTORY_FILE_SUFFIX}`
-    );
-    let removed = false;
-    for (const filePath of [preferredPath, legacyPath]) {
-      if (!fs.existsSync(filePath)) {
-        continue;
+    this.ensureDirectory();
+    return withPlanHistoryLock(this.historyDir, () => {
+      const files: string[] = [];
+      const name = path.basename(this.getHistoryFilePath(planId));
+      for (const dir of [this.historyDir, this.legacyHistoryDir]) {
+        if (!assertPlanDirectory(this.workspace, dir)) continue;
+        const file = path.join(dir, name);
+        if (!safePlanFileExists(file)) continue;
+        const value = JSON.parse(readPlanFile(file)) as PlanHistory;
+        if (value.plan_id !== planId || !Array.isArray(value.versions)) {
+          throw new Error('Plan history identity mismatch; refusing to delete it.');
+        }
+        files.push(file);
       }
-      fs.unlinkSync(filePath);
-      removed = true;
-    }
-    return removed;
+      for (const file of files) fs.unlinkSync(file);
+      this.histories.delete(planId);
+      this.lastAccessTime.delete(planId);
+      return files.length > 0;
+    });
   }
 
   // ============================================================================

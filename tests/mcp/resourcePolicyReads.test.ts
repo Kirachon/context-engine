@@ -455,4 +455,47 @@ describe('resourcePolicyReads', () => {
     const serialized = JSON.stringify((stdioError as McpError).data);
     expect(serialized).not.toMatch(/sk-proj-[A-Za-z0-9]{10,}/);
   });
+
+  it('uses the current negotiated scope after an asynchronous symbol lookup', async () => {
+    seedWorkspace();
+    const relativePath = writeRelativeFile(workspacePath, 'src/allowed.ts', 'export const fictional = true;');
+    let roots: readonly string[] = [path.join(workspacePath, 'src')];
+    const context: ResourceReadContext = {
+      workspaceRoot: workspacePath,
+      get allowedRoots() { return roots; },
+      serviceClient: {
+        symbolDefinition: async () => {
+          roots = [];
+          return { found: true, symbol: 'fictional', file: relativePath, line: 1,
+            kind: 'const', snippet: 'export const fictional = true;', score: 1 };
+        },
+      },
+    };
+    const uri = buildSymbolResourceUri('fictional');
+    await expect(readResourceByUri(uri, context)).rejects.toMatchObject({
+      code: ErrorCode.InvalidRequest,
+      data: expect.objectContaining({ receipts: expect.arrayContaining([
+        expect.objectContaining({ reason: 'outside_client_root', action: 'block' }),
+      ]) }),
+    });
+  });
+
+  it('does not publish an unsafe cached symbol snapshot after its live file was cleared', async () => {
+    seedWorkspace();
+    const relativePath = writeRelativeFile(workspacePath, 'src/config.ts', 'export const fictional = true;');
+    const syntheticMarker = 'sk-proj-' + 'a'.repeat(90);
+    const context: ResourceReadContext = {
+      workspaceRoot: workspacePath,
+      serviceClient: {
+        symbolDefinition: async () => ({ found: true, symbol: 'fictional', file: relativePath, line: 1,
+          kind: 'const', snippet: syntheticMarker, score: 1 }),
+      },
+    };
+    const uri = buildSymbolResourceUri('fictional');
+    let err: unknown;
+    try { await readResourceByUri(uri, context); } catch (error) { err = error; }
+    expectPolicyError(err, uri, 'content_secret', 'redact');
+    expect(JSON.stringify((err as McpError).data)).not.toContain(syntheticMarker);
+  });
+
 });

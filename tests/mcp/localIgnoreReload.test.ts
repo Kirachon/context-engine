@@ -96,7 +96,9 @@ describe('offline local index: root ignore edits without a watched policy', () =
     expect((await client.indexWorkspace({ force: true })).errors.length).toBeGreaterThan(0);
     expect(state()).toEqual(before);
     expect(client.getIgnorePatterns()).toContain('b.ts');
-    expect(await find()).toEqual(['a.ts']);
+    // Preserve the accepted snapshot for recovery, but do not disclose
+    // old results while a changed rule file cannot be verified.
+    expect(await find()).toEqual([]);
     if (kind === 'directory') fs.rmdirSync(control);
     fs.writeFileSync(control, 'a.ts\n');
     expect(await find()).toEqual(['b.ts']);

@@ -462,7 +462,7 @@ describe('shared handoff core', () => {
 
     expect(payload.current_step?.step_number).toBe(1);
     expect(payload.next_actions).toEqual([
-      'Continue step 1: Add shared adapters',
+      'Start step 1: Add shared adapters',
       'Queue step 2: Compose fixed payload',
     ]);
   });

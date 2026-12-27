@@ -2,13 +2,11 @@ import { describe, expect, it, jest } from '@jest/globals';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { ContextServiceClient } from '../../src/mcp/serviceClient.js';
 import { handleAddMemory, handleListMemories } from '../../src/mcp/tools/memory.js';
 
 function createMockServiceClient(workspacePath: string) {
-  return {
-    getWorkspacePath: () => workspacePath,
-    indexFiles: jest.fn(async () => undefined),
-  } as any;
+  return new ContextServiceClient(workspacePath);
 }
 
 describe('memory tool validation', () => {
@@ -77,6 +75,8 @@ describe('memory tool validation', () => {
       );
 
       expect(result).toContain('Metadata');
+      expect(result).toContain('Yes, when relevant');
+      expect(result).toContain('Source-code indexed** | No');
 
       const listed = await handleListMemories({ category: 'decisions' }, client);
       expect(listed).toContain('[meta] priority: critical');

@@ -1,7 +1,7 @@
 import type { ContextBundle, ContextOptions, ContextServiceClient, SearchResult } from '../../mcp/serviceClient.js';
 import { normalizePathScopeInput } from '../../mcp/tooling/pathScope.js';
 import { getInternalCache } from './performance.js';
-import { watchedScope } from '../discovery/watchedPolicy.js';
+import { handlerMemoScope } from './handlerMemoScope.js';
 
 function normalizeContextOptionsForCache(options: ContextOptions): ContextOptions {
   const normalizedScope = normalizePathScopeInput({
@@ -32,22 +32,37 @@ export async function internalContextBundle(
   serviceClient: ContextServiceClient,
   options: ContextOptions
 ): Promise<ContextBundle> {
-  if (options?.bypassCache) {
-    return serviceClient.getContextForPrompt(query, options);
+  const accessCurrent = serviceClient.captureLookupAccessScope?.();
+  if (accessCurrent?.() === false) throw new Error('Lookup access is unavailable; retry context retrieval.');
+  const resolve = async () => {
+    const bundle = await serviceClient.getContextForPrompt(query, options);
+    if (accessCurrent?.() === false) {
+      throw new Error('Lookup access changed; retry context retrieval.');
+    }
+    return bundle;
+  };
+  // These inputs may change independently of the source corpus. Leave their
+  // existing service-level lifecycle in control instead of adding a handler memo.
+  const memoryCacheSafe = () => options?.includeMemories === false || !serviceClient.hasApprovedMemoryState?.();
+  if (options?.bypassCache || options?.includeDraftMemories || options?.externalSources?.length || !memoryCacheSafe()) {
+    return resolve();
   }
+
+  const scope = handlerMemoScope(serviceClient);
+  if (scope === null) return resolve();
 
   const cache = getInternalCache();
   const normalizedOptions = normalizeContextOptionsForCache(options ?? {});
-  const scope = watchedScope(serviceClient);
   const key = `context:${query}:${JSON.stringify(normalizedOptions)}`;
-  const cacheKey = scope ? JSON.stringify([scope, key]) : key;
+  const cacheKey = JSON.stringify([scope, key]);
   const cached = cache.get<ContextBundle>(cacheKey);
-  if (cached) {
+  if (cached && !cached.memories?.length && memoryCacheSafe()) {
+    if (accessCurrent?.() === false) throw new Error('Lookup access changed; retry context retrieval.');
     return cached;
   }
 
-  const bundle = await serviceClient.getContextForPrompt(query, options);
-  if (scope === watchedScope(serviceClient)) cache.set(cacheKey, bundle);
+  const bundle = await resolve();
+  if (!bundle.memories?.length && memoryCacheSafe() && scope === handlerMemoScope(serviceClient)) cache.set(cacheKey, bundle);
   return bundle;
 }
 

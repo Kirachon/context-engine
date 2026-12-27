@@ -314,7 +314,9 @@ describe('safe local full rebuild publication', () => {
     expect(hits.map(hit => hit.path)).toContain('first.ts');
     fault.mockRestore();
     expect(await client.indexWorkspace({ force: true })).toMatchObject({ errors: [], indexed: 2 });
-    expect(client.getIndexStatus().isStale).toBe(false);
+    const rebuilt = client.getIndexStatus();
+    expect(rebuilt.isStale).toBe(!persisted);
+    if (!persisted) expect(rebuilt.freshnessCheckIncomplete).toBe(true);
   });
 
   it('does not classify a failed status scan as an observed deletion', async () => {

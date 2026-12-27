@@ -234,4 +234,143 @@ describe('contextPackStore', () => {
     expect(text).toContain('[REDACTED BY CONTEXT POLICY]');
     expect(text).not.toContain('super-secret-value-that-should-never-leak');
   });
+
+  it('evaluates saved items under negotiated roots and keeps valid packs readable', async () => {
+    const store = createWorkspace();
+    const pack = buildFixturePack('dddddddddddddddd');
+    await store.save(pack);
+    const uri = CONTEXT_PACK_RESOURCE_URI_PREFIX + pack.id;
+    const allowed = await readPolicyEnforcedContextPackResource(uri, {
+      workspaceRoot: workspacePath, allowedRoots: [path.join(workspacePath, 'src')],
+    }, id => store.get(id));
+    const allowedPack = JSON.parse(readResourceText(allowed));
+    expect(allowedPack.items[0]?.content).toBe(pack.items[0]?.content);
+    expect(allowedPack.query).toContain('NO VERIFIED ROOT PROVENANCE');
+    const whole = await readPolicyEnforcedContextPackResource(uri, {
+      workspaceRoot: workspacePath, allowedRoots: [workspacePath],
+    }, id => store.get(id));
+    expect(JSON.parse(readResourceText(whole))).toEqual(pack);
+    for (const roots of [[], [path.join(workspacePath, 'docs')]]) {
+      let err: unknown;
+      try {
+        await readPolicyEnforcedContextPackResource(uri, {
+          workspaceRoot: workspacePath, allowedRoots: roots,
+        }, id => store.get(id));
+      } catch (error) { err = error; }
+      expect(err).toBeInstanceOf(McpError);
+      expect((err as McpError).code).toBe(ErrorCode.InvalidRequest);
+      expect((err as McpError).data).toMatchObject({
+        receipts: expect.arrayContaining([expect.objectContaining({ reason: 'outside_client_root' })]),
+      });
+      expect(JSON.stringify((err as McpError).data)).not.toContain('src/auth/login.ts');
+    }
+  });
+
+  it('rechecks the latest root scope after an asynchronous pack load', async () => {
+    const store = createWorkspace();
+    const pack = buildFixturePack('eeeeeeeeeeeeeeee');
+    await store.save(pack);
+    let roots = [path.join(workspacePath, 'src')];
+    const read = readPolicyEnforcedContextPackResource(CONTEXT_PACK_RESOURCE_URI_PREFIX + pack.id, {
+      workspaceRoot: workspacePath,
+      get allowedRoots() { return roots; },
+    }, async id => {
+      const saved = await store.get(id);
+      roots = [];
+      return saved;
+    });
+    await expect(read).rejects.toThrow(/blocked by context policy/i);
+  });
+
+  it('redacts sensitive saved bytes and query even if the associated file is now safe', async () => {
+    const store = createWorkspace();
+    const pack = buildFixturePack('ffffffffffffffff');
+    const marker = 'sk-proj-' + 'a'.repeat(90);
+    const safeFile = path.join(workspacePath, 'src/auth/login.ts');
+    fs.mkdirSync(path.dirname(safeFile), { recursive: true });
+    fs.writeFileSync(safeFile, 'export const fictional = true;');
+    pack.query = marker;
+    pack.metadata.summary = marker;
+    pack.items[0]!.content = marker;
+    pack.items[0]!.selection_rationale = marker;
+    await store.save(pack);
+    const uri = CONTEXT_PACK_RESOURCE_URI_PREFIX + pack.id;
+    const context = { workspaceRoot: workspacePath, allowedRoots: [path.join(workspacePath, 'src')] };
+    const result = await readPolicyEnforcedContextPackResource(uri, context, id => store.get(id));
+    const text = readResourceText(result);
+    expect(text).not.toContain(marker);
+    expect(text).toContain('[REDACTED BY CONTEXT POLICY]');
+    expect((JSON.parse(text) as typeof pack).query).toBe('[REDACTED BY CONTEXT POLICY]');
+    await expect(readPolicyEnforcedContextPackResource(uri, { ...context, mode: 'strict' }, id => store.get(id)))
+      .rejects.toThrow(/blocked by context policy/i);
+    initializePlanManagementServices(workspacePath);
+    initializeContextPackStore(workspacePath);
+    const resources = await buildResourceList();
+    expect(resources.find(resource => resource.uri === uri)?.description).toBe('Saved context pack ' + pack.id + '.');
+    expect(JSON.stringify(resources)).not.toContain(marker);
+  });
+
+  it('rejects oversized stored pack text without echoing the stored contents', async () => {
+    const store = createWorkspace();
+    const pack = buildFixturePack('0101010101010101');
+    pack.items[0]!.content = 'fictional-oversize-'.repeat(2000);
+    await store.save(pack);
+    await expect(readPolicyEnforcedContextPackResource(
+      CONTEXT_PACK_RESOURCE_URI_PREFIX + pack.id, { workspaceRoot: workspacePath }, id => store.get(id),
+    )).rejects.toThrow('Saved context pack exceeds safe read limits or is malformed.');
+  });
+
+
+  it('never publishes unknown fields in stored pack, item, metadata or budget objects', async () => {
+    const store = createWorkspace();
+    const pack = buildFixturePack('0202020202020202');
+    const marker = 'sk-proj-' + 'a'.repeat(90);
+    // Simulate unrecognized fields in persisted JSON, rather than trusting a TS cast.
+    const tampered = {
+      ...pack,
+      unknownPackField: marker,
+      items: pack.items.map(item => ({ ...item, unknownItemField: marker })),
+      metadata: { ...pack.metadata, unknownMetadataField: marker },
+      token_budget: { ...pack.token_budget, unknownBudgetField: marker },
+    };
+    await store.save(tampered);
+    const result = await readPolicyEnforcedContextPackResource(
+      CONTEXT_PACK_RESOURCE_URI_PREFIX + pack.id, { workspaceRoot: workspacePath }, id => store.get(id),
+    );
+    expect(JSON.parse(readResourceText(result))).toEqual(pack);
+    expect(readResourceText(result)).not.toContain(marker);
+  });
+
+
+  it('hides unproven historical prose under narrower roots while keeping authorized file items', async () => {
+    const store = createWorkspace();
+    const pack = buildFixturePack('0303030303030303');
+    fs.mkdirSync(path.join(workspacePath, 'src'), { recursive: true });
+    const marker = 'fictional aggregate history material';
+    pack.query = marker;
+    pack.metadata.summary = marker;
+    pack.items[0]!.selection_rationale = marker;
+    pack.items.push({ id: 'ctxi_hint', kind: 'hint', rank: 1, content: marker, token_count: 8 });
+    await store.save(pack);
+    const uri = CONTEXT_PACK_RESOURCE_URI_PREFIX + pack.id;
+
+    const narrow = await readPolicyEnforcedContextPackResource(uri, {
+      workspaceRoot: workspacePath, allowedRoots: [path.join(workspacePath, 'src')],
+    }, id => store.get(id));
+    const text = readResourceText(narrow);
+    expect(text).not.toContain(marker);
+    const narrowedPack = JSON.parse(text);
+    expect(narrowedPack.items[0]?.content).toBe(pack.items[0]?.content);
+    expect(narrowedPack.items[1]?.content).toContain('NO VERIFIED ROOT PROVENANCE');
+    expect(narrowedPack.items[0]?.selection_rationale).toContain('NO VERIFIED ROOT PROVENANCE');
+    expect(narrowedPack.metadata.summary).toContain('NO VERIFIED ROOT PROVENANCE');
+
+    for (const allowedRoots of [undefined, [workspacePath]]) {
+      const normal = await readPolicyEnforcedContextPackResource(uri, {
+        workspaceRoot: workspacePath, allowedRoots,
+      }, id => store.get(id));
+      expect(JSON.parse(readResourceText(normal))).toEqual(pack);
+    }
+  });
+
 });

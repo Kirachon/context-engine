@@ -23,6 +23,9 @@ export type IndexStatusStructuredContent = {
     state: IndexStatus['status'];
     lastIndexed: string | null;
     fileCount: number;
+    fileCountKnown?: boolean;
+    freshnessCheckIncomplete?: boolean;
+    freshnessCheckUnavailable?: IndexStatus['freshnessCheckUnavailable'];
     isStale: boolean;
     lastError: string | null;
     /** R4 additive — omitted when healthy / unavailable. */
@@ -105,6 +108,9 @@ export function buildIndexStatusStructuredContent(status: IndexStatus): IndexSta
       state: status.status,
       lastIndexed: status.lastIndexed ?? null,
       fileCount: status.fileCount,
+      ...(status.fileCountKnown === false ? { fileCountKnown: false } : {}),
+      ...(status.freshnessCheckIncomplete ? { freshnessCheckIncomplete: true } : {}),
+      ...(status.freshnessCheckUnavailable ? { freshnessCheckUnavailable: status.freshnessCheckUnavailable } : {}),
       isStale: status.isStale,
       lastError: status.lastError ?? null,
       ...(status.staleCauses && status.staleCauses.length > 0
@@ -147,7 +153,7 @@ export function formatIndexStatusText(status: IndexStatus): string {
     `| **Workspace** | \`${status.workspace}\` |\n` +
     `| **Status** | ${statusEmoji} ${status.status} |\n` +
     `| **Last Indexed** | ${status.lastIndexed ?? 'never'} |\n` +
-    `| **File Count** | ${status.fileCount} |\n` +
+    `| **File Count** | ${status.fileCountKnown === false ? 'Unknown (no complete count saved)' : status.fileCount} |\n` +
     `| **Is Stale** | ${status.isStale ? 'Yes' : 'No'} |\n` +
     `| **Last Error** | ${formatTableCell(status.lastError)} |\n` +
     `| **Freshness** | ${freshnessEmoji} ${freshness.code} |\n` +

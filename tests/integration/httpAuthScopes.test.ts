@@ -3,7 +3,7 @@ import request from 'supertest';
 import { DEFAULT_NEGOTIATED_PROTOCOL_VERSION } from '@modelcontextprotocol/sdk/types.js';
 
 import { ContextEngineHttpServer, type HttpServerOptions } from '../../src/http/httpServer.js';
-import { HTTP_AUTH_SCOPES } from '../../src/http/authScopes.js';
+import { HTTP_AUTH_SCOPES, parseHttpAuthTokenRegistry } from '../../src/http/authScopes.js';
 
 type MockServiceClient = {
   getIndexStatus: ReturnType<typeof jest.fn>;
@@ -297,4 +297,70 @@ describe('HTTP auth scopes', () => {
 
     expect(authorizedDeleteResponse.status).toBe(204);
   });
+
+  it('authorizes every SDK-supported batch member before invoking any tool handler', async () => {
+    process.env[AUTH_ENV] = 'true';
+    const probe = jest.fn(async () => 'fictional scope probe');
+    const { app } = createApp(createMockServiceClient(), {
+      toolRegistryEntries: [{
+        tool: { name: 'fictional_scope_probe', inputSchema: { type: 'object', properties: {} } },
+        handler: probe,
+      }],
+    });
+    const readerSession = await initializeMcpSession(app, 'Bearer reader');
+    const writerSession = await initializeMcpSession(app, 'Bearer writer');
+    const call = { jsonrpc: '2.0', id: 101, method: 'tools/call',
+      params: { name: 'fictional_scope_probe', arguments: {} } };
+    const list = { jsonrpc: '2.0', id: 102, method: 'tools/list', params: {} };
+
+    const denied = await request(app).post('/mcp')
+      .set('accept', 'application/json, text/event-stream')
+      .set('authorization', 'Bearer reader').set('mcp-session-id', readerSession)
+      .send([list, call]);
+    expect(denied.status).toBe(403);
+    expect(probe).not.toHaveBeenCalled();
+
+    const otherScopeDenied = await request(app).post('/mcp')
+      .set('accept', 'application/json, text/event-stream')
+      .set('authorization', 'Bearer writer').set('mcp-session-id', writerSession)
+      .send([call, { jsonrpc: '2.0', id: 103, method: 'resources/read',
+        params: { uri: 'context-engine://tool-manifest' } }]);
+    expect(otherScopeDenied.status).toBe(403);
+    expect(probe).not.toHaveBeenCalled();
+
+    const allowed = await request(app).post('/mcp')
+      .set('accept', 'application/json, text/event-stream')
+      .set('authorization', 'Bearer writer').set('mcp-session-id', writerSession)
+      .send([list, call]);
+    expect(allowed.status).toBe(200);
+    expect(probe).toHaveBeenCalledTimes(1);
+  });
+
+  it('applies REST write scope to the same case-insensitive route and slash variants', async () => {
+    process.env[AUTH_ENV] = 'true';
+    const { app, serviceClient } = createApp();
+    for (const route of ['/api/v1/index', '/api/v1/INDEX/']) {
+      const denied = await request(app).post(route).set('authorization', 'Bearer reader').send({});
+      expect(denied.status).toBe(403);
+    }
+    expect(serviceClient.indexWorkspace).not.toHaveBeenCalled();
+    const allowed = await request(app).post('/api/v1/INDEX/')
+      .set('authorization', 'Bearer writer').send({});
+    expect(allowed.status).toBe(200);
+    expect(serviceClient.indexWorkspace).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not interpolate registry token keys or invalid values into configuration errors', () => {
+    const marker = 'fictional-token-test-marker';
+    const invalidScope = 'fictional-invalid-scope-test-marker';
+    for (const value of ['not-an-array', [invalidScope]]) {
+      let error = '';
+      try { parseHttpAuthTokenRegistry(JSON.stringify({ [marker]: value })); }
+      catch (caught) { error = String((caught as Error).message); }
+      expect(error).toContain(TOKENS_ENV);
+      expect(error).not.toContain(marker);
+      expect(error).not.toContain(invalidScope);
+    }
+  });
+
 });

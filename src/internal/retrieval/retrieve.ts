@@ -1098,6 +1098,19 @@ export async function retrieve(
           ? serviceClient.semanticSearch(q, k, semanticSearchOptions)
           : serviceClient.semanticSearch(q, k);
 
+      // A stale/unverified saved corpus cannot safely contribute graph,
+      // chunk, SQLite, or vector candidates. The service's bounded live
+      // search honors the latest accepted ignore rules and client roots.
+      if (serviceClient.canUseSavedRetrievalIndexes?.() === false) {
+        noteRetrievalStage(flow, 'live_source_fallback');
+        const results = await serviceClient.semanticSearch(query, settings.topK, {
+          ...semanticSearchOptions, bypassCache: true, signal: flow.signal,
+        });
+        assertRetrievalFlowActive(flow, 'live_source_fallback');
+        noteRetrievalStage(flow, 'complete');
+        return results;
+      }
+
       if (!isRetrievalPipelineEnabled()) {
         noteRetrievalStage(flow, 'legacy_semantic_path');
         noteRetrievalStage(flow, 'complete');

@@ -1127,7 +1127,9 @@ export async function internalPromptEnhancerDetailed(
       );
       throw new EnhancePromptError(
         'AUTH',
-        'AI enhancement requires authentication and valid provider configuration. Please ensure your OpenAI session is authenticated and configured.',
+        errorMessage.includes('Offline mode enforced (CONTEXT_ENGINE_OFFLINE_ONLY=1)')
+          ? 'AI enhancement is disabled while CONTEXT_ENGINE_OFFLINE_ONLY is enabled. Use local retrieval or explicit compact planning instead.'
+          : 'AI enhancement requires authentication and valid provider configuration. Please ensure your OpenAI session is authenticated and configured.',
         false
       );
     }

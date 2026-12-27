@@ -71,6 +71,10 @@ import {
 } from './indexStateStore.js';
 import { isMemorySuggestionPath, MEMORY_SUGGESTIONS_DIR, MemorySuggestionStore } from './memorySuggestionStore.js';
 import { filterDefaultMemories } from './memoryQuarantine.js';
+import {
+  APPROVED_MEMORY_DIR, APPROVED_MEMORY_PATHS, hasApprovedMemoryState, isApprovedMemoryStatePath,
+  readApprovedMemoryFile, appendApprovedMemoryFile, splitApprovedMemoryEntries, type ApprovedMemoryFile,
+} from './approvedMemoryFiles.js';
 import { resolveAIProviderId } from '../ai/providers/factory.js';
 import type { AIProvider, AIProviderId } from '../ai/providers/types.js';
 import { createRetrievalProvider } from '../retrieval/providers/factory.js';
@@ -165,8 +169,12 @@ export interface IndexStatus {
   indexedGenerationFingerprint?: string | null;
   /** Live corpus generation fingerprint computed at status time (additive). */
   currentGenerationFingerprint?: string | null;
-  /** A read failed while checking the current corpus against the saved index. */
+  /** No complete proof was available for the current corpus. */
   freshnessCheckIncomplete?: boolean;
+  /** Marker-only mode intentionally does not store per-file hashes. */
+  freshnessCheckUnavailable?: 'index_state_store_disabled';
+  /** A legacy/partial marker has no authoritative count. */
+  fileCountKnown?: boolean;
   /**
    * R6 — additive subsystem health. Legacy fields above are unchanged;
    * overall never collapses unknown/unavailable critical subsystems to
@@ -1026,7 +1034,6 @@ const PERSISTENT_CONTEXT_CACHE_MAX_ENTRIES = envInt('CE_PERSIST_CONTEXT_CACHE_MA
 const CONTEXT_IGNORE_FILES = ['.contextignore', '.augment-ignore'];
 
 /** Memory directory for persistent cross-session memories */
-const MEMORIES_DIR = '.memories';
 
 const nodeRequire = createRequire(import.meta.url);
 
@@ -1796,11 +1803,14 @@ export class ContextServiceClient {
   private persistentCacheLoaded = false;
   private persistentCacheWriteTimer: NodeJS.Timeout | null = null;
   private semanticSearchCacheGeneration = 0;
+  private handlerMemoRevision = 0;
   private semanticSearchInFlight: Map<string, SemanticSearchInFlightRequest> = new Map();
   private chunkSearchEngine: ChunkSearchEngine | null = null;
   private chunkSearchEngineLoadAttempted = false;
+  private chunkSearchVerifiedGeneration: string | null = null;
   private lexicalSqliteSearchEngine: LexicalSearchEngine | null = null;
   private lexicalSqliteSearchEngineLoadAttempted = false;
+  private lexicalSearchVerifiedGeneration: string | null = null;
   private readonly graphAccess: ServiceClientGraphAccess;
 
   /** Persistent context bundle cache (best-effort). */
@@ -1821,6 +1831,7 @@ export class ContextServiceClient {
 
   /** Flag to track if ignore patterns have been loaded */
   private ignorePatternsLoaded: boolean = false;
+  private lookupPolicyVerified: boolean | undefined;
 
   /**
    * Queue lanes for serializing searchAndAsk calls to prevent SDK concurrency issues.
@@ -1995,19 +2006,98 @@ export class ContextServiceClient {
     const normalizedScope = this.normalizePathScopeOptions(scope);
     const key = normalizedScope ? `scope=${serializeNormalizedPathScope(normalizedScope)}` : 'scope=unscoped';
     const policy = watchedScope(this);
-    return policy ? `${key}:watch=${policy}` : key;
+    const rootScope = this.rootsManager?.isEnforcementActive()
+      ? `:roots=${JSON.stringify(this.rootsManager.getAllowedRoots())}` : '';
+    return policy ? `${key}:watch=${policy}${rootScope}` : key + rootScope;
   }
 
   private pathMatchesScope(filePath: string, scope?: PathScopeOptions): boolean {
     return matchesNormalizedPathScope(filePath, this.normalizePathScopeOptions(scope));
   }
 
-  public filterSearchResultsByScope(results: SearchResult[], scope?: PathScopeOptions): SearchResult[] {
-    const normalizedScope = this.normalizePathScopeOptions(scope);
-    if (!normalizedScope) {
-      return results;
+  /** Confirm that the policy checked at request start has not been superseded.
+   * Do not return old results while an ignore-rule reconciliation is pending.
+   */
+  isLookupPolicyCurrent(): boolean {
+    if (this.lookupPolicyVerified === false) return false;
+    if (this.lookupPolicyVerified === undefined && !watchedPolicy(this)) return true;
+    try {
+      const policy = watchedPolicy(this);
+      if (policy) {
+        if (policy.readRules().ruleFingerprint !== policy.rules.ruleFingerprint) throw new Error('Policy changed');
+      } else {
+        const next = this.readIgnorePatterns(true);
+        if (next.length !== this.ignorePatterns.length ||
+            next.some((pattern, i) => pattern !== this.ignorePatterns[i])) throw new Error('Policy changed');
+      }
+      return true;
+    } catch {
+      this.lookupPolicyVerified = false;
+      this.invalidateCorpusResults();
+      return false;
     }
-    return filterEntriesByPathScope(results, normalizedScope);
+  }
+
+  /** A request started in one access generation must never publish an answer
+   * after a concurrent roots or ignore policy change, including A -> B -> A.
+   * No second corpus scan is required to enforce this access fence.
+   */
+  captureLookupAccessScope(): () => boolean {
+    const manager = this.rootsManager;
+    const roots = manager?.getAllowedRoots();
+    const enforced = manager?.isEnforcementActive();
+    const watch = watchedScope(this);
+    const patterns = this.lookupPolicyVerified === undefined ? undefined : this.ignorePatterns;
+    return () => manager === this.rootsManager && roots === manager?.getAllowedRoots() &&
+      enforced === manager?.isEnforcementActive() && !manager?.isRefreshPending?.() &&
+      watch === watchedScope(this) && (!patterns || patterns === this.ignorePatterns) &&
+      this.isLookupPolicyCurrent();
+  }
+
+  /** Disallow accelerated index results when the current source set has not
+   * been proven equal to the saved generation. Direct internal calls that
+   * have not requested status keep their existing caller-managed contract.
+   * Restricted roots use the scope-first live path, not a shared global index.
+   */
+  canUseSavedRetrievalIndexes(): boolean {
+    if (this.lookupPolicyVerified === false || this.rootsManager?.isEnforcementActive()) return false;
+    if (this.lookupPolicyVerified === undefined) return true;
+    const { currentGenerationFingerprint: current, indexedGenerationFingerprint: indexed } = this.indexStatus;
+    return this.indexStatus.status === 'idle' && !this.indexStatus.freshnessCheckIncomplete &&
+      Boolean(current && current === indexed);
+  }
+
+  private isLookupPathAllowed(filePath: string): boolean {
+    if (isApprovedMemoryStatePath(path.relative(this.workspacePath, path.resolve(this.workspacePath, filePath)))) return false;
+    if (this.rootsManager?.isRelativePathAllowed(filePath) === false) return false;
+    if (this.lookupPolicyVerified === undefined) return true;
+    if (!this.lookupPolicyVerified) return false;
+    try {
+      const fullPath = this.validateFilePath(filePath);
+      const relative = path.relative(this.workspacePath, fullPath);
+      if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return false;
+      const safe = resolveRealPathInsideWorkspace(this.workspacePath, fullPath);
+      if (!fs.statSync(safe).isFile()) return false;
+      const segments = relative.split(path.sep);
+      let current = '';
+      const rules = watchedPolicy(this)?.rules;
+      for (let i = 0; i < segments.length; i++) {
+        current = path.join(current, segments[i]);
+        const directory = i !== segments.length - 1;
+        if (directory && (segments[i].startsWith('.') || DEFAULT_EXCLUDED_DIRS.has(segments[i]))) return false;
+        if (this.shouldIgnorePath(current, directory, rules)) return false;
+      }
+      return this.shouldIndexFile(relative);
+    } catch {
+      return false;
+    }
+  }
+
+  public filterSearchResultsByScope<T extends SearchResult>(results: T[], scope?: PathScopeOptions): T[] {
+    const normalizedScope = this.normalizePathScopeOptions(scope);
+    if (!this.isLookupPolicyCurrent()) return [];
+    const allowed = results.filter(result => this.isLookupPathAllowed(result.path));
+    return normalizedScope ? filterEntriesByPathScope(allowed, normalizedScope) : allowed;
   }
 
   private filterPathsByScope(paths: string[], scope?: PathScopeOptions): string[] {
@@ -2267,6 +2357,7 @@ export class ContextServiceClient {
 
   setRootsManager(rootsManager: RootsManager | null): void {
     resetWatchedScope(this);
+    this.invalidateCorpusResults();
     this.rootsManager = rootsManager;
     clearSharedFallbackFileListCache(this.workspacePath);
     this.fallbackDiscoverFilesCache = null;
@@ -2353,26 +2444,8 @@ export class ContextServiceClient {
    * without relying on mtimes or lastIndexed age alone.
    */
   private refreshCorpusFreshness(): void {
-    if (this.indexStatus.status === 'indexing') {
-      return;
-    }
-
     const ageIsStale = this.computeAgeIsStale(this.indexStatus.lastIndexed);
     const store = this.getIndexStateStore();
-    if (!store) {
-      const staleCauses: IndexStaleCause[] = ageIsStale
-        ? (this.indexStatus.lastIndexed ? ['age'] : ['unindexed'])
-        : [];
-      this.indexStatus = {
-        ...this.indexStatus,
-        isStale: ageIsStale,
-        freshnessCheckIncomplete: undefined,
-        staleCauses: staleCauses.length > 0 ? staleCauses : undefined,
-        indexedGenerationFingerprint: this.indexStatus.indexedGenerationFingerprint ?? null,
-        currentGenerationFingerprint: this.indexStatus.currentGenerationFingerprint ?? null,
-      };
-      return;
-    }
 
     // A failed read cannot establish a new generation or any file deltas.
     // Keep the last known index, but never certify a partial scan as fresh.
@@ -2384,16 +2457,58 @@ export class ContextServiceClient {
         ...this.indexStatus,
         isStale: true,
         freshnessCheckIncomplete: true,
+        freshnessCheckUnavailable: undefined,
         currentGenerationFingerprint: null,
         staleCauses: ageIsStale ? (this.indexStatus.lastIndexed ? ['age'] : ['unindexed']) : undefined,
       };
     };
-    let indexedState: IndexStateFile;
-    let eligibleFiles: string[];
+
+    // Ignore controls are access policy, not a query-cache optimization.
+    // Check them even in marker-only and optional indexed retrieval modes.
     let localPatterns: string[] | undefined;
     try {
-      indexedState = this.indexStateForActiveProvider(store.loadWithMetadata());
-      localPatterns = this.pollLocalIgnorePatterns() ? this.readIgnorePatterns(true) : undefined;
+      const policy = watchedPolicy(this);
+      if (policy) {
+        if (policy.readRules().ruleFingerprint !== policy.rules.ruleFingerprint) {
+          throw new Error('Pending watcher rule reconciliation');
+        }
+      } else {
+        localPatterns = this.readIgnorePatterns(true);
+        this.checkLocalIgnorePatterns(localPatterns);
+        this.acceptIgnorePatterns(localPatterns);
+      }
+      this.lookupPolicyVerified = true;
+    } catch {
+      this.lookupPolicyVerified = false;
+      return markIncomplete();
+    }
+
+    if (this.indexStatus.status === 'indexing') return;
+
+    if (!store) {
+      // A marker timestamp is not proof of unchanged or complete data.
+      // Do not replay cached search results when the corpus cannot be checked.
+      this.invalidateCorpusResults();
+      this.indexStatus = {
+        ...this.indexStatus,
+        isStale: true,
+        freshnessCheckIncomplete: true,
+        freshnessCheckUnavailable: 'index_state_store_disabled',
+        staleCauses: ageIsStale ? (this.indexStatus.lastIndexed ? ['age'] : ['unindexed']) : undefined,
+        indexedGenerationFingerprint: null,
+        currentGenerationFingerprint: null,
+      };
+      return;
+    }
+
+    let indexedState: IndexStateFile;
+    let eligibleFiles: string[];
+    try {
+      const loaded = store.loadWithMetadata({ forUpdate: true });
+      if ((!loaded.revision && this.indexStatus.lastIndexed) || loaded.metadata.unsupported_schema_version !== undefined) {
+        return markIncomplete();
+      }
+      indexedState = this.indexStateForActiveProvider(loaded);
       eligibleFiles = this.discoverWorkspaceFilesSync(localPatterns);
     } catch {
       return markIncomplete();
@@ -2414,6 +2529,7 @@ export class ContextServiceClient {
         this.checkLocalIgnorePatterns(localPatterns);
         this.acceptIgnorePatterns(localPatterns);
       } catch {
+        this.lookupPolicyVerified = false;
         return markIncomplete();
       }
     }
@@ -2432,11 +2548,16 @@ export class ContextServiceClient {
     if (assessment.currentGenerationFingerprint === null ||
         assessment.currentGenerationFingerprint !== this.indexStatus.currentGenerationFingerprint) {
       this.invalidateCorpusResults();
+      this.clearChunkSearchEngineCache();
+      this.clearLexicalSqliteSearchEngineCache();
     }
     this.indexStatus = {
       ...this.indexStatus,
+      fileCount: Object.keys(indexedFiles).length,
+      fileCountKnown: true,
       isStale: assessment.isStale,
       freshnessCheckIncomplete: undefined,
+      freshnessCheckUnavailable: undefined,
       staleCauses: assessment.staleCauses.length > 0 ? assessment.staleCauses : undefined,
       indexedGenerationFingerprint: assessment.indexedGenerationFingerprint,
       currentGenerationFingerprint: assessment.currentGenerationFingerprint,
@@ -2725,6 +2846,18 @@ export class ContextServiceClient {
           if (resolvedLastIndexed !== this.indexStatus.lastIndexed) {
             nextStatus.lastIndexed = resolvedLastIndexed;
           }
+          if (!this.indexStatus.fileCount && !featureEnabled('index_state_store')) {
+            nextStatus.fileCountKnown = false;
+            try {
+              const marker = stats.size <= 64 * 1024
+                ? JSON.parse(fs.readFileSync(stateFilePath, 'utf8')) : null;
+              if (marker?.provider === this.retrievalProviderId && marker.version === 1 &&
+                  Number.isSafeInteger(marker.fileCount) && marker.fileCount >= 0) {
+                nextStatus.fileCount = marker.fileCount;
+                nextStatus.fileCountKnown = true;
+              }
+            } catch { /* legacy marker without a count */ }
+          }
         }
       }
     } catch {
@@ -2735,8 +2868,9 @@ export class ContextServiceClient {
       try {
         const store = new JsonIndexStateStore(this.workspacePath);
         const known = Object.keys(this.indexStateForActiveProvider(store.loadWithMetadata()).files).length;
-        if (known > 0) {
+        if (known > 0 && nextStatus.fileCountKnown !== true) {
           nextStatus.fileCount = known;
+          nextStatus.fileCountKnown = true;
         }
       } catch {
         // Best-effort only; ignore parse/read errors.
@@ -2866,6 +3000,7 @@ export class ContextServiceClient {
    * Check if a file should be indexed based on extension or name
    */
   private shouldIndexFile(filePath: string): boolean {
+    if (isApprovedMemoryStatePath(filePath)) return false;
     const fileName = path.basename(filePath);
 
     // Check if file matches by exact name first (Makefile, Dockerfile, etc.)
@@ -3197,6 +3332,7 @@ export class ContextServiceClient {
     } finally {
       this.chunkSearchEngine = null;
       this.chunkSearchEngineLoadAttempted = false;
+      this.chunkSearchVerifiedGeneration = null;
     }
   }
 
@@ -3208,6 +3344,7 @@ export class ContextServiceClient {
     } finally {
       this.lexicalSqliteSearchEngine = null;
       this.lexicalSqliteSearchEngineLoadAttempted = false;
+      this.lexicalSearchVerifiedGeneration = null;
     }
   }
 
@@ -3543,6 +3680,7 @@ export class ContextServiceClient {
   }
 
   private handleIncompatibleChunkIndex(details: ChunkIndexInvalidationNotice): void {
+    this.handlerMemoRevision += 1;
     this.invalidatePersistentContextCacheArtifacts();
 
     const statePath = this.getReadableStateFilePath();
@@ -3763,6 +3901,19 @@ export class ContextServiceClient {
     }
   }
 
+  /** Handler memo entries are valid only for a verified saved corpus.
+   * The caller owns the pre-lookup status scan; no second filesystem walk.
+   */
+  getHandlerMemoGeneration(): string | null {
+    const { currentGenerationFingerprint: current, indexedGenerationFingerprint: indexed } = this.indexStatus;
+    if (!this.canUseSavedRetrievalIndexes() || !featureEnabled('index_state_store') || !current || current !== indexed ||
+        this.indexStatus.status !== 'idle' || this.indexStatus.freshnessCheckIncomplete || this.indexStatus.isStale) {
+      return null;
+    }
+    return JSON.stringify([this.retrievalProviderId, current, this.semanticSearchCacheGeneration,
+      this.commitCacheEnabled ? this.currentCommitHash : null, this.handlerMemoRevision]);
+  }
+
   // Reuse the snapshot already checked by MCP. A handler memo outlives the
   // service's own caches, so never serve a decision passage across an edit.
   // Undefined leaves unrelated requests alone; null skips an unsafe memo.
@@ -3777,6 +3928,7 @@ export class ContextServiceClient {
   // answers for a verified local generation; a dirty, incomplete or not-yet-
   // observed workspace must not replay (or populate) the last good namespace.
   private getResultCacheFingerprint(query?: string): string | null {
+    if (!this.canUseSavedRetrievalIndexes()) return null;
     const checked = this.isLocalNativeRetrievalProvider() && featureEnabled('index_state_store');
     const { currentGenerationFingerprint: current, indexedGenerationFingerprint: indexed } = this.indexStatus;
     if (checked && (!current || current !== indexed || this.indexStatus.status !== 'idle')) return null;
@@ -3936,6 +4088,7 @@ export class ContextServiceClient {
       return;
     }
     resetWatchedScope(this);
+    this.handlerMemoRevision += 1;
     this.commitCacheEnabled = true;
     this.currentCommitHash = commitHash;
     console.error(`[ContextServiceClient] Commit cache enabled for ${commitHash.substring(0, 12)}`);
@@ -3949,6 +4102,7 @@ export class ContextServiceClient {
       console.error('[ContextServiceClient] Commit cache disabled');
     }
     resetWatchedScope(this);
+    this.handlerMemoRevision += 1;
     this.commitCacheEnabled = false;
     this.currentCommitHash = null;
   }
@@ -4107,18 +4261,19 @@ export class ContextServiceClient {
       ? path.relative(this.workspacePath, rawPath)
       : rawPath;
     const normalized = indexPathKey(relativePath).trim();
-    if (!normalized || normalized.startsWith('..') || path.isAbsolute(normalized)) {
+    if (!normalized || normalized.startsWith('..') || path.isAbsolute(normalized) || isApprovedMemoryStatePath(normalized)) {
       return null;
     }
     return normalized;
   }
 
-  private writeLocalNativeStateMarker(indexedAtIso: string, beforePublish?: () => void): void {
+  private writeLocalNativeStateMarker(indexedAtIso: string, beforePublish?: () => void, fileCount?: number): void {
     const stateFilePath = this.getStateFilePath();
     const payload = {
       version: 1,
       provider: this.retrievalProviderId,
       indexedAt: indexedAtIso,
+      ...(fileCount !== undefined ? { fileCount } : {}),
     };
     try {
       publishIndexFile(stateFilePath, JSON.stringify(payload), beforePublish);
@@ -4132,8 +4287,12 @@ export class ContextServiceClient {
     refreshRules = false, options?: WorkspaceIndexOptions
   ): Promise<IndexResult> {
     const startTime = Date.now();
+    const rootManager = this.rootsManager;
+    const allowedRoots = rootManager?.getAllowedRoots();
     const checkCancelled = () => {
       throwIfAborted(options?.signal);
+      if (rootManager !== this.rootsManager || allowedRoots !== rootManager?.getAllowedRoots() ||
+          rootManager?.isRefreshPending?.()) throw new Error('Workspace roots refresh is pending or changed; previous index preserved.');
       if (options?.isCancelled?.()) {
         const error = new Error('Workspace indexing was cancelled.');
         error.name = 'AbortError';
@@ -4233,7 +4392,7 @@ export class ContextServiceClient {
       } });
     } else {
       // Without a JSON state store, the marker is the primary artifact.
-      this.writeLocalNativeStateMarker(indexedAtIso, checkCancelled);
+      this.writeLocalNativeStateMarker(indexedAtIso, checkCancelled, filePaths.length - skipped);
     }
     // No await between the last validation, atomic state replace and the
     // in-process revision swap. Search continues on the prior rules until here.
@@ -4245,9 +4404,9 @@ export class ContextServiceClient {
       fileCount: store ? Object.keys(nextFiles).length : filePaths.length - skipped,
       status: 'idle',
       lastError: undefined,
-      writeStateMarker: (nextIndexedAtIso) => { if (store) this.writeLocalNativeStateMarker(nextIndexedAtIso); },
+      writeStateMarker: (nextIndexedAtIso) => { if (store) this.writeLocalNativeStateMarker(nextIndexedAtIso, undefined, Object.keys(nextFiles).length); },
       writeFingerprint: () => this.writeIndexFingerprintFile(crypto.randomUUID()),
-      updateIndexStatus: (partial) => this.updateIndexStatus(partial),
+      updateIndexStatus: (partial) => this.updateIndexStatus({ ...partial, fileCountKnown: true }),
       clearCache: () => this.clearCache(),
       refreshGraphStore: (graphOptions) => this.refreshGraphStore(graphOptions),
       graphIndexedFiles: store ? nextFiles : undefined,
@@ -4274,6 +4433,9 @@ export class ContextServiceClient {
     filePaths: string[], deletedPaths: string[] = []
   ): Promise<IndexResult> {
     const startTime = Date.now();
+    const rootManager = this.rootsManager;
+    const allowedRoots = rootManager?.getAllowedRoots();
+    if (rootManager?.isRefreshPending?.()) throw new Error('Workspace roots refresh is pending; previous index preserved.');
     const policy = watchedPolicy(this);
     const rules = policy?.rules;
     const scope = watchedScope(this);
@@ -4375,7 +4537,10 @@ export class ContextServiceClient {
     }
 
     const checkScope = () => {
-      if (scope !== watchedScope(this)) throw new Error('Watcher scope changed during update');
+      if (scope !== watchedScope(this) || rootManager !== this.rootsManager ||
+          allowedRoots !== rootManager?.getAllowedRoots() || rootManager?.isRefreshPending?.()) {
+        throw new Error('Workspace roots or watcher scope changed during update');
+      }
     };
     checkScope();
     if (store && prior && snapshot) {
@@ -4386,7 +4551,7 @@ export class ContextServiceClient {
         feature_flags_snapshot: this.getCurrentIndexStateFeatureFlagsSnapshot(),
         generation_fingerprint: computeIndexGenerationFingerprint(nextFiles),
         files: nextFiles,
-      }, { throwOnError: true, expectedRevision: snapshot.revision ?? null });
+      }, { throwOnError: true, expectedRevision: snapshot.revision ?? null, beforePublish: checkScope });
     } else {
       this.writeLocalNativeStateMarker(indexedAtIso, checkScope);
     }
@@ -4398,9 +4563,9 @@ export class ContextServiceClient {
       fileCount: store ? Object.keys(nextFiles).length : Math.max(this.indexStatus.fileCount, indexed),
       status: updated ? 'idle' : 'error',
       lastError: updated ? undefined : 'No indexable file changes provided',
-      writeStateMarker: (nextIndexedAtIso) => { if (store) this.writeLocalNativeStateMarker(nextIndexedAtIso); },
+      writeStateMarker: (nextIndexedAtIso) => { if (store) this.writeLocalNativeStateMarker(nextIndexedAtIso, undefined, Object.keys(nextFiles).length); },
       writeFingerprint: () => this.writeIndexFingerprintFile(crypto.randomUUID()),
-      updateIndexStatus: (partial) => this.updateIndexStatus(partial),
+      updateIndexStatus: (partial) => this.updateIndexStatus({ ...partial, fileCountKnown: !!store }),
       clearCache: () => this.clearCache(),
       refreshGraphStore: (graphOptions) => this.refreshGraphStore(graphOptions),
       graphIndexedFiles: store ? nextFiles : undefined,
@@ -4724,7 +4889,14 @@ export class ContextServiceClient {
    * Incrementally index a list of file paths (relative to workspace)
    */
   async indexFiles(filePaths: string[]): Promise<IndexResult> {
-    const write = () => this.retrievalProvider.indexFiles(this.filterPathsByClientRoots(filePaths));
+    const write = async () => {
+      const codePaths = filePaths.filter(file => !isApprovedMemoryStatePath(
+        path.relative(this.workspacePath, path.resolve(this.workspacePath, file))));
+      const omitted = filePaths.length - codePaths.length;
+      if (!codePaths.length && omitted) return { indexed: 0, skipped: omitted, errors: [], duration: 0 };
+      const result = await this.retrievalProvider.indexFiles(this.filterPathsByClientRoots(codePaths));
+      return omitted ? { ...result, skipped: result.skipped + omitted } : result;
+    };
     const policy = watchedPolicy(this);
     // The watcher policy has its own writer queue. Ordinary local updates
     // also need to wait for this client's previous batch to finish.
@@ -4849,7 +5021,7 @@ export class ContextServiceClient {
         this.ignoreGlobMatchers.clear();
       },
       clearGraphArtifacts: () => this.graphAccess.clearArtifacts(),
-      updateIndexStatus: (partial) => this.updateIndexStatus(partial),
+      updateIndexStatus: (partial) => this.updateIndexStatus({ ...partial, fileCountKnown: true }),
       logInfo: (message) => console.error(message),
       logError: (message, error) => console.error(message, error),
     });
@@ -4879,6 +5051,14 @@ export class ContextServiceClient {
     }
   ): Promise<SearchResult[]> {
     options?.signal?.throwIfAborted();
+    const accessCurrent = this.captureLookupAccessScope();
+    if (!accessCurrent()) return [];
+    if (!this.canUseSavedRetrievalIndexes()) {
+      const live = await this.keywordFallbackSearch(query, topK, {
+        ...options, bypassCache: true,
+      });
+      return accessCurrent() ? live : [];
+    }
     const metricsStart = Date.now();
     const debugSearch = process.env.CE_DEBUG_SEARCH === 'true';
     const bypassCache = options?.bypassCache ?? false;
@@ -4892,7 +5072,7 @@ export class ContextServiceClient {
     if (questionScope && !this.isOfflineMode()) {
       const local = await this.localKeywordSearch(query, topK, options).catch(() => []);
       options?.signal?.throwIfAborted();
-      if (local[0]?.decisionPassage && questionScope === this.getQuestionMemoScope(query)) return local;
+      if (local[0]?.decisionPassage && questionScope === this.getQuestionMemoScope(query)) return accessCurrent() ? local : [];
       this.setLastSearchDiagnostics(null);
     }
 
@@ -4931,7 +5111,7 @@ export class ContextServiceClient {
             )
           );
         }
-        return cached;
+        return this.filterSearchResultsByScope(cached, normalizedScope);
       }
     }
 
@@ -4954,7 +5134,7 @@ export class ContextServiceClient {
           Date.now() - metricsStart,
           { help: 'semanticSearch end-to-end duration in seconds (includes cache hits).' }
         );
-        return persistent;
+        return this.filterSearchResultsByScope(persistent, normalizedScope);
       }
     }
 
@@ -4981,7 +5161,7 @@ export class ContextServiceClient {
           Date.now() - metricsStart,
           { help: 'semanticSearch end-to-end duration in seconds (includes cache hits).' }
         );
-        return searchResults;
+        return accessCurrent() ? this.filterSearchResultsByScope(searchResults, normalizedScope) : [];
       }
 
       this.semanticSearchInFlight.delete(inFlightKey);
@@ -5005,7 +5185,7 @@ export class ContextServiceClient {
 
           if (
             sharedRequest.generation === this.semanticSearchCacheGeneration &&
-            watchScope === watchedScope(this) &&
+            watchScope === watchedScope(this) && accessCurrent() &&
             !bypassCache &&
             !providerOptions?.signal?.aborted
           ) {
@@ -5062,7 +5242,8 @@ export class ContextServiceClient {
     this.semanticSearchInFlight.set(inFlightKey, sharedRequest);
 
     try {
-      return await sharedRequest.promise;
+      const result = await sharedRequest.promise;
+      return accessCurrent() ? this.filterSearchResultsByScope(result, normalizedScope) : [];
     } finally {
       if (this.semanticSearchInFlight.get(inFlightKey) === sharedRequest) {
         this.semanticSearchInFlight.delete(inFlightKey);
@@ -5091,12 +5272,15 @@ export class ContextServiceClient {
       signal?: AbortSignal;
     }
   ): Promise<SearchResult[]> {
-    return this.keywordFallbackSearch(query, topK, {
+    const accessCurrent = this.captureLookupAccessScope();
+    if (!accessCurrent()) return [];
+    const results = await this.keywordFallbackSearch(query, topK, {
       bypassCache: options?.bypassCache,
       includePaths: options?.includePaths,
       excludePaths: options?.excludePaths,
       signal: options?.signal,
     });
+    return accessCurrent() ? results : [];
   }
 
   /**
@@ -6370,7 +6554,9 @@ export class ContextServiceClient {
       liveSymbolFiles?: string[];
     }
   ): Promise<SearchResult[]> {
-    const bypassCache = options?.bypassCache === true;
+    if (!this.isLookupPolicyCurrent()) return [];
+    const liveOnly = !this.canUseSavedRetrievalIndexes();
+    const bypassCache = options?.bypassCache === true || liveOnly;
     const normalizedScope = this.normalizePathScopeOptions(options);
     const watchScope = watchedScope(this);
     const baseKey = this.getKeywordFallbackSearchCacheKey(query, topK, normalizedScope);
@@ -6380,7 +6566,7 @@ export class ContextServiceClient {
       const cached = this.getCachedKeywordFallbackSearch(cacheKey);
       if (cached) {
         this.cacheHits++;
-        return cached;
+        return this.filterSearchResultsByScope(cached, normalizedScope);
       }
 
       const inFlightRequest = this.keywordFallbackSearchInFlight.get(cacheKey);
@@ -6391,7 +6577,7 @@ export class ContextServiceClient {
       ) {
         inFlightRequest.shouldCache = inFlightRequest.shouldCache || !bypassCache;
         this.cacheHits++;
-        return inFlightRequest.promise;
+        return this.filterSearchResultsByScope(await inFlightRequest.promise, normalizedScope);
       }
     }
 
@@ -6433,7 +6619,7 @@ export class ContextServiceClient {
       || identifierLikeToken;
     const opsEvidenceIntent = /\b(benchmark|report|receipt|metrics?|snapshot|artifact|baseline|json)\b/i.test(cleanedQuery);
     const pureCodeIntent = codeIntent && !opsEvidenceIntent;
-    const shouldBlendChunkSearch = identifierLikeToken && this.isChunkAwareExactSearchEnabled();
+    const shouldBlendChunkSearch = !liveOnly && identifierLikeToken && this.isChunkAwareExactSearchEnabled();
     const rerankKeywordFallbackResults = (results: SearchResult[]): SearchResult[] => {
       if (results.length <= 1) {
         return results;
@@ -6488,8 +6674,10 @@ export class ContextServiceClient {
       if (!chunkSearchEngine) {
         return [];
       }
+      const generation = this.indexStatus.currentGenerationFingerprint;
+      const verifyChunk = generation != null && generation !== this.chunkSearchVerifiedGeneration;
       const chunkResults = await chunkSearchEngine.search(rawQuery, topK, {
-        bypassCache,
+        bypassCache: bypassCache || verifyChunk,
         workspacePath: this.workspacePath,
         includeArtifacts,
         includeDocs,
@@ -6500,13 +6688,24 @@ export class ContextServiceClient {
         opsEvidenceIntent,
         normalizedQuery,
       });
+      if (generation && generation === this.indexStatus.currentGenerationFingerprint &&
+          chunkSearchEngine === this.chunkSearchEngine) this.chunkSearchVerifiedGeneration = generation;
       return filterIndexedHits(chunkResults);
     };
 
-    if (!options?.liveSymbolFiles && this.isLexicalSqliteSearchEnabled()) {
+    if (!liveOnly && !options?.liveSymbolFiles && this.isLexicalSqliteSearchEnabled()) {
       const lexicalSearchEngine = this.getLexicalSqliteSearchEngine();
       if (lexicalSearchEngine) {
         try {
+          const generation = this.indexStatus.currentGenerationFingerprint;
+          // A shared initialized helper may predate a peer's index publication.
+          // Reconcile once per observed generation before trusting it.
+          if (generation && generation !== this.lexicalSearchVerifiedGeneration &&
+              typeof lexicalSearchEngine.refresh === 'function') {
+            await lexicalSearchEngine.refresh();
+            if (generation === this.indexStatus.currentGenerationFingerprint &&
+                lexicalSearchEngine === this.lexicalSqliteSearchEngine) this.lexicalSearchVerifiedGeneration = generation;
+          }
           const indexStatePath = path.join(this.workspacePath, '.context-engine-index-state.json');
           const sqliteIndexPath = path.join(this.workspacePath, '.context-engine-lexical-index.sqlite');
           const lexicalResults = await lexicalSearchEngine.search(rawQuery, topK, {
@@ -6561,7 +6760,7 @@ export class ContextServiceClient {
       }
     }
 
-    if (!options?.liveSymbolFiles && !triedChunkSearch && retainedIndexedHits.length === 0 && this.isChunkAwareExactSearchEnabled()) {
+    if (!liveOnly && !options?.liveSymbolFiles && !triedChunkSearch && retainedIndexedHits.length === 0 && this.isChunkAwareExactSearchEnabled()) {
       try {
         const scopedChunkResults = await runChunkSearch();
         if (scopedChunkResults.length > 0) {
@@ -6590,7 +6789,7 @@ export class ContextServiceClient {
       ? parseFreshnessQuestion(rawQuery) ?? (this.questionPassages ? parseQuestion(rawQuery) : undefined)
       : undefined;
     const computeKeywordFallbackSearch = async (): Promise<SearchResult[]> => {
-      const allFiles = options?.liveSymbolFiles ?? await this.getCachedFallbackFiles(options);
+      const allFiles = options?.liveSymbolFiles?.filter(file => this.isLookupPathAllowed(file)) ?? await this.getCachedFallbackFiles({ ...options, bypassCache });
       const scopedFiles = this.filterPathsByScope(allFiles, normalizedScope);
       let files = scopedFiles;
       if (retainedIndexedHits.length) {
@@ -6822,9 +7021,10 @@ export class ContextServiceClient {
           if (retainedIndexedHits.length) return retainedIndexedHits;
           throw error;
         }
-        const rankedResults = retainedIndexedHits.length
-          ? [...retainedIndexedHits, ...fileResults].slice(0, topK)
-          : fileResults;
+        const rankedResults = this.filterSearchResultsByScope(
+          retainedIndexedHits.length ? [...retainedIndexedHits, ...fileResults].slice(0, topK) : fileResults,
+          normalizedScope,
+        );
         if (
           sharedRequest.generation === this.keywordFallbackSearchCacheGeneration &&
           watchScope === watchedScope(this) &&
@@ -7098,6 +7298,46 @@ export class ContextServiceClient {
     return result.trim();
   }
 
+  /** Keep approved memory state out of both source and context-bundle caches. */
+  hasApprovedMemoryState(): boolean {
+    return hasApprovedMemoryState(this.workspacePath);
+  }
+
+  private assertApprovedMemoryAccess(relativePath: string): void {
+    if (!APPROVED_MEMORY_PATHS.includes(relativePath) || this.rootsManager?.isRefreshPending?.() ||
+        this.rootsManager?.isRelativePathAllowed(relativePath) === false || !this.isLookupPolicyCurrent()) {
+      throw new Error('Approved memory category unavailable under the current workspace policy.');
+    }
+    // The explicit memory lane bypasses only the built-in hidden/own-state
+    // discovery exclusion, never an actual ignore rule. Legacy matching is
+    // additionally required where that is the active discovery policy.
+    const policy = watchedPolicy(this);
+    const rules = policy?.readRules() ?? compileIgnoreRules({ workspacePath: this.workspacePath }, 'strict');
+    const legacy = policy ? undefined : this.readIgnorePatterns(true);
+    if (rules.matchesIgnoreRule(APPROVED_MEMORY_DIR, 'directory') || rules.matchesIgnoreRule(relativePath, 'file') ||
+        (legacy && (this.shouldIgnorePath(APPROVED_MEMORY_DIR, true, undefined, legacy) ||
+          this.shouldIgnorePath(relativePath, false, undefined, legacy)))) {
+      throw new Error('Approved memory category unavailable under the current workspace policy.');
+    }
+  }
+
+  readApprovedMemoryFile(relativePath: string, options: { strict?: boolean } = {}): ApprovedMemoryFile | undefined {
+    try {
+      this.assertApprovedMemoryAccess(relativePath);
+      const data = readApprovedMemoryFile(this.workspacePath, relativePath);
+      this.assertApprovedMemoryAccess(relativePath);
+      return data;
+    } catch {
+      if (options.strict) throw new Error('Approved memory category unavailable under the current workspace policy or file safety limits.');
+      return undefined;
+    }
+  }
+
+  appendApprovedMemoryFile(relativePath: string, header: string, entry: string): void {
+    this.assertApprovedMemoryAccess(relativePath);
+    appendApprovedMemoryFile(this.workspacePath, relativePath, header, entry);
+  }
+
   private parseMetadataListField(rawValue?: string): string[] | undefined {
     if (!rawValue) return undefined;
     const entries = rawValue
@@ -7117,9 +7357,13 @@ export class ContextServiceClient {
       if (headingMatch) {
         title = headingMatch[1].trim();
       }
-      const metadataMatch = /^-\s+\[meta\]\s+([a-z_]+)\s*:\s*(.+)$/.exec(line.trim());
+      const metadataMatch = /^-\s+\[meta\]\s+([a-z_]+)\s*:\s*(.+)$/iu.exec(line.trim());
       if (metadataMatch) {
-        metadata.set(metadataMatch[1], metadataMatch[2].trim());
+        const key = metadataMatch[1].toLowerCase();
+        const value = metadataMatch[2].trim();
+        if (key === 'priority') {
+          if (metadata.get(key) !== 'archive') metadata.set(key, value.toLowerCase());
+        } else metadata.set(key, value);
       }
     }
 
@@ -7183,36 +7427,39 @@ export class ContextServiceClient {
 
   /**
    * Retrieve relevant memories from .memories/ directory
-   * Memories are searched semantically alongside code context
+   * Approved memories are matched locally, independently of the source index.
    */
-  private async getRelevantMemories(
+  private getRelevantMemories(
     query: string,
     maxMemories: number = 5,
     options: { includeArchive?: boolean } = {}
-  ): Promise<MemoryRetrievalResult> {
-    const memoriesPath = path.join(this.workspacePath, MEMORIES_DIR);
-
-    // Check if memories directory exists
-    if (!fs.existsSync(memoriesPath)) {
-      return { selected: [], candidateCount: 0, startupPackCount: 0 };
-    }
-
+  ): MemoryRetrievalResult {
+    if (!this.hasApprovedMemoryState()) return { selected: [], candidateCount: 0, startupPackCount: 0 };
     const memories: MemoryEntry[] = [];
-
-    // Search for memories in the indexed content
     try {
-      const searchResults = await this.semanticSearch(query, maxMemories * 3);
-
-      // Filter to only memory files
-      const memoryResults = searchResults.filter(r =>
-        r.path.startsWith(MEMORIES_DIR + '/') || r.path.startsWith(MEMORIES_DIR + '\\')
-      );
-
-      // Extract metadata and build memory entries
-      for (const result of memoryResults) {
-        const memory = this.parseMemoryEntry(result);
-        memory.rankScore = this.calculateMemoryRankScore(memory);
-        memories.push(memory);
+      // Use literal exact matches and normalized overlapping terms, not a
+      // provider or source-index query. Never select a nonmatching entry solely
+      // because of its priority, and do not rank metadata dates as query terms.
+      const normalize = (value: string) => value.toLowerCase().normalize('NFKC');
+      const terms = (value: string) => new Set(normalize(value).match(/[\p{L}\p{N}_]+/gu)?.filter(
+        term => term.length >= 3 && !['the','and','for','what','where','when','how','are','was','with','from','this','that','memory','memories','test','context'].includes(term)
+      ) ?? []);
+      const queryTerms = terms(query);
+      const queryText = normalize(query).trim();
+      for (const relativePath of APPROVED_MEMORY_PATHS) {
+        const data = this.readApprovedMemoryFile(relativePath);
+        if (!data) continue;
+        for (const content of splitApprovedMemoryEntries(data.content)) {
+          const memory = this.parseMemoryEntry({ path: relativePath, content });
+          const searchText = normalize([memory.title, ...memory.tags ?? [], content.replace(/^\s*-\s+\[meta\].*$/gmu, '')].filter(Boolean).join(' '));
+          const foundTerms = terms(searchText);
+          const overlap = [...queryTerms].filter(term => foundTerms.has(term)).length;
+          const exact = queryText.length >= 3 && searchText.includes(queryText);
+          if (!exact && !overlap) continue;
+          memory.relevanceScore = exact ? 1 : Math.min(0.95, 0.35 + 0.6 * overlap / Math.max(1, queryTerms.size));
+          memory.rankScore = this.calculateMemoryRankScore(memory);
+          memories.push(memory);
+        }
       }
 
       // Hard-exclude archive-priority memories from default selection (non-destructive:
@@ -7251,7 +7498,7 @@ export class ContextServiceClient {
         startupPackCount: startupPack.length,
       };
     } catch (error) {
-      console.error('[getRelevantMemories] Error searching memories:', error);
+      console.error('[getRelevantMemories] Approved memory retrieval unavailable.');
     }
 
     return { selected: [], candidateCount: 0, startupPackCount: 0 };
@@ -7306,6 +7553,10 @@ export class ContextServiceClient {
     optionsOrMaxFiles?: ContextOptions | number
   ): Promise<ContextBundle> {
     const startTime = Date.now();
+    const accessCurrent = this.captureLookupAccessScope();
+    // Context can include memory, related-file names and summary text as
+    // well as search hits. Refuse before accessing those on an unverified policy.
+    if (!accessCurrent()) throw new Error('Lookup access is unavailable; retry after workspace rules are verified.');
 
     // Parse options
     const options: ContextOptions = typeof optionsOrMaxFiles === 'number'
@@ -7355,15 +7606,16 @@ export class ContextServiceClient {
     const indexFingerprint = this.getResultCacheFingerprint(query);
     const connectorSignals = await this.connectorRegistry.collectSignals(this.workspacePath);
     const connectorFingerprint = buildConnectorFingerprint(connectorSignals);
-    const stillCurrent = () => generation === this.semanticSearchCacheGeneration && watchScope === watchedScope(this);
-    const persistentCacheKey = indexFingerprint && stillCurrent()
-      ? `${indexFingerprint}:${connectorFingerprint}:${commitPrefix}context:${query}:${JSON.stringify(normalizedCacheOptions)}`
+    const stillCurrent = () => generation === this.semanticSearchCacheGeneration && watchScope === watchedScope(this) && accessCurrent();
+    const memoryCacheSafe = () => !includeDraftMemories && (!includeMemories || !this.hasApprovedMemoryState());
+    const persistentCacheKey = indexFingerprint && stillCurrent() && memoryCacheSafe()
+      ? `${indexFingerprint}:${connectorFingerprint}:${commitPrefix}context-approved-v2:${query}:${JSON.stringify(normalizedCacheOptions)}`
       : null;
 
     if (!bypassCache) {
       if (persistentCacheKey) {
         const persistent = this.getPersistentContextBundle(persistentCacheKey);
-        if (persistent) {
+        if (persistent && !persistent.memories?.length && memoryCacheSafe() && accessCurrent()) {
           incCounter(
             'context_engine_get_context_for_prompt_total',
             { cache: 'persistent' },
@@ -7394,11 +7646,11 @@ export class ContextServiceClient {
             .catch(() => semanticSearch(query, maxFiles * 3))
         : semanticSearch(query, maxFiles * 3)
     );
-    const explicitLookup = featureEnabled('retrieval_declaration_routing_v1')
+    const explicitLookup = this.canUseSavedRetrievalIndexes() && featureEnabled('retrieval_declaration_routing_v1')
       ? resolveLookupIntent(query)
       : { intent: 'discovery' as const };
     const searchPlanPromise = (async (): Promise<{ results: SearchResult[]; routingDiagnostics?: ContextRoutingDiagnostics }> => {
-      if (!featureEnabled('retrieval_declaration_routing_v1')) {
+      if (!this.canUseSavedRetrievalIndexes() || !featureEnabled('retrieval_declaration_routing_v1')) {
         return { results: await runDefaultSearch() };
       }
 
@@ -7484,21 +7736,10 @@ export class ContextServiceClient {
       }
     })();
 
-    // Perform search and memory retrieval in parallel
-    const [{ results: searchResults, routingDiagnostics }, memoryRetrieval] = await Promise.all([
-      searchPlanPromise,
-      includeMemories
-        ? this.getRelevantMemories(query, 5)
-        : Promise.resolve({ selected: [], candidateCount: 0, startupPackCount: 0 }),
-    ]);
-    const draftMemoryRetrieval =
-      includeDraftMemories && draftSessionId
-        ? this.getRelevantDraftMemories(draftSessionId, 3)
-        : { selected: [], candidateCount: 0, startupPackCount: 0 };
-    const memories = [...memoryRetrieval.selected, ...draftMemoryRetrieval.selected];
+    const { results: searchResults, routingDiagnostics } = await searchPlanPromise;
 
     // Filter by minimum relevance
-    const relevantResults = searchResults.filter(
+    const relevantResults = this.filterSearchResultsByScope(searchResults, normalizedScope).filter(
       r => (r.relevanceScore || 0) >= minRelevance
     );
 
@@ -7594,7 +7835,7 @@ export class ContextServiceClient {
       // Wait for related files (I/O-bound operation)
       const relatedFiles = await relatedFilesPromise;
       const scopedRelatedFiles = relatedFiles
-        ? this.filterPathsByScope(relatedFiles, normalizedScope)
+        ? this.filterPathsByScope(relatedFiles, normalizedScope).filter(file => this.isLookupPathAllowed(file))
         : relatedFiles;
 
       return {
@@ -7649,6 +7890,34 @@ export class ContextServiceClient {
       }
     }
 
+    const externalGrounding = await fetchExternalGrounding(externalSources);
+    if (!accessCurrent()) throw new Error('Lookup policy changed; retry after the source rules are verified.');
+
+    const memoryRetrieval = includeMemories ? this.getRelevantMemories(query, 5)
+      : { selected: [], candidateCount: 0, startupPackCount: 0 };
+    const draftMemoryRetrieval = includeDraftMemories && draftSessionId
+      ? this.getRelevantDraftMemories(draftSessionId, 3)
+      : { selected: [], candidateCount: 0, startupPackCount: 0 };
+    // Keep the new dedicated lane within the existing estimated context token
+    // budget; reserve at most a quarter for memories when code is also present.
+    const memoryBudget = files.length ? Math.floor(tokenBudget / 4) : tokenBudget;
+    const memories: MemoryEntry[] = [];
+    let memoryTokens = 0;
+    for (const memory of [...memoryRetrieval.selected, ...draftMemoryRetrieval.selected]) {
+      const cost = this.estimateTokens(JSON.stringify(memory));
+      if (memoryTokens + cost > memoryBudget) { truncated = true; truncationReasons.add('token_budget'); continue; }
+      memories.push(memory);
+      memoryTokens += cost;
+    }
+    while (files.length && totalTokens + memoryTokens > tokenBudget) {
+      totalTokens -= files.pop()!.tokenCount;
+      truncated = true;
+      truncationReasons.add('token_budget');
+    }
+    totalTokens += memoryTokens;
+    const includedStartupMemories = memories.filter(memory => memory.startupPack).length;
+    const includedDraftMemories = memories.filter(memory => draftMemoryRetrieval.selected.includes(memory)).length;
+
     // Generate intelligent hints
     const hints = this.generateContextHints(query, files, searchResults.length);
 
@@ -7656,11 +7925,11 @@ export class ContextServiceClient {
     if (memories.length > 0) {
       const categories = [...new Set(memories.map(m => m.category))];
       hints.push(`Memories: ${memories.length} relevant entries from ${categories.join(', ')}`);
-      if (memoryRetrieval.startupPackCount > 0) {
-        hints.push(`Startup memory pack: ${memoryRetrieval.startupPackCount} high-priority entries`);
+      if (includedStartupMemories > 0) {
+        hints.push(`Startup memory pack: ${includedStartupMemories} high-priority entries`);
       }
-      if (draftMemoryRetrieval.selected.length > 0) {
-        hints.push(`Draft memories: ${draftMemoryRetrieval.selected.length} session-scoped suggestion(s) from ${draftSessionId}`);
+      if (includedDraftMemories > 0) {
+        hints.push(`Draft memories: ${includedDraftMemories} session-scoped suggestion(s) from ${draftSessionId}`);
       }
     }
 
@@ -7675,7 +7944,7 @@ export class ContextServiceClient {
 
     const searchTimeMs = Date.now() - startTime;
 
-    const externalGrounding = await fetchExternalGrounding(externalSources);
+    if (!accessCurrent()) throw new Error('Lookup policy changed; retry after the source rules are verified.');
 
     const bundle: ContextBundle = {
       summary,
@@ -7708,8 +7977,8 @@ export class ContextServiceClient {
         searchTimeMs,
         memoriesIncluded: memories.length,
         memoryCandidates: memoryRetrieval.candidateCount,
-        memoriesStartupPackIncluded: memoryRetrieval.startupPackCount,
-        draftMemoriesIncluded: draftMemoryRetrieval.selected.length,
+        memoriesStartupPackIncluded: includedStartupMemories,
+        draftMemoriesIncluded: includedDraftMemories,
         draftMemoryCandidates: draftMemoryRetrieval.candidateCount,
         ...(externalSources?.length
           ? {
@@ -7726,7 +7995,7 @@ export class ContextServiceClient {
       },
     };
 
-    if (!bypassCache && persistentCacheKey && stillCurrent()) {
+    if (!bypassCache && persistentCacheKey && stillCurrent() && memoryCacheSafe() && !bundle.memories?.length) {
       this.setPersistentContextBundle(persistentCacheKey, bundle);
     }
     incCounter(

@@ -14,6 +14,7 @@ This page is the entry point for the active documentation set. Start here when y
 docs/
 ├─ README.md                              # this map
 ├─ MCP_CLIENT_SETUP.md                    # client-specific setup how-to
+├─ SESSION_HANDOFF.md                      # explicit saved-plan/session recovery
 ├─ WINDOWS_DEPLOYMENT_GUIDE.md            # end-to-end Windows setup
 ├─ WINDOWS_SERVER_MANAGEMENT.md           # Windows operations and maintenance
 ├─ MEMORY_OPERATIONS_RUNBOOK.md           # memory governance and cleanup runbook
@@ -41,6 +42,7 @@ docs/
 
 ### How-tos
 - [MCP_CLIENT_SETUP.md](MCP_CLIENT_SETUP.md)
+- [SESSION_HANDOFF.md](SESSION_HANDOFF.md)
 - [WINDOWS_DEPLOYMENT_GUIDE.md](WINDOWS_DEPLOYMENT_GUIDE.md)
 - [WINDOWS_SERVER_MANAGEMENT.md](WINDOWS_SERVER_MANAGEMENT.md)
 

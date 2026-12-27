@@ -784,13 +784,15 @@ export async function handleReviewMemorySuggestions(
         const payload = toPromotionPayload(reviewedDraft);
         assertPromotionPayloadSafeForPersistence(payload);
         const persistResult = await persistMemoryEntry(payload, serviceClient);
-        const promotionState = persistResult.indexed ? 'promoted' : 'promoted_pending_index';
+        // Legacy index_status field represents ready-to-retrieve promotion; the
+        // approved memory lane needs no source-code indexing.
+        const promotionState = persistResult.contextAvailable ? 'promoted' : 'promoted_pending_index';
         const promoted = store.promoteDraftOnce({
           sessionId,
           draftId: reviewedDraft.draft_id,
           idempotencyKey: `review_memory_suggestions:${reviewedDraft.session_id}:${reviewedDraft.draft_id}:${reviewedDraft.promotion_payload_hash}`,
           nextState: promotionState,
-          indexStatus: persistResult.indexed ? 'completed' : 'pending',
+          indexStatus: persistResult.contextAvailable ? 'completed' : 'pending',
           updatedAt: new Date().toISOString(),
           promote: () => persistResult,
         });

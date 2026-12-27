@@ -1,128 +1,141 @@
-# MCP Client Setup Guide
+# MCP client setup
 
-This guide shows how to connect Context Engine MCP to common clients:
-- Codex CLI
-- Claude Code
-- Antigravity
-- Claude Desktop
-- Cursor
+Context Engine's compiled server speaks MCP over stdio. This guide covers the connection, not the client's own model setup or credentials. Supported configuration fields vary by client release; check the linked client documentation if your installed version differs.
 
-## Prerequisites
+## 1. Prepare two separate paths
 
-1. Build the server first:
+Follow the [source quick start](../README.md). You need:
 
-```bash
-npm install
-npm run build
+- **Server**: the absolute path to the installed Context Engine `dist/index.js`.
+- **Workspace**: the absolute path to the project you intend to index.
+
+For example, on Windows: `D:\GitProjects\context-engine\dist\index.js` and `D:\GitProjects\your-project`.
+
+The server chooses a workspace at startup: an explicit `--workspace` first, otherwise the process's working directory or its nearest Git root. It does not infer the editor's current file. For a first connection, use both absolute paths and check the actual workspace before indexing. Reuse an auto-detecting client entry across projects only when the client launches a fresh process in the intended repo.
+
+## 2. Start with local retrieval
+
+For a cross-client or local-model workflow, use these server environment settings:
+
+```text
+CONTEXT_ENGINE_OFFLINE_ONLY=1
+CE_AUTO_INDEX_ON_STARTUP=false
+CE_PERF_PROFILE=default
 ```
 
-2. Identify the server entrypoint path:
-- Server entrypoint: `/absolute/path/to/context-engine/dist/index.js`
+They block provider-backed calls and automatic background indexing. Use `index_workspace` explicitly after confirming the workspace. They do not control what the MCP client sends to its model; avoid optional transformer asset downloads and external URL grounding in a local-only workflow. Review inherited feature and telemetry settings. Use OS/network controls if you need a hard egress boundary.
 
-Windows example path:
-- `D:\GitProjects\context-engine\dist\index.js`
-
-## Shared Server Command
-
-For repo-aware startup, most clients can use this one-time registration command:
-
-```bash
-node /absolute/path/to/context-engine/dist/index.js
-```
-
-Transport is `stdio` (not HTTP).
-
-Context Engine resolves the workspace at startup like this:
-- explicit `--workspace` override
-- current working directory
-- nearest parent git root when launched from a nested repo folder
-- current working directory with a warning when no git root is found
-
-Use `--workspace /path/to/your/project` only when your client launches MCP servers from the wrong folder or you want to force a different workspace.
-
-## First-Time Setup vs Daily Use
-
-1. First-time setup:
-   Register the MCP server once in the MCP client.
-2. Daily use:
-   Open a repo and let the server resolve the workspace automatically.
-3. Override when needed:
-   Add `--workspace` for unusual layouts, monorepos, or clients that do not launch from the repo you expect.
-
-## First-Run Indexing
-
-Startup and indexing are now separate states:
-- the server can come up first
-- if the workspace is missing an index or the index is stale, background indexing starts automatically
-- the first query may still be slower until indexing finishes
-
-Operator override:
-- disable startup auto-index with `CE_AUTO_INDEX_ON_STARTUP=false`
-- run `index_workspace` manually if you prefer explicit control
-
-## About the CLI Wrapper
-
-The `context-engine-mcp` wrapper is just a small starter that launches the same server for you.
-
-Use the wrapper when you want a shorter command or an easier install path.
-Use `node /absolute/path/to/context-engine/dist/index.js` directly when your client already supports a custom command and you want the simplest setup.
-
-The wrapper does not add new features, change search results, or replace the server itself. It is only for convenience.
+Plain local indexing/search and file retrieval need no Codex account inside Context Engine. Deep AI planning, prompt enhancement, and AI-backed review/execution may use the separate Codex CLI provider; they are not automatically routed to a local model selected in the client. See [provider privacy](providers/privacy-boundary.md).
 
 ## Codex CLI
 
-Add server once:
+If Codex is your selected MCP client, register from a terminal (replace both paths):
 
 ```bash
-codex mcp add context-engine -- node /absolute/path/to/context-engine/dist/index.js
+codex mcp add context-engine -- node "/absolute/path/to/context-engine/dist/index.js" --workspace "/absolute/path/to/your-project"
 ```
 
-Windows:
+Or add the following to the client's TOML configuration, commonly `~/.codex/config.toml`:
 
-```powershell
-codex mcp add context-engine -- node "D:\GitProjects\context-engine\dist\index.js"
+```toml
+[mcp_servers.context-engine]
+command = "node"
+args = ["/absolute/path/to/context-engine/dist/index.js", "--workspace", "/absolute/path/to/your-project"]
+
+[mcp_servers.context-engine.env]
+CONTEXT_ENGINE_OFFLINE_ONLY = "1"
+CE_AUTO_INDEX_ON_STARTUP = "false"
+CE_PERF_PROFILE = "default"
 ```
 
-Verify:
+On Windows, escape backslashes in TOML or use forward slashes in the path. Use the CLI's own account and permission options as appropriate. These server env settings prohibit the internal provider path, not the Codex client's own model usage.
 
-```bash
-codex mcp list
+Verify with the client's `codex mcp list` and tool list, then follow the workspace check below.
+
+## OpenCode and a local model (such as Qwen)
+
+OpenCode can launch the local Context Engine process while the OpenCode client uses its separately configured model. The model/runtime must support tool invocation in the client; a text-only model without tool calling is not enough for automated MCP use. Context Engine does not install or configure Qwen, nor does it treat a local Qwen endpoint as its internal AI provider.
+
+### OpenCode V2
+
+Add or merge this into your project's `opencode.json` (or `opencode.jsonc`):
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "context-engine": {
+        "type": "local",
+        "command": [
+          "node",
+          "/absolute/path/to/context-engine/dist/index.js",
+          "--workspace",
+          "/absolute/path/to/your-project"
+        ],
+        "environment": {
+          "CONTEXT_ENGINE_OFFLINE_ONLY": "1",
+          "CE_AUTO_INDEX_ON_STARTUP": "false",
+          "CE_PERF_PROFILE": "default"
+        }
+      }
+    }
+  }
+}
 ```
+
+### OpenCode V1
+
+The equivalent V1 configuration places the name directly under `mcp`:
+
+```json
+{
+  "mcp": {
+    "context-engine": {
+      "type": "local",
+      "command": [
+        "node",
+        "/absolute/path/to/context-engine/dist/index.js",
+        "--workspace",
+        "/absolute/path/to/your-project"
+      ],
+      "enabled": true,
+      "environment": {
+        "CONTEXT_ENGINE_OFFLINE_ONLY": "1",
+        "CE_AUTO_INDEX_ON_STARTUP": "false",
+          "CE_PERF_PROFILE": "default"
+      }
+    }
+  }
+}
+```
+
+V2 documents compatibility with supported V1 settings. Use the configuration shape for your installed version. Keep existing settings when adding the MCP entry. On Windows, escape backslashes in JSON (e.g. `D:\\GitProjects\\context-engine\\dist\\index.js`).
+
+See the official [OpenCode MCP documentation](https://opencode.ai/docs/mcp-servers/), [Config](https://opencode.ai/docs/config/) and [V1 migration guide](https://opencode.ai/docs/migrate-v1/). Check `opencode mcp list` and use the client's tool view to confirm the new server. These are client-format examples, not a claim that any particular OpenCode release or Qwen model was tested in this checkout.
+
+Use the local tools first. For continued work after a client compaction or restart, follow [Session handoff](SESSION_HANDOFF.md).
 
 ## Claude Code
 
-Add server once:
+Register an absolute server and workspace:
 
 ```bash
-claude mcp add context-engine -- node /absolute/path/to/context-engine/dist/index.js
+claude mcp add context-engine -- node "/absolute/path/to/context-engine/dist/index.js" --workspace "/absolute/path/to/your-project"
 ```
 
-Windows:
+Configure the offline/manual-index environment in the client's MCP configuration if needed. Check `claude mcp list` and your release's `claude mcp --help` for exact registration/environment options.
 
-```powershell
-claude mcp add context-engine -- node "D:\GitProjects\context-engine\dist\index.js"
-```
+## Claude Desktop, Cursor and Antigravity
 
-Verify:
+These clients use configuration files with a local MCP-server entry. Consult the client settings for the correct configuration location and installed-version schema. Common locations include:
 
-```bash
-claude mcp list
-```
+| Client | Common config location |
+| --- | --- |
+| Claude Desktop | macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`; Windows: `%APPDATA%\Claude\claude_desktop_config.json` |
+| Cursor | User-level `~/.cursor/mcp.json` or project configuration |
+| Antigravity | Use its MCP settings editor to locate and configure the file |
 
-If your installed Claude Code version uses slightly different subcommand syntax, check:
-
-```bash
-claude mcp --help
-```
-
-## Antigravity
-
-Config file locations:
-- macOS: `~/Library/Application Support/Antigravity/config.json`
-- Windows: `%APPDATA%\Antigravity\config.json`
-- Linux: `~/.config/antigravity/config.json`
-
-Config example:
+Example for a client that accepts the `mcpServers` object:
 
 ```json
 {
@@ -130,72 +143,37 @@ Config example:
     "context-engine": {
       "command": "node",
       "args": [
-        "/absolute/path/to/context-engine/dist/index.js"
-      ]
+        "/absolute/path/to/context-engine/dist/index.js",
+        "--workspace",
+        "/absolute/path/to/your-project"
+      ],
+      "env": {
+        "CONTEXT_ENGINE_OFFLINE_ONLY": "1",
+        "CE_AUTO_INDEX_ON_STARTUP": "false",
+          "CE_PERF_PROFILE": "default"
+      }
     }
   }
 }
 ```
 
-## Claude Desktop
+Merge only the server entry into the existing config; do not overwrite other servers. Older examples in `examples/mcp-clients` may contain particular sample paths; replace them rather than copying another user's filesystem paths.
 
-Config file locations:
-- macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`
-- Windows: `%APPDATA%\Claude\claude_desktop_config.json`
+## 3. Verify any client
 
-Config example:
+1. Restart or reconnect the client after editing its configuration.
+2. Confirm the server initialized and the client can list its tools.
+3. Run `index_status({})`. Check the reported workspace before calling a mutating tool. A wrong workspace requires reconfiguration/restart, not a search or reindex.
+4. Read index state and freshness diagnostics. If the index is missing, stale or unverified, follow the status guidance (including checked index-state configuration if applicable) and run `index_workspace({})` when appropriate. Wait for indexing to complete.
+5. Run e.g. `semantic_search({"query":"where is authentication handled?","top_k":5})`, then verify a returned file is relevant. Seeing a tool listed is not proof of retrieval quality.
+6. Use `tool_manifest({})` for the available tool inventory and schemas. Observe the returned freshness, provenance, fallback and error information.
 
-```json
-{
-  "mcpServers": {
-    "context-engine": {
-      "command": "node",
-      "args": [
-        "/absolute/path/to/context-engine/dist/index.js"
-      ]
-    }
-  }
-}
-```
+The `context-engine-mcp` command is a convenience launcher for an installed compiled package. An absolute `node /path/to/dist/index.js` command works directly. Neither command has to run from the Context Engine installation directory; the workspace is independent from the location of the compiled server. Use `--help` for supported flags and `--version` for the installed build version. Unknown arguments and invalid ports are rejected before starting; `--workspace=<path>` and `--port=<port>` are also accepted.
 
-## Cursor
+## Common failures
 
-Config file locations:
-- macOS/Linux: `~/.cursor/mcp.json`
-- Windows: `%USERPROFILE%\.cursor\mcp.json`
-
-Config example:
-
-```json
-{
-  "mcpServers": {
-    "context-engine": {
-      "command": "node",
-      "args": [
-        "/absolute/path/to/context-engine/dist/index.js"
-      ]
-    }
-  }
-}
-```
-
-## When To Keep `--workspace`
-
-Keep the explicit workspace override if:
-- your MCP client launches from a fixed home directory instead of the repo
-- you want to point one client entry at a specific repo on purpose
-- you are working inside a monorepo and want a narrower subtree
-
-Example:
-
-```powershell
-codex mcp add context-engine -- node "D:\GitProjects\context-engine\dist\index.js" --workspace "D:\GitProjects\your-project"
-```
-
-## Verify Any Client
-
-After setup and restart:
-1. Confirm `context-engine` appears in your MCP client.
-2. Confirm tool list is visible.
-3. Run one quick prompt, for example: "use `semantic_search` to find authentication logic".
-4. If startup says indexing is running, wait for it to finish or trigger `index_workspace` manually.
+- **Server not found:** check that Node is available to the client, the absolute entrypoint exists, and the built files came from the intended installation.
+- **Wrong repo:** use explicit `--workspace` and restart the client. Re-run `index_status` to verify the new scope.
+- **Empty or stale search:** inspect actual freshness and error guidance. Update the index only for the authorized workspace.
+- **AI operation disallowed in offline mode:** use local tools/compact planning, rather than logging in or changing provider settings unintentionally.
+- **After compaction:** reload your explicitly saved plan and progress; never assume previous edits or tests were captured automatically.

@@ -110,7 +110,12 @@ function normalizeContractOutput(value: unknown, tmpDir: string): unknown {
       }
       normalized[key] = normalizeContractOutput(innerValue, tmpDir);
       if (key === 'file_path' && typeof normalized[key] === 'string') {
-        normalized[key] = (normalized[key] as string).replaceAll('\\', '/');
+        normalized[key] = (normalized[key] as string).replaceAll('\\', '/')
+          .replace(/--rev-[0-9a-f-]{36}\.plan\.json$/i, '--rev-<revision-id>.plan.json');
+      }
+      if (key === 'run_id' && typeof normalized[key] === 'string') {
+        expect(normalized[key]).toMatch(/^[0-9a-f-]{36}$/i);
+        normalized[key] = '<run-id>';
       }
     }
     return normalized;
@@ -184,6 +189,11 @@ describe('plan management contract snapshots', () => {
     const failStep = parse(await handleFailStep({ plan_id: planV1.id, step_number: 2, error: 'intentional failure', skip: true }));
 
     const viewProgress = parse(await handleViewProgress({ plan_id: planV1.id }));
+    expect(saveV1.file_path).not.toBe(saveV2.file_path);
+    expect(requestApproval.run_id).toBe(startStep.run_id);
+    expect(completeStep.run_id).toBe(startStep.run_id);
+    expect(failStep.run_id).toBe(startStep.run_id);
+    expect(viewProgress.run_id).toBe(startStep.run_id);
     const viewHistory = parse(await handleViewHistory({ plan_id: planV1.id, limit: 5, include_plans: false }));
     const compareVersions = parse(await handleComparePlanVersions({ plan_id: planV1.id, from_version: 1, to_version: 2 }));
     const rollbackPlan = parse(await handleRollbackPlan({ plan_id: planV1.id, target_version: 1, reason: 'validate rollback contract' }));

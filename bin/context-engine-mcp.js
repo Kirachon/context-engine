@@ -1,29 +1,16 @@
 #!/usr/bin/env node
 /**
- * CLI wrapper for context-engine-mcp server
- * Uses tsx to handle ESM resolution for the built ESM entry point
+ * Launch the compiled ESM server in the current process. Module resolution is
+ * relative to this installed package, while the workspace remains the caller's
+ * cwd (or the explicit --workspace). No child process or TypeScript loader is
+ * needed for a distribution build.
  */
+import { existsSync } from 'node:fs';
 
-import { spawn } from 'child_process';
-import { fileURLToPath } from 'url';
-import { dirname, join } from 'path';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
-
-// Path to the main entry point
-const mainScript = join(__dirname, '..', 'dist', 'index.js');
-
-// Spawn node with tsx loader
-const child = spawn(
-  process.execPath,
-  ['--import', 'tsx', mainScript, ...process.argv.slice(2)],
-  {
-    stdio: 'inherit',
-    cwd: process.cwd(),
-  }
-);
-
-child.on('exit', (code) => {
-  process.exit(code ?? 0);
-});
+const mainScript = new URL('../dist/index.js', import.meta.url);
+if (!existsSync(mainScript)) {
+  console.error('Context Engine build not found. In a source checkout, run npm install and npm run build first.');
+  process.exitCode = 1;
+} else {
+  await import(mainScript.href);
+}

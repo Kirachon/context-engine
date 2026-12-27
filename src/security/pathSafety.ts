@@ -123,7 +123,7 @@ export function assessPathSafety(
       };
     }
 
-    if (allowedRoots && allowedRoots.length > 0 && !isPathInsideAllowedRoots(resolvedPath, allowedRoots)) {
+    if (allowedRoots !== undefined && !isPathInsideAllowedRoots(resolvedPath, allowedRoots)) {
       return {
         safe: false,
         reason: 'outside_client_root',
@@ -155,7 +155,7 @@ export function assessPathSafety(
 
   try {
     const safeResolvedPath = resolveRealPathInsideWorkspace(workspaceRoot, resolvedPath, fieldName);
-    if (allowedRoots && allowedRoots.length > 0 && !isPathInsideAllowedRoots(safeResolvedPath, allowedRoots)) {
+    if (allowedRoots !== undefined && !isPathInsideAllowedRoots(safeResolvedPath, allowedRoots)) {
       return {
         safe: false,
         reason: 'outside_client_root',

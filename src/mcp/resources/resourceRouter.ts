@@ -135,7 +135,8 @@ export async function buildResourceList(): Promise<Resource[]> {
           uri: buildContextPackResourceUri(pack.id),
           name: `context-pack:${pack.id}`,
           title: getDefaultDiscoverabilityTitle('context-pack'),
-          description: `Saved context pack ${pack.id} for query "${pack.query}".`,
+          // Discovery metadata must not reveal a saved user query.
+          description: `Saved context pack ${pack.id}.`,
           mimeType: 'application/json',
         })
       );

@@ -9,6 +9,8 @@ import { normalizeToolResult } from '../src/mcp/utils/resultBuilder.js';
 
 const tsxCli = path.join(process.cwd(), 'node_modules', 'tsx', 'dist', 'cli.mjs');
 const entrypoint = path.join(process.cwd(), 'src', 'index.ts');
+const compiledLauncher = path.join(process.cwd(), 'bin', 'context-engine-mcp.js');
+const packageVersion = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8')).version as string;
 
 interface RunningServer {
   child: ReturnType<typeof spawn>;
@@ -224,14 +226,19 @@ async function startServer(cwd: string, args: string[] = []): Promise<RunningSer
   };
 }
 
-async function startStdioServer(cwd: string): Promise<RunningStdioServer> {
+async function startStdioServer(
+  cwd: string,
+  launchArgs = [tsxCli, entrypoint],
+  overrides: NodeJS.ProcessEnv = {}
+): Promise<RunningStdioServer> {
   const stderrRef = { value: '' };
   const stdoutRef = { value: '' };
-  const child = spawn(process.execPath, [tsxCli, entrypoint], {
+  const child = spawn(process.execPath, launchArgs, {
     cwd,
     env: {
       ...process.env,
       CE_AUTO_INDEX_ON_STARTUP: 'false',
+      ...overrides,
     },
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
@@ -351,6 +358,95 @@ describe('repo-aware launcher startup smoke', () => {
     expect(result.stderr).toContain('CE_PERF_PROFILE');
     expect(result.stderr).toContain('CE_FEATURE_KILL_SWITCHES');
     expect(result.stderr).not.toContain('args = ["/absolute/path/to/dist/index.js", "--workspace", "/path/to/your/project"]');
+  });
+
+  it.each([
+    { args: ['--versoin'], message: 'Unknown argument' },
+    { args: ['--port', '3333trash'], message: 'Invalid port number' },
+    { args: ['--port=3.5'], message: 'Invalid port number' },
+    { args: ['--port', '65536'], message: 'Invalid port number' },
+    { args: ['--workspace='], message: '--workspace requires a path argument' },
+    { args: ['--help', '--typo'], message: 'Unknown argument' },
+    { args: ['--unexpected=fictional-secret'], message: 'Unknown argument' },
+  ])('rejects invalid launcher arguments before startup: $args', ({ args, message }) => {
+    const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ctx-launcher-invalid-'));
+    seedRepo(repoRoot);
+    try {
+      const result = spawnSync(process.execPath, [compiledLauncher, ...args], {
+        cwd: repoRoot,
+        env: { ...process.env, CONTEXT_ENGINE_OFFLINE_ONLY: '1', CE_AUTO_INDEX_ON_STARTUP: 'false' },
+        encoding: 'utf-8',
+        windowsHide: true,
+        timeout: 10000,
+      });
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(message);
+      expect(result.stderr).not.toContain('Starting MCP server');
+      expect(result.stderr).not.toContain('fictional-secret');
+      expect(result.stdout).toBe('');
+    } finally {
+      removeTempTree(repoRoot);
+    }
+  });
+
+  it('reports the actual build version from an unrelated working directory without starting', () => {
+    const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ctx-launcher-version-'));
+    try {
+      const result = spawnSync(process.execPath, [compiledLauncher, '--version'], {
+        cwd: repoRoot,
+        encoding: 'utf-8',
+        windowsHide: true,
+        timeout: 10000,
+      });
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(0);
+      expect(result.stdout.trim()).toBe(packageVersion);
+      expect(result.stderr).not.toContain('Starting MCP server');
+    } finally {
+      removeTempTree(repoRoot);
+    }
+  });
+
+  it('starts the compiled wrapper over stdio from another directory with an explicit workspace', async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ctx-launcher-wrapper-'));
+    const repoRoot = path.join(tempRoot, 'workspace with spaces');
+    const clientCwd = path.join(tempRoot, 'external client cwd');
+    fs.mkdirSync(clientCwd, { recursive: true });
+    seedRepo(repoRoot);
+    let server: RunningStdioServer | undefined;
+    try {
+      server = await startStdioServer(
+        clientCwd, [compiledLauncher, `--workspace=${repoRoot}`, '--port=3333'],
+        { CONTEXT_ENGINE_OFFLINE_ONLY: '1' }
+      );
+      expect(server.stderr).toContain(`Workspace: ${path.resolve(repoRoot)}`);
+      expect(server.stderr).toContain('Workspace source: explicit');
+      server.sendMessage({
+        jsonrpc: '2.0', id: 1, method: 'initialize',
+        params: {
+          protocolVersion: '2025-11-25',
+          capabilities: {},
+          clientInfo: { name: 'wrapper-smoke', version: '1.0.0' },
+        },
+      });
+      const initialized = await server.nextMessage(message => message.id === 1);
+      expect((initialized.result as { protocolVersion?: string })?.protocolVersion).toBe('2025-11-25');
+      server.sendMessage({ jsonrpc: '2.0', method: 'notifications/initialized' });
+      server.sendMessage({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+      const listed = await server.nextMessage(message => message.id === 2);
+      expect((listed.result as { tools?: Array<{ name: string }> }).tools?.map(t => t.name)).toContain('index_status');
+      const exited = new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('Wrapper did not close on client disconnect')), 5000);
+        server!.child.once('exit', () => { clearTimeout(timer); resolve(); });
+      });
+      server.child.stdin?.end();
+      await exited;
+      expect(server.child.exitCode).toBe(0);
+    } finally {
+      await server?.stop();
+      removeTempTree(tempRoot);
+    }
   });
 
   it('starts cleanly from the repo root without requiring --workspace', async () => {

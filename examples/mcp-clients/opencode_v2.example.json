@@ -1,0 +1,20 @@
+{
+  "mcp": {
+    "servers": {
+      "context-engine": {
+        "type": "local",
+        "command": [
+          "node",
+          "/absolute/path/to/context-engine/dist/index.js",
+          "--workspace",
+          "/absolute/path/to/your-project"
+        ],
+        "environment": {
+          "CONTEXT_ENGINE_OFFLINE_ONLY": "1",
+          "CE_AUTO_INDEX_ON_STARTUP": "false",
+          "CE_PERF_PROFILE": "default"
+        }
+      }
+    }
+  }
+}

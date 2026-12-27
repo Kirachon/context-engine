@@ -33,6 +33,9 @@ export const indexStatusOutputSchema: JsonSchema = {
         state: { type: 'string', enum: ['idle', 'indexing', 'error'] },
         lastIndexed: { type: ['string', 'null'] },
         fileCount: { type: 'integer' },
+        fileCountKnown: { type: 'boolean' },
+        freshnessCheckIncomplete: { type: 'boolean' },
+        freshnessCheckUnavailable: { type: 'string', enum: ['index_state_store_disabled'] },
         isStale: { type: 'boolean' },
         lastError: { type: ['string', 'null'] },
         staleCauses: {

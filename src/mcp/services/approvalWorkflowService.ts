@@ -5,6 +5,7 @@
  * Handles approval, rejection, and modification request workflows.
  */
 
+import { randomUUID } from 'node:crypto';
 import {
   EnhancedPlanOutput,
   EnhancedPlanStep,
@@ -19,7 +20,7 @@ import {
 // ============================================================================
 
 function generateApprovalId(): string {
-  return `approval_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+  return `approval_${randomUUID()}`;
 }
 
 // ============================================================================
@@ -29,6 +30,20 @@ function generateApprovalId(): string {
 export class ApprovalWorkflowService {
   private pendingApprovals: Map<string, ApprovalRequest> = new Map();
   private approvalHistory: ApprovalRequest[] = [];
+
+  /** Only used with a validated persisted runtime linked to one plan revision. */
+  restoreRequests(requests: ApprovalRequest[]): void {
+    this.pendingApprovals.clear();
+    this.approvalHistory = [];
+    for (const request of JSON.parse(JSON.stringify(requests)) as ApprovalRequest[]) {
+      if (request.status === 'pending') this.pendingApprovals.set(request.id, request);
+      else this.approvalHistory.push(request);
+    }
+  }
+
+  exportRequests(): ApprovalRequest[] {
+    return [...this.pendingApprovals.values(), ...this.approvalHistory];
+  }
 
   // ============================================================================
   // Approval Request Creation

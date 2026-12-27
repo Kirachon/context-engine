@@ -48,6 +48,17 @@ export function evaluateIndexFreshness(status: IndexStatus): IndexFreshnessInfo 
     };
   }
 
+  if (status.freshnessCheckUnavailable === 'index_state_store_disabled') {
+    return {
+      code: 'stale',
+      severity: 'warning',
+      summary: 'The saved marker records an indexing run, not a verified current corpus.',
+      guidance: [
+        'Enable CE_INDEX_STATE_STORE=true and run index_workspace to verify file content and generation.',
+      ],
+    };
+  }
+
   if (status.isStale && status.freshnessCheckIncomplete) {
     return {
       code: 'stale',
@@ -87,7 +98,9 @@ export function evaluateIndexFreshness(status: IndexStatus): IndexFreshnessInfo 
 export function evaluateStartupAutoIndex(status: IndexStatus): StartupAutoIndexDecision {
   const freshness = evaluateIndexFreshness(status);
   return {
-    shouldAutoIndex: freshness.code === 'unindexed' || freshness.code === 'stale',
+    shouldAutoIndex: freshness.code === 'unindexed' ||
+      (freshness.code === 'stale' &&
+        (status.freshnessCheckUnavailable !== 'index_state_store_disabled' || !!status.staleCauses?.includes('age'))),
     freshness,
   };
 }
@@ -99,6 +112,10 @@ export function getIndexFreshnessWarning(
   const { prefix = '', subject = 'Results' } = options;
   const reasons: string[] = [];
   const freshness = evaluateIndexFreshness(status);
+
+  if (freshness.code === 'stale' && status.freshnessCheckUnavailable === 'index_state_store_disabled') {
+    return `${prefix}Index freshness warning: marker-only mode cannot verify the current corpus. ${subject} may be incomplete. Enable CE_INDEX_STATE_STORE=true and run index_workspace.`;
+  }
 
   if (freshness.code === 'stale' && status.freshnessCheckIncomplete) {
     return `${prefix}Index freshness warning: the check did not finish. ${subject} may be incomplete or outdated. Check file access and run index_status again.`;

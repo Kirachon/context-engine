@@ -19,6 +19,7 @@
  */
 
 import { ContextEngineMCPServer } from './mcp/server.js';
+import { MCP_SERVER_VERSION } from './mcp/tools/manifest.js';
 import { ContextEngineHttpServer } from './http/index.js';
 import { envBool } from './config/env.js';
 import { FEATURE_FLAGS, validateFlagCombinations } from './config/features.js';
@@ -33,10 +34,12 @@ import { fileURLToPath } from 'url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const packageJsonPath = path.resolve(__dirname, '../package.json');
-let VERSION = '1.8.0'; // Fallback version
+let VERSION: string = MCP_SERVER_VERSION; // Match the exported MCP manifest if package metadata is unavailable.
 try {
   const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, 'utf-8'));
-  VERSION = packageJson.version || VERSION;
+  if (typeof packageJson.version === 'string' && packageJson.version.trim()) {
+    VERSION = packageJson.version;
+  }
 } catch (error) {
   console.error('[context-engine] Warning: Could not read package.json, using default version');
 }
@@ -48,6 +51,8 @@ async function main() {
   let workspacePath = process.cwd();
   let explicitWorkspacePath: string | undefined;
   let cliParseError: string | undefined;
+  let showHelp = false;
+  let showVersion = false;
   let shouldIndex = false;
   let enableWatcher = false;
   let enableHttp = false;
@@ -59,14 +64,15 @@ async function main() {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
 
-    if (arg === '--workspace' || arg === '-w') {
-      const nextArg = args[i + 1];
+    if (arg === '--workspace' || arg === '-w' || arg.startsWith('--workspace=')) {
+      const inline = arg.startsWith('--workspace=');
+      const nextArg = inline ? arg.slice('--workspace='.length) : args[i + 1];
       if (!nextArg || nextArg.startsWith('-')) {
         cliParseError = 'Error: --workspace requires a path argument';
         break;
       }
       explicitWorkspacePath = nextArg;
-      i++;
+      if (!inline) i++;
     } else if (arg === '--index' || arg === '-i') {
       shouldIndex = true;
     } else if (arg === '--watch' || arg === '-W') {
@@ -76,15 +82,35 @@ async function main() {
     } else if (arg === '--http-only') {
       enableHttp = true;
       httpOnly = true;
-    } else if (arg === '--port' || arg === '-p') {
-      httpPort = parseInt(args[i + 1], 10);
-      if (isNaN(httpPort) || httpPort < 1 || httpPort > 65535) {
-        console.error('Error: Invalid port number');
-        process.exit(1);
+    } else if (arg === '--port' || arg === '-p' || arg.startsWith('--port=')) {
+      const inline = arg.startsWith('--port=');
+      const rawPort = inline ? arg.slice('--port='.length) : args[i + 1];
+      httpPort = Number(rawPort);
+      if (rawPort === undefined || !/^\d+$/u.test(rawPort) ||
+          !Number.isSafeInteger(httpPort) || httpPort < 1 || httpPort > 65535) {
+        cliParseError = 'Error: Invalid port number (expected an integer from 1 to 65535)';
+        break;
       }
-      i++;
+      if (!inline) i++;
     } else if (arg === '--help' || arg === '-h') {
-      console.error(`
+      showHelp = true;
+    } else if (arg === '--version' || arg === '-v' || arg === '-V') {
+      showVersion = true;
+    } else {
+      // Do not echo unknown option values or positional input into client logs.
+      const argumentLabel = arg.startsWith('-') ? arg.split('=', 1)[0] : '<positional argument>';
+      cliParseError = `Error: Unknown argument ${JSON.stringify(argumentLabel)}. Use --help for supported options.`;
+      break;
+    }
+  }
+
+  if (cliParseError) {
+    console.error(cliParseError);
+    process.exit(1);
+  }
+
+  if (showHelp) {
+    console.error(`
 Context Engine MCP Server
 
 Usage: context-engine-mcp [options]
@@ -97,6 +123,9 @@ Options:
   --http-only              Enable HTTP server only (no stdio)
   --port, -p <port>        HTTP server port (default: 3333)
   --help, -h               Show this help message
+  --version, -v, -V        Show the package version
+
+  Long workspace and port options also accept --workspace=<path> and --port=<port>.
 
 Environment Variables:
   CE_RETRIEVAL_PROVIDER    Retrieval provider preference: local_native (default)
@@ -105,6 +134,7 @@ Environment Variables:
   CE_PERF_PROFILE          Feature preset defaults: default | fast | quality (default: default)
   CE_FEATURE_KILL_SWITCHES Comma-separated FeatureFlags keys to force-disable after env/profile resolution
   CE_AUTO_INDEX_ON_STARTUP Automatically background-index missing or stale workspaces on startup (default: true)
+  CONTEXT_ENGINE_OFFLINE_ONLY Block provider-backed calls and background indexing; index manually
 
 Examples:
   # Start stdio server with current directory
@@ -123,7 +153,8 @@ Examples:
   context-engine-mcp --workspace /path/to/project --index
 
   MCP Configuration (for Codex CLI):
-  Register once in ~/.codex/config.toml and reuse across repos:
+  Register once in ~/.codex/config.toml and reuse across repos
+  when the client launches from the intended project directory:
 
   [mcp_servers.context-engine]
   command = "node"
@@ -133,16 +164,15 @@ Examples:
   Or use the CLI once:
   codex mcp add context-engine -- node /absolute/path/to/dist/index.js
 
-  # Override workspace auto-detection only when needed
+  # Bind a workspace explicitly and check index_status before indexing
   context-engine-mcp --workspace /path/to/your/project
-      `);
-      process.exit(0);
-    }
+    `);
+    process.exit(0);
   }
 
-  if (cliParseError) {
-    console.error(cliParseError);
-    process.exit(1);
+  if (showVersion) {
+    console.log(VERSION);
+    process.exit(0);
   }
 
   try {

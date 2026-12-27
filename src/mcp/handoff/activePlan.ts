@@ -4,7 +4,7 @@ import {
   composeSharedHandoffPayload,
   readPersistedApprovedMemories,
   readPersistedPlanState,
-  readRecentReviewFindings,
+  selectRecentReviewFindings,
   type HandoffMemoryRecord,
   type HandoffReasonCode,
   type SharedHandoffPayload,
@@ -110,6 +110,8 @@ function capStepSummary(step: SharedHandoffPayload['current_step']): SharedHando
     description: truncateText(step.description, 400),
     acceptance_criteria: capTextList(step.acceptance_criteria, 5, 180),
     linked_files: step.linked_files.slice(0, MAX_LINKED_FILES),
+    ...(step.completion_notes ? { completion_notes: truncateText(step.completion_notes, 300) } : {}),
+    ...(step.files_modified?.length ? { files_modified: capTextList(step.files_modified, MAX_LINKED_FILES, 180) } : {}),
   };
 }
 
@@ -225,6 +227,7 @@ export async function buildActivePlanHandoff(
   serviceClient: ContextServiceClient,
   planId: string
 ): Promise<ActivePlanHandoffEnvelope> {
+  const accessCurrent = serviceClient.captureLookupAccessScope();
   const planResult = await readPersistedPlanState(planId);
   if (!planResult.ok) {
     return {
@@ -244,38 +247,40 @@ export async function buildActivePlanHandoff(
   const linkedFiles = collectHandoffLinkedFiles(planResult.state);
   const approvedDiagnostics: ActivePlanHandoffDiagnostic[] = [];
   let approvedMemories: HandoffMemoryRecord[] = [];
+  let recentReviewFindings: HandoffMemoryRecord[] = [];
   try {
-    approvedMemories = readPersistedApprovedMemories(workspacePath).memories.filter((memory) => {
+    if (!accessCurrent()) throw new Error('Memory access changed.');
+    const snapshot = readPersistedApprovedMemories(workspacePath, {
+      readCategory: relativePath => serviceClient.readApprovedMemoryFile(relativePath, { strict: true }),
+    });
+    if (!accessCurrent()) throw new Error('Memory access changed.');
+    approvedMemories = snapshot.memories.filter(memory => {
       const linkedToPlan = (memory.linked_plans ?? []).includes(planId);
-      const linkedToFile = (memory.linked_files ?? []).some((file) => linkedFiles.includes(file));
+      const linkedToFile = (memory.linked_files ?? []).some(file => linkedFiles.includes(file));
       return linkedToPlan || linkedToFile;
     });
-  } catch (error) {
+    recentReviewFindings = selectRecentReviewFindings(snapshot.memories, {
+      planId, linkedFiles, limit: MAX_REVIEW_FINDINGS * 2,
+    });
+    if (snapshot.unavailable) approvedDiagnostics.push({
+      reason: 'findings_unavailable',
+      message: 'Some approved memories were unavailable under current policy or file safety limits.',
+    });
+  } catch {
+    approvedMemories = [];
+    recentReviewFindings = [];
     approvedDiagnostics.push({
       reason: 'findings_unavailable',
-      message: error instanceof Error ? error.message : String(error),
+      message: 'Approved memories unavailable under current policy or file safety limits.',
     });
   }
-  const reviewFindings = readRecentReviewFindings(workspacePath, {
-    planId,
-    linkedFiles,
-    limit: MAX_REVIEW_FINDINGS * 2,
-  });
-  const findingsDiagnostics = reviewFindings.ok
-    ? []
-    : [
-      {
-        reason: reviewFindings.reason,
-        message: reviewFindings.message,
-      },
-    ];
   const payload = composeSharedHandoffPayload({
     planState: planResult.state,
     approvedMemories,
-    recentReviewFindings: reviewFindings.ok ? reviewFindings.findings : [],
+    recentReviewFindings,
   });
   const cappedPayload = applyPayloadCaps(payload);
-  const diagnostics = [...approvedDiagnostics, ...findingsDiagnostics, ...cappedPayload.diagnostics];
+  const diagnostics = [...approvedDiagnostics, ...cappedPayload.diagnostics];
 
   return {
     mode: 'active_plan',

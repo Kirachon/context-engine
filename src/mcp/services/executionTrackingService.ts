@@ -288,6 +288,11 @@ export class ExecutionTrackingService {
     return state;
   }
 
+  /** Hydrate an already validated, revision-bound persisted state for one operation. */
+  restoreExecutionState(state: PlanExecutionState): void {
+    this.executionStates.set(state.plan_id, JSON.parse(JSON.stringify(state)) as PlanExecutionState);
+  }
+
   /**
    * Get execution state for a plan
    */
@@ -563,6 +568,10 @@ export class ExecutionTrackingService {
     const planSteps = plan.steps || [];
 
     for (const step of state.steps) {
+      // Existing ready/blocked states must not disappear from the derived queue on
+      // a different step's completion (important after restoring a durable run).
+      if (step.status === 'ready') { ready.push(step.step_number); continue; }
+      if (step.status === 'blocked') { blocked.push(step.step_number); continue; }
       if (step.status !== 'pending') continue;
 
       const planStep = planSteps.find(s => s.step_number === step.step_number);

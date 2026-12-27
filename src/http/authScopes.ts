@@ -1,5 +1,4 @@
 import type { Request } from 'express';
-import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import { envBool } from '../config/env.js';
 
 export const HTTP_AUTH_SCOPES = {
@@ -76,18 +75,20 @@ export function parseHttpAuthTokenRegistry(
     }
 
     const registry = new Map<string, readonly HttpAuthScope[]>();
+    let position = 0;
     for (const [token, scopesValue] of Object.entries(parsed)) {
+        position += 1;
         if (!token.trim()) {
             continue;
         }
         if (!Array.isArray(scopesValue)) {
-            throw new Error(`${HTTP_AUTH_TOKENS_ENV} entry for token "${token}" must be a scope array`);
+            throw new Error(`${HTTP_AUTH_TOKENS_ENV} entry #${position} must be a scope array`);
         }
 
         const scopes = scopesValue.map((scope) => {
             if (typeof scope !== 'string' || !isHttpAuthScope(scope)) {
                 throw new Error(
-                    `${HTTP_AUTH_TOKENS_ENV} entry for token "${token}" contains invalid scope "${String(scope)}"`
+                    `${HTTP_AUTH_TOKENS_ENV} entry #${position} contains an invalid scope; use one of ${ALL_HTTP_AUTH_SCOPES.join(", ")}`
                 );
             }
             return scope;
@@ -130,52 +131,46 @@ export function hasRequiredScope(
     return grantedScopes.includes(requiredScope);
 }
 
-export function resolveRequiredMcpScope(req: Request): HttpAuthScope | null {
-    if (req.method === 'DELETE') {
-        return HTTP_AUTH_SCOPES.TASKS_CANCEL;
-    }
-
-    if (req.method === 'GET') {
+function resolveMcpMessageScope(message: unknown): HttpAuthScope | null {
+    const method = message && typeof message === 'object' && 'method' in message
+        ? message.method
+        : undefined;
+    if (typeof method !== 'string') {
         return HTTP_AUTH_SCOPES.TOOLS_READ;
     }
-
-    const rpcMethod = req.body?.method;
-    if (typeof rpcMethod !== 'string') {
-        if (isInitializeRequest(req.body)) {
-            return HTTP_AUTH_SCOPES.TOOLS_READ;
-        }
-        return HTTP_AUTH_SCOPES.TOOLS_READ;
-    }
-
-    if (rpcMethod === 'notifications/initialized') {
+    if (method === 'notifications/initialized') {
         return null;
     }
-
-    if (rpcMethod === 'initialize') {
-        return HTTP_AUTH_SCOPES.TOOLS_READ;
-    }
-
-    if (rpcMethod === 'tools/call') {
+    if (method === 'tools/call') {
         return HTTP_AUTH_SCOPES.TOOLS_WRITE;
     }
-
-    if (rpcMethod === 'tools/list') {
-        return HTTP_AUTH_SCOPES.TOOLS_READ;
-    }
-
-    if (rpcMethod.startsWith('resources/')) {
+    if (method.startsWith('resources/')) {
         return HTTP_AUTH_SCOPES.RESOURCES_READ;
     }
-
-    if (rpcMethod.startsWith('prompts/')) {
-        return HTTP_AUTH_SCOPES.TOOLS_READ;
-    }
-
     return HTTP_AUTH_SCOPES.TOOLS_READ;
 }
 
+/** The transport accepts JSON-RPC arrays. Authorize every member before dispatch;
+ * no partial execution when one member needs a scope the caller does not have. */
+export function resolveRequiredMcpScopes(req: Request): readonly HttpAuthScope[] {
+    if (req.method === 'DELETE') {
+        return [HTTP_AUTH_SCOPES.TASKS_CANCEL];
+    }
+    if (req.method === 'GET') {
+        return [HTTP_AUTH_SCOPES.TOOLS_READ];
+    }
+    const messages = Array.isArray(req.body) && req.body.length > 0 ? req.body : [req.body];
+    const scopes = new Set<HttpAuthScope>();
+    for (const message of messages) {
+        const scope = resolveMcpMessageScope(message);
+        if (scope !== null) scopes.add(scope);
+    }
+    return [...scopes];
+}
+
 export function resolveRequiredApiScope(req: Request): HttpAuthScope {
-    const normalizedPath = req.path.replace(/\/+$/, '') || '/';
+    // Express matches these static routes case-insensitively and accepts a trailing slash.
+    const normalizedPath = req.path.toLowerCase().replace(/\/+$/, '') || '/';
 
     if (req.method === 'GET') {
         return HTTP_AUTH_SCOPES.TOOLS_READ;
@@ -193,6 +188,7 @@ export function authorizeHttpRequest(
     options?: {
         requiredScope?: HttpAuthScope | null;
         resolveRequiredScope?: (req: Request) => HttpAuthScope | null;
+        resolveRequiredScopes?: (req: Request) => readonly HttpAuthScope[];
         registry?: ReadonlyMap<string, readonly HttpAuthScope[]>;
     }
 ): HttpAuthDecision {
@@ -216,15 +212,19 @@ export function authorizeHttpRequest(
         };
     }
 
-    const requiredScope = options?.requiredScope !== undefined
+    const singleScope = options?.requiredScope !== undefined
         ? options.requiredScope
         : options?.resolveRequiredScope?.(req) ?? null;
+    const requiredScopes = options?.requiredScope === undefined && options?.resolveRequiredScopes
+        ? options.resolveRequiredScopes(req)
+        : singleScope === null ? [] : [singleScope];
+    const missingScope = requiredScopes.find((scope) => !hasRequiredScope(scopes, scope));
 
-    if (requiredScope !== null && !hasRequiredScope(scopes, requiredScope)) {
+    if (missingScope !== undefined) {
         return {
             authorized: false,
             statusCode: 403,
-            message: `Insufficient scope: requires ${requiredScope}`,
+            message: `Insufficient scope: requires ${missingScope}`,
             scopes,
         };
     }
@@ -239,7 +239,7 @@ export function createHttpAuthHook(
     registry: ReadonlyMap<string, readonly HttpAuthScope[]> = parseHttpAuthTokenRegistry()
 ): HttpAuthHook {
     return (req) => authorizeHttpRequest(req, {
-        resolveRequiredScope: resolveRequiredMcpScope,
+        resolveRequiredScopes: resolveRequiredMcpScopes,
         registry,
     });
 }

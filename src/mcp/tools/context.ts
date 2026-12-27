@@ -134,6 +134,8 @@ function formatActivePlanHandoff(handoff: ActivePlanHandoffEnvelope): string {
       output += `### Completed Steps\n\n`;
       for (const step of handoff.payload.completed_steps) {
         output += `- Step ${step.step_number}: ${step.title}\n`;
+        if (step.completion_notes) output += `  - Recorded notes: ${step.completion_notes}\n`;
+        if (step.files_modified?.length) output += `  - Reported files: ${step.files_modified.join(', ')}\n`;
       }
       output += '\n';
     }
@@ -662,7 +664,7 @@ Returns:
 - File summaries and relevance scores
 - Smart-extracted code snippets (most relevant parts)
 - Related file suggestions for dependency awareness
-- Relevant memories from previous sessions (preferences, decisions, facts)
+- Relevant approved memories from previous sessions (preferences, decisions, facts), matched locally outside the source-code index
 - Token-aware output (respects context window limits)
 
 Use this tool when you need to:
