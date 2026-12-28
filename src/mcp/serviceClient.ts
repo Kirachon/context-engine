@@ -25,7 +25,7 @@ import { featureEnabled } from '../config/features.js';
 import { envBool, envInt, envMs, envPerfProfile } from '../config/env.js';
 import { resetWatchedScope, watchedPolicy, watchedScope } from '../internal/discovery/watchedPolicy.js';
 import { checkPathEligibility } from '../internal/discovery/discoveryManifest.js';
-import { compileIgnoreRules, IgnoreGlobMatcher, type CompiledIgnoreRules } from '../internal/discovery/ignoreCompiler.js';
+import { compileIgnoreRules, IgnoreGlobMatcher, isPrivatePlanStorePath, PRIVATE_PLAN_STORE_DIRECTORY_NAMES, type CompiledIgnoreRules } from '../internal/discovery/ignoreCompiler.js';
 import { incCounter, observeDurationMs, setGauge } from '../metrics/metrics.js';
 import { formatRequestLogPrefix } from '../telemetry/requestContext.js';
 import { assertPathInsideWorkspace, resolveRealPathInsideWorkspace } from '../workspace/pathValidation.js';
@@ -1355,7 +1355,7 @@ const DEFAULT_EXCLUDED_DIRS = new Set([
   '.webpack',
   '.esbuild',
   '.rollup.cache',
-  MEMORY_SUGGESTIONS_DIR,
+  MEMORY_SUGGESTIONS_DIR, ...PRIVATE_PLAN_STORE_DIRECTORY_NAMES,
 
   // === Temporary & Generated ===
   'tmp',
@@ -2747,7 +2747,7 @@ export class ContextServiceClient {
   ): boolean {
     // Normalize path separators
     const normalizedPath = relativePath.replace(/\\/g, '/');
-    if (isMemorySuggestionPath(normalizedPath)) {
+    if (isMemorySuggestionPath(normalizedPath) || isPrivatePlanStorePath(normalizedPath)) {
       return true;
     }
     const fileName = path.basename(normalizedPath);
@@ -7181,12 +7181,18 @@ export class ContextServiceClient {
    */
   async getFile(filePath: string): Promise<string> {
     const fullPath = this.validateFilePath(filePath);
+    if (isPrivatePlanStorePath(path.relative(this.workspacePath, fullPath))) {
+      throw new Error('Private plan storage is not source code. Use the plan tools.');
+    }
 
     if (!fs.existsSync(fullPath)) {
       throw new Error(`File not found: ${filePath}`);
     }
 
     const safeFullPath = resolveRealPathInsideWorkspace(this.workspacePath, fullPath);
+    if (isPrivatePlanStorePath(path.relative(fs.realpathSync(this.workspacePath), safeFullPath))) {
+      throw new Error('Private plan storage is not source code. Use the plan tools.');
+    }
 
     // Check file size
     const stats = fs.statSync(safeFullPath);

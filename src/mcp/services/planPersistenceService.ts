@@ -10,6 +10,8 @@ import {
   assertPlanDirectory, atomicPlanWrite, readPlanFile, safePlanFileExists, withPlanStoreLock,
 } from './planStoreSafety.js';
 
+import { hasLegacyCheckpoint, readLegacyCheckpoint, withLegacyIndexLock, type LegacyCheckpointFields } from './legacyPlanCheckpoint.js';
+
 const DEFAULT_PLANS_DIR = '.context-engine-plans';
 const LEGACY_PLANS_DIR = '.augment-plans';
 const PLAN_FILE_EXTENSION = '.plan.json';
@@ -27,7 +29,7 @@ export interface StoredPlanRuntime {
   execution?: PlanExecutionState;
   approvals: ApprovalRequest[];
 }
-interface StoredPlanMetadata extends PersistedPlanMetadata {
+interface StoredPlanMetadata extends PersistedPlanMetadata, LegacyCheckpointFields {
   storage_revision?: string;
   runtime?: StoredPlanRuntime;
   runtime_digest?: string;
@@ -111,6 +113,30 @@ function isRuntimeSafe(runtime: StoredPlanRuntime, record: StoredPlanMetadata, p
     Array.isArray(values) && values.every(number => seen.has(number)) && new Set(values).size === values.length);
 }
 
+// The old writer explicitly maintained readiness arrays. Refuse inconsistent or
+// dependency-violating progress rather than silently repairing or inventing it.
+function legacyExecutionConsistent(state: PlanExecutionState, plan: EnhancedPlanOutput): boolean {
+  const steps = new Map(state.steps.map(step => [step.step_number, step]));
+  const same = (numbers: number[], status: string) => {
+    const expected = state.steps.filter(step => step.status === status).map(step => step.step_number);
+    return numbers.length === expected.length && numbers.every(number => expected.includes(number));
+  };
+  if (!same(state.current_steps, 'in_progress') || !same(state.ready_steps, 'ready') ||
+      state.blocked_steps.length !== state.steps.filter(step => step.status === 'blocked' || step.status === 'pending').length ||
+      !state.blocked_steps.every(number => ['blocked', 'pending'].includes(steps.get(number)?.status || ''))) return false;
+  for (const step of state.steps) {
+    if (!['ready', 'in_progress', 'completed'].includes(step.status)) continue;
+    const def = plan.steps.find(item => item.step_number === step.step_number);
+    if (!def || (def.depends_on !== undefined && !Array.isArray(def.depends_on))) return false;
+    if (!(def.depends_on || []).every(number => {
+      const predecessor = steps.get(number);
+      return predecessor?.status === 'completed' || predecessor?.status === 'skipped';
+    })) return false;
+  }
+  if (state.status === 'completed' && !state.steps.every(step => step.status === 'completed' || step.status === 'skipped')) return false;
+  return true;
+}
+
 export class PlanPersistenceService {
   private readonly workspace: string;
   private readonly plansDir: string;
@@ -189,13 +215,35 @@ export class PlanPersistenceService {
     return { plan: { ...parsed, id: record.id } as unknown as EnhancedPlanOutput, file, digest: digest(raw) };
   }
   private metadata(record: StoredPlanMetadata): PersistedPlanMetadata {
-    const { storage_revision: _revision, runtime: _runtime, runtime_digest: _digest, ...value } = record;
-    return { ...value, file_path: this.resolvePayload(record) ?? path.join(this.plansDir, filenameFor(record)) };
+    // Public metadata is an allowlist, not a spread of untrusted/private index fields.
+    return {
+      id: record.id, name: record.name, goal: record.goal, status: record.status, version: record.version,
+      file_path: this.resolvePayload(record) ?? path.join(this.plansDir, filenameFor(record)),
+      created_at: record.created_at, updated_at: record.updated_at, step_count: record.step_count,
+      ...(Array.isArray(record.tags) && record.tags.every(tag => typeof tag === 'string') ? { tags: record.tags } : {}),
+    };
   }
   private runtimeSnapshot(record: StoredPlanMetadata, allowCreate: boolean): PlanRuntimeSnapshot {
     const payload = this.loadPayload(record);
     const key = this.workspaceKey();
     let runtime = record.runtime ?? null;
+    if (hasLegacyCheckpoint(record)) {
+      if (runtime || record.runtime_digest !== undefined || record.storage_revision !== undefined) {
+        throw new Error('Mixed legacy and current bookmark formats; preserve the store for manual recovery.');
+      }
+      const legacy = readLegacyCheckpoint(record, payload.plan, this.workspace);
+      runtime = {
+        schema: 1, workspace_key: key, revision: legacy.revision, run_id: legacy.revision,
+        plan_digest: payload.digest,
+        execution: legacy.execution ? JSON.parse(JSON.stringify(legacy.execution)) as PlanExecutionState : undefined, approvals: [],
+      };
+      // Legacy provisional identity becomes durable only after a successful new write.
+      if (!isRuntimeSafe(runtime, { ...record, storage_revision: legacy.revision }, payload.plan, key, payload.digest) ||
+          (runtime.execution && !legacyExecutionConsistent(runtime.execution, payload.plan))) {
+        throw new Error('Legacy bookmark execution is inconsistent; preserve it for review.');
+      }
+      return { plan: payload.plan, metadata: this.metadata(record), runtime };
+    }
     if (runtime) {
       if (record.runtime_digest !== digest(JSON.stringify(runtime)) || !isRuntimeSafe(runtime, record, payload.plan, key, payload.digest)) {
         throw new Error('Saved plan progress or approvals do not match this workspace and plan revision; review the saved plan before starting a new run.');
@@ -210,9 +258,16 @@ export class PlanPersistenceService {
     }
     return { plan: payload.plan, metadata: this.metadata(record), runtime };
   }
-  private withLock<T>(operation: () => T): Promise<T> {
+  private withLock<T>(operation: (index: PlansIndex) => T): Promise<T> {
     this.ensureDirectory();
-    return withPlanStoreLock(this.plansDir, operation);
+    return withPlanStoreLock(this.plansDir, () => {
+      const index = this.loadIndex();
+      if (index.plans.some(hasLegacyCheckpoint) || fs.lstatSync(path.join(this.plansDir, INDEX_FILE + '.lock'), { throwIfNoEntry: false })) {
+        // Lock old writer protocol too, then re-read after both locks are held.
+        return withLegacyIndexLock(this.plansDir, () => operation(this.loadIndex()));
+      }
+      return operation(index);
+    });
   }
   /** Compatibility method: reads are deliberately never served from a stale in-memory index. */
   clearCache(): void { /* No cached index. */ }
@@ -222,8 +277,7 @@ export class PlanPersistenceService {
     let planId = plan?.id;
     try {
       if (!object(plan)) throw new Error('Plan must be a JSON object.');
-      return await this.withLock(() => {
-        const index = this.loadIndex();
+      return await this.withLock(index => {
         if (!planId) {
           let candidate = Date.now();
           do { planId = `plan_${candidate++}`; }
@@ -239,6 +293,7 @@ export class PlanPersistenceService {
           return { success: false, error: `Plan with ID ${id} already exists. Use overwrite: true to replace.`, plan_id: id };
         }
         const oldRecord = existingIdx >= 0 ? index.plans[existingIdx] : undefined;
+        if (oldRecord && hasLegacyCheckpoint(oldRecord)) throw new Error('Legacy bookmark must be recovered before replacing it; preserve the old progress.');
         if (!oldRecord) {
           // A failed prior deletion or crash may leave history behind. Do not attach
           // that older lifecycle's versions to a newly created plan with the same ID.
@@ -308,11 +363,17 @@ export class PlanPersistenceService {
   }
   private changeRuntime<T>(index: PlansIndex, record: StoredPlanMetadata, mutate: RuntimeMutation<T>): T {
     const snapshot = this.runtimeSnapshot(record, true);
+    if (hasLegacyCheckpoint(record) && (record.status === 'completed' || record.status === 'failed')) {
+      throw new Error('Terminal legacy bookmark is available for review only; no new action is authorized.');
+    }
     const runtime = snapshot.runtime!;
     const result = mutate({ ...snapshot, runtime });
     if (result.commit) {
-      const revised = {
-        ...record, storage_revision: runtime.revision, runtime, runtime_digest: digest(JSON.stringify(runtime)),
+      const legacy = hasLegacyCheckpoint(record);
+      const { checkpoint: _checkpoint, checkpoint_digest: _checkpointDigest,
+        pending_approval_count: _pending, approval_hold: _hold, ...publicRecord } = record;
+      const revised: StoredPlanMetadata = {
+        ...publicRecord, storage_revision: runtime.revision, runtime, runtime_digest: digest(JSON.stringify(runtime)),
         status: result.status ?? record.status, updated_at: new Date().toISOString(),
       };
       // Runtime transitions can only commit the same exact plan revision and workspace.
@@ -320,22 +381,32 @@ export class PlanPersistenceService {
       if (!isRuntimeSafe(runtime, revised, payload.plan, this.workspaceKey(), payload.digest)) {
         throw new Error('Plan runtime transition failed validation; no progress was saved.');
       }
+      if (legacy) {
+        // Preserve the exact old index record before publishing its new runtime.
+        // It is private and not a .plan.json payload or a source of authority.
+        const archiveDir = path.join(this.plansDir, '.legacy-checkpoints');
+        assertPlanDirectory(this.workspace, archiveDir, true);
+        const ignoreFile = path.join(archiveDir, '.gitignore');
+        if (!safePlanFileExists(ignoreFile)) fs.writeFileSync(ignoreFile, '*\n', { flag: 'wx', mode: 0o600 });
+        if (readPlanFile(ignoreFile).trim() !== '*') throw new Error('Legacy archive ignore rule is unexpected; preserve the old checkpoint before retrying.');
+        const archive = path.join(archiveDir, 'legacy-checkpoint-' + randomUUID() + '.json');
+        if (safePlanFileExists(archive)) throw new Error('Legacy checkpoint backup collision.');
+        atomicPlanWrite(archive, JSON.stringify({ record, payload_digest: payload.digest }, null, 2));
+      }
       index.plans[index.plans.findIndex(entry => entry.id === record.id)] = revised;
       this.saveIndex(index);
     }
     return result.value;
   }
   async mutateRuntime<T>(planId: string, mutate: RuntimeMutation<T>): Promise<T> {
-    return this.withLock(() => {
-      const index = this.loadIndex();
+    return this.withLock(index => {
       const record = index.plans.find(entry => entry.id === planId);
       if (!record) throw new Error(`Plan ${planId} not found`);
       return this.changeRuntime(index, record, mutate);
     });
   }
   async mutateApproval<T>(requestId: string, mutate: RuntimeMutation<T>): Promise<T | null> {
-    return this.withLock(() => {
-      const index = this.loadIndex();
+    return this.withLock(index => {
       const candidates = index.plans.filter(record => Array.isArray(record.runtime?.approvals) &&
         record.runtime!.approvals.some(request => request?.id === requestId));
       if (candidates.length !== 1) return null;
@@ -344,11 +415,11 @@ export class PlanPersistenceService {
   }
   async deletePlan(planId: string, deleteHistory?: () => void): Promise<PersistenceResult> {
     try {
-      return await this.withLock(() => {
-        const index = this.loadIndex();
+      return await this.withLock(index => {
         const existingIdx = index.plans.findIndex(entry => entry.id === planId);
         if (existingIdx < 0) return { success: false, error: `Plan with ID ${planId} not found`, plan_id: planId };
         const record = index.plans[existingIdx];
+        if (hasLegacyCheckpoint(record)) throw new Error('Legacy bookmark must be recovered before deleting it; preserve the old progress.');
         const payload = this.loadPayload(record);
         // Validate all candidate legacy/current copies before deleting anything.
         const files = new Set([payload.file]);
@@ -399,10 +470,10 @@ export class PlanPersistenceService {
   }
   async updatePlanStatus(planId: string, status: PlanStatus): Promise<PersistenceResult> {
     try {
-      return await this.withLock(() => {
-        const index = this.loadIndex();
+      return await this.withLock(index => {
         const record = index.plans.find(entry => entry.id === planId);
         if (!record) return { success: false, error: `Plan with ID ${planId} not found`, plan_id: planId };
+        if (hasLegacyCheckpoint(record)) throw new Error('Legacy bookmark must be recovered before changing its status.');
         this.loadPayload(record);
         if (!PLAN_STATUSES.has(status)) throw new Error('Invalid plan status.');
         record.status = status;

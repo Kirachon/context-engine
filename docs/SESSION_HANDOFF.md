@@ -66,3 +66,13 @@ A client with narrowed MCP roots can see less context than a previous client. Do
 **Before any further edit:** recheck the actual Git branch and current diff, the relevant files, the plan, required approvals and the last verified test results. Verify that a suggested action is still ready; never repeat a completed step just because it appears in an old plan. If a prior step was in progress, distinguish uncommitted edits from verified completion.
 
 Plan runtime and approvals are tied to the recorded workspace/run and plan revision. Replacing or deleting a plan does not preserve old approval authority; moving a saved plan can leave the previous progress unavailable. Recheck the returned run ID and do not recreate progress from a guess. A new session only knows what was deliberately saved and what it can freshly retrieve. This is explicit handoff, not automatic compaction integration or unlimited model context.
+
+## Recovering a pre-main local bookmark
+
+Some earlier local builds stored progress in a private `checkpoint` field in the workspace plan index. The current version recognizes that format only if the checkpoint digest, plan identity/version/content, original workspace and Git branch, and execution step/dependency state agree. Reading a valid bookmark is not a mutation: the completed steps and recorded receipts can be inspected through the plan-specific progress/handoff tools without changing disk state.
+
+The first successful progress/approval update converts a verified, unheld bookmark to the current runtime format and archives its exact prior index record in the private `.context-engine-plans/.legacy-checkpoints/` directory. General plan listings and source search/resource reads must not expose this private state. The preserved notes are a previous session's recorded evidence, not fresh proof that work is correct.
+
+A pending approval, rejected/held approval, approval-only legacy status, mixed format, mismatched scope, or invalid checkpoint fails closed. Do not treat an old approval as new authorization. Resolve any held legacy plan using the previous build or explicitly reconcile the work with the operator before proceeding. A completed/failed legacy plan is available for read-only review.
+
+Stop other sessions using earlier plan writers before switching builds. The compatibility layer coordinates the old index lock during conversion, but running old and new writers together is unsupported. Keep a backup of the old plan store before migration; never delete an unverified writer lock.

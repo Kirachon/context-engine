@@ -2,6 +2,7 @@ import type { ContextServiceClient } from '../serviceClient.js';
 import type { CompletePlanState } from '../types/planning.js';
 import {
   composeSharedHandoffPayload,
+  hasCompleteHandoffScope,
   readPersistedApprovedMemories,
   readPersistedPlanState,
   selectRecentReviewFindings,
@@ -10,7 +11,7 @@ import {
   type SharedHandoffPayload,
 } from './sharedCore.js';
 
-export type ActivePlanHandoffReasonCode = HandoffReasonCode | 'truncated';
+export type ActivePlanHandoffReasonCode = HandoffReasonCode | 'truncated' | 'legacy_scope_unavailable';
 
 export interface ActivePlanHandoffDiagnostic {
   reason: ActivePlanHandoffReasonCode;
@@ -280,7 +281,10 @@ export async function buildActivePlanHandoff(
     recentReviewFindings,
   });
   const cappedPayload = applyPayloadCaps(payload);
-  const diagnostics = [...approvedDiagnostics, ...cappedPayload.diagnostics];
+  const diagnostics: ActivePlanHandoffDiagnostic[] = [...approvedDiagnostics, ...cappedPayload.diagnostics];
+  if (!hasCompleteHandoffScope(planResult.state)) diagnostics.push({
+    reason: 'legacy_scope_unavailable', message: 'The saved plan lacks explicit scope or constraints. Review those with the operator before making changes.',
+  });
 
   return {
     mode: 'active_plan',

@@ -17,6 +17,17 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { Minimatch } from 'minimatch';
+/** Existing compatibility boundary: these private plan stores are never source. */
+export const PRIVATE_PLAN_STORE_DIRECTORY_NAMES: readonly string[] = Object.freeze([
+  '.context-engine-plans', '.augment-plans',
+]);
+
+export function isPrivatePlanStorePath(value: string): boolean {
+  return value.replace(/\\/g, '/').split('/').some(segment => {
+    const normalized = segment.toLowerCase().replace(/[. ]+$/, '');
+    return PRIVATE_PLAN_STORE_DIRECTORY_NAMES.includes(normalized);
+  });
+}
 
 /**
  * Bump whenever the *semantics* of ignore-rule compilation or matching
@@ -51,6 +62,7 @@ export const DEFAULT_EXCLUDED_DIRECTORY_NAMES: readonly string[] = [
   '.angular', '.webpack', '.esbuild', '.rollup.cache',
   // Context Engine own state
   '.context-engine-memory-suggestions', '.context-engine-graph', '.context-engine-lancedb', '.memories',
+  ...PRIVATE_PLAN_STORE_DIRECTORY_NAMES,
   // Temporary & generated
   'tmp', 'temp', '.tmp', '.temp', 'logs',
 ];
@@ -335,7 +347,7 @@ export function compileIgnoreRules(
     rules,
     ruleFingerprint,
     isDirectoryNameExcluded(name: string): boolean {
-      return excludedDirectoryNames.has(name);
+      return isPrivatePlanStorePath(name) || excludedDirectoryNames.has(name);
     },
     isHiddenEntryExcluded(name: string): boolean {
       if (!name.startsWith('.')) return false;

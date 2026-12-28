@@ -1,12 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { assessPathSafety, type PathSafetyReason } from './pathSafety.js';
+import { isPrivatePlanStorePath } from '../internal/discovery/ignoreCompiler.js';
 import { isSecretLikePath, sanitizeForPolicyLog, scanContentForSecrets } from './secretScanner.js';
 
 export type ContextSafetyMode = 'strict' | 'balanced' | 'permissive';
 
 export type ContextPolicyReason =
   | PathSafetyReason
+  | 'private_plan_store'
   | 'secret_like_file'
   | 'large_file'
   | 'binary_file'
@@ -127,6 +129,7 @@ function actionForReason(
     case 'outside_root':
     case 'outside_client_root':
     case 'symlink_escape':
+    case 'private_plan_store':
       return 'block';
     case 'secret_like_file':
     case 'content_secret':
@@ -204,6 +207,12 @@ export function evaluateContextResourcePolicy(
   const normalizedPath = pathAssessment.normalizedPath!;
   const resolvedPath = pathAssessment.resolvedPath!;
   const receipts: ContextPolicyReceipt[] = [];
+  // Also check the resolved path so an in-workspace alias cannot read plan state.
+  const realRoot = fs.existsSync(input.workspaceRoot) ? fs.realpathSync(input.workspaceRoot) : path.resolve(input.workspaceRoot);
+  if (isPrivatePlanStorePath(normalizedPath) || isPrivatePlanStorePath(path.relative(realRoot, resolvedPath))) {
+    return { allowed: false, action: 'block', normalizedPath, resolvedPath,
+      receipts: [createReceipt(input, 'block', 'private_plan_store', 'Private plan storage is not source code. Use the plan tools.', normalizedPath)] };
+  }
 
   if (isSecretLikePath(normalizedPath)) {
     const reason: ContextPolicyReason = 'secret_like_file';
