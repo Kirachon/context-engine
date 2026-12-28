@@ -15,6 +15,7 @@ import {
 } from '../memorySuggestions.js';
 import { MemorySuggestionStore } from '../memorySuggestionStore.js';
 import { type ApprovedMemoryRecord } from '../memorySuggestionConflicts.js';
+import { splitApprovedMemoryEntries } from '../approvedMemoryFiles.js';
 import { persistMemoryEntry } from './memory.js';
 import {
   validateFiniteNumberInRange,
@@ -201,86 +202,34 @@ function cloneMetadata(metadata: DraftSuggestionMetadata): DraftSuggestionMetada
 
 function parseApprovedMemoryBlocks(category: DraftSuggestionRecord['category'], content: string): ApprovedMemoryRecord[] {
   const blocks: ApprovedMemoryRecord[] = [];
-  const lines = content.split(/\r?\n/u);
-  let currentTitle: string | undefined;
-  let currentContent: string[] = [];
-  let currentSource: string | undefined;
-  let currentConflictKey: string | undefined;
-
-  const flush = (): void => {
-    const text = currentContent.join('\n').trim();
-    if (!currentTitle && !text) {
-      currentContent = [];
-      currentSource = undefined;
-      currentConflictKey = undefined;
-      return;
+  for (const record of splitApprovedMemoryEntries(content)) {
+    const lines: string[] = [];
+    let title: string | undefined;
+    let source: string | undefined;
+    let archived = false;
+    for (const raw of record.split('\n')) {
+      const line = raw.trim();
+      const heading = /^###\s+\[[^\]]+\]\s+(.+)$/u.exec(line);
+      if (heading) { title = heading[1].trim(); continue; }
+      const meta = /^-\s+\[meta\]\s+([a-z_]+)\s*:\s*(.*)$/iu.exec(line);
+      if (meta) {
+        if (meta[1].toLowerCase() === 'source') source = meta[2].trim();
+        if (meta[1].toLowerCase() === 'priority' && meta[2].trim().toLowerCase() === 'archive') archived = true;
+      } else if (line) lines.push(line.replace(/^[-*]\s+/u, ''));
     }
-
-    blocks.push({
-      category,
-      content: text,
-      ...(currentTitle ? { title: currentTitle } : {}),
-      ...(currentSource ? { source: currentSource } : {}),
-      ...(currentConflictKey ? { conflict_key: currentConflictKey } : {}),
-    });
-
-    currentTitle = undefined;
-    currentContent = [];
-    currentSource = undefined;
-    currentConflictKey = undefined;
-  };
-
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
-    const heading = /^###\s+\[(?:[^\]]+)\]\s+(.+)$/u.exec(line);
-    if (heading) {
-      flush();
-      currentTitle = heading[1]?.trim();
-      continue;
-    }
-
-    const meta = /^-\s+\[meta\]\s+([a-z_]+)\s*:\s*(.+)$/iu.exec(line);
-    if (meta) {
-      const key = meta[1]!.toLowerCase();
-      const value = meta[2]!.trim();
-      if (key === 'source') {
-        currentSource = value;
-      }
-      continue;
-    }
-
-    if (line.startsWith('- ')) {
-      currentContent.push(line.slice(2).trim());
-      continue;
-    }
-
-    if (line.length > 0) {
-      currentContent.push(line);
-    }
+    if (!archived && lines.length) blocks.push({ category, content: lines.join('\n'), title, source });
   }
-
-  flush();
-  return blocks.filter((block) => block.content.trim().length > 0);
+  return blocks;
 }
 
-function loadApprovedMemories(workspacePath: string): ApprovedMemoryRecord[] {
-  const memoriesDir = path.join(workspacePath, MEMORY_DIR);
-  if (!fs.existsSync(memoriesDir)) {
-    return [];
-  }
-
+function loadApprovedMemories(serviceClient: ContextServiceClient, drafts: DraftSuggestionRecord[]): ApprovedMemoryRecord[] {
   const memories: ApprovedMemoryRecord[] = [];
-  for (const [category, fileName] of Object.entries(CATEGORY_FILES) as Array<[
-    DraftSuggestionRecord['category'],
-    string,
-  ]>) {
-    const filePath = path.join(memoriesDir, fileName);
-    if (!fs.existsSync(filePath)) {
-      continue;
-    }
-    memories.push(...parseApprovedMemoryBlocks(category, fs.readFileSync(filePath, 'utf-8')));
+  // Contradictions are category-local. Avoid reading unrelated memory categories;
+  // if the relevant one is denied, abort before changing a draft or its receipt.
+  for (const category of new Set(drafts.map(draft => draft.category))) {
+    const data = serviceClient.readApprovedMemoryFile(`${MEMORY_DIR}/${CATEGORY_FILES[category]}`, { strict: true });
+    if (data) memories.push(...parseApprovedMemoryBlocks(category, data.content));
   }
-
   return memories;
 }
 
@@ -742,10 +691,10 @@ export async function handleReviewMemorySuggestions(
     }
 
     if (action === 'approve') {
-      const approvedMemories = loadApprovedMemories(workspacePath);
       const promotableDrafts = selectedDrafts.filter(
         (draft) => draft.state !== 'promoted' && draft.state !== 'promoted_pending_index'
       );
+      const approvedMemories = loadApprovedMemories(serviceClient, promotableDrafts);
       const gate = gateBulkDraftPromotion(promotableDrafts, approvedMemories, {
         override_reason: normalizeString(args.override_reason),
       });

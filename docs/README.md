@@ -43,6 +43,9 @@ docs/
 ### How-tos
 - [MCP_CLIENT_SETUP.md](MCP_CLIENT_SETUP.md)
 - [SESSION_HANDOFF.md](SESSION_HANDOFF.md)
+- [IMPACT_ANALYSIS_EVIDENCE.md](IMPACT_ANALYSIS_EVIDENCE.md) — evidence-first dependency and test candidates
+- [question-passages.md](question-passages.md) — opt-in natural-language experiments
+- [benchmarks/unchanged-incremental-batch.md](benchmarks/unchanged-incremental-batch.md) — opt-in no-op index trial
 - [WINDOWS_DEPLOYMENT_GUIDE.md](WINDOWS_DEPLOYMENT_GUIDE.md)
 - [WINDOWS_SERVER_MANAGEMENT.md](WINDOWS_SERVER_MANAGEMENT.md)
 

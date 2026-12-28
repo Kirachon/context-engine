@@ -982,6 +982,7 @@ const testCandidateSchema: JsonSchema = {
     confidence: { type: 'string', enum: ['high', 'medium', 'low'] },
     reason: { type: 'string' },
     related_source: { type: 'string' },
+    evidence: { type: 'string', enum: ['source_checked_graph', 'navigation_match', 'name_only'] },
   },
 };
 
@@ -992,6 +993,8 @@ const runtimeImpactEntrySchema: JsonSchema = {
   properties: {
     path: { type: 'string' },
     role: { type: 'string', enum: ['definition', 'reference', 'caller', 'callee'] },
+    roles: { type: 'array', items: { type: 'string', enum: ['definition', 'reference', 'caller', 'callee'] } },
+    source_checked_roles: { type: 'array', items: { type: 'string', enum: ['definition', 'reference', 'caller', 'callee'] } },
     symbol: { type: 'string' },
   },
 };

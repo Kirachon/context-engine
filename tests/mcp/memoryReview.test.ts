@@ -7,6 +7,7 @@ import { ContextServiceClient } from '../../src/mcp/serviceClient.js';
 import { FEATURE_FLAGS } from '../../src/config/features.js';
 import { createDraftSuggestionRecord } from '../../src/mcp/memorySuggestions.js';
 import { MemorySuggestionStore } from '../../src/mcp/memorySuggestionStore.js';
+import { handleAddMemory } from '../../src/mcp/tools/memory.js';
 import { handleReviewMemorySuggestions } from '../../src/mcp/tools/memoryReview.js';
 
 function createMockServiceClient(workspacePath: string, options?: { failReadback?: boolean }) {
@@ -74,6 +75,36 @@ describe('review_memory_suggestions tool', () => {
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  it('uses only policy-checked, non-archived records of the promoted category and makes no change if it is denied', async () => {
+    FEATURE_FLAGS.memory_suggestions_v1 = true;
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ce-memory-review-scoped-'));
+    try {
+      const client = createMockServiceClient(tmp), store = new MemorySuggestionStore(tmp);
+      const file = store.saveDraft(createDraftSuggestionRecord({
+        draft_id:'scope', session_id:'s', source_type:'explicit_user_directives', source_ref:'local/fictional',
+        category:'decisions', content:'Enable offline parser mode.',
+        metadata: {}, score_breakdown:{ repetition:1, directive_strength:1, source_reliability:1, traceability:1, stability_penalty:0 }, confidence:1,
+      }));
+      const action = { action:'approve' as const, session_id:'s' };
+      await handleAddMemory({category:'decisions',title:'Private synthetic title',content:'Do not enable offline parser mode.',priority:'archive'}, client);
+      const originalDraft = fs.readFileSync(file);
+      const decisionPath = path.join(tmp,'.memories','decisions.md'), originalDecisions = fs.readFileSync(decisionPath);
+      fs.writeFileSync(path.join(tmp,'.contextignore'),'.memories/decisions.md\n');
+      const read = jest.spyOn(client,'readApprovedMemoryFile');
+      const denied = await handleReviewMemorySuggestions(action,client);
+      expect(JSON.parse(denied)).toMatchObject({success:false});
+      expect(denied).not.toContain('Private synthetic title');
+      expect(fs.readFileSync(file)).toEqual(originalDraft);
+      expect(fs.readFileSync(decisionPath)).toEqual(originalDecisions);
+      expect(read.mock.calls).toEqual([['.memories/decisions.md',{strict:true}]]);
+      fs.writeFileSync(path.join(tmp,'.contextignore'),'.memories/preferences.md\n');
+      read.mockClear();
+      const result = JSON.parse(await handleReviewMemorySuggestions(action,client));
+      expect(result).toMatchObject({success:true, updated_drafts:[{state:'promoted'}], blocked_drafts:[]});
+      expect(read.mock.calls.every(([file])=>file==='.memories/decisions.md')).toBe(true);
+    } finally { fs.rmSync(tmp,{recursive:true,force:true}); }
   });
 
   it('marks approved drafts as promoted_pending_index when policy-checked readback cannot verify availability', async () => {

@@ -111,3 +111,36 @@ For each major task:
 4. Mark stale entries corrected or archived.
 
 This keeps memory reliable without adding heavy process overhead.
+
+## Local decision review (read-only)
+
+Use `list_memories({"view":"decision_health","byte_budget":2048})` to triage
+the **approved decisions** category. Normal listings and context retrieval
+are unchanged. Example fictional entries to save with `add_memory`:
+
+```json
+{"category":"decisions","decision_key":"report.timezone","review_on":"2027-04-01","priority":"critical","content":"Show report dates in UTC."}
+```
+```json
+{"category":"decisions","decision_key":"report.timezone","content":"Show report dates in the office time zone."}
+```
+
+The report links differently worded active guidance to another **one-based
+entry number in the same category file**, so you can review both notes.
+It does not repeat titles, bodies, arbitrary metadata or linked paths. It
+never opens linked resources. Use the same decision key only for the same
+decision and scope; use distinct keys for intentional variations. Older
+records without a key can match on an identical dated title and the same
+linked-file and linked-plan sets. Different wording means *check both*, not
+that one is wrong. Identical body text does not create a conflict of its own.
+
+A valid `review_on` date flags a note on or after that UTC day. Old age alone
+does not make a decision stale; a deadline does not invalidate the note.
+Repeated/invalid key or date metadata is flagged for manual inspection.
+Archive priority always excludes a record from this review. Critical findings
+are listed first, then competing guidance, then original order. `omitted`
+counts findings not shown (maximum 32; UTF-8 byte budget 384–8192).
+`unavailable_or_missing` is not a clean review: the category may be missing,
+outside the current roots, ignored, unsafe, or unreadable. A clean review
+only means no matching signals, not that every decision is valid. No note,
+approval or external service is changed by this check.

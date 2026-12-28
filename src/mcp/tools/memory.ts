@@ -12,6 +12,7 @@
  */
 
 import { scanContentForSecrets } from '../../security/secretScanner.js';
+import { decisionHealthReport, decisionReviewByteBudget, isDecisionKey, isUtcReviewDay } from '../decisionHealth.js';
 import { ContextServiceClient } from '../serviceClient.js';
 import { validateMaxLength, validateNonEmptyString, validateOneOf } from '../tooling/validation.js';
 
@@ -36,10 +37,14 @@ export interface AddMemoryArgs {
   created_at?: string;
   updated_at?: string;
   owner?: string;
+  decision_key?: string;
+  review_on?: string;
 }
 
 export interface ListMemoriesArgs {
   category?: MemoryCategory;
+  view?: 'preview' | 'decision_health';
+  byte_budget?: number;
 }
 
 export interface PersistMemoryResult {
@@ -117,6 +122,8 @@ export function formatMemoryEntry(content: string, title: string | undefined, me
   if (linkedFiles) metadataLines.push(`- [meta] linked_files: ${linkedFiles.join(', ')}`);
   if (linkedPlans) metadataLines.push(`- [meta] linked_plans: ${linkedPlans.join(', ')}`);
   if (metadata.evidence) metadataLines.push(`- [meta] evidence: ${metadata.evidence}`);
+  if (metadata.decision_key) metadataLines.push(`- [meta] decision_key: ${metadata.decision_key}`);
+  if (metadata.review_on) metadataLines.push(`- [meta] review_on: ${metadata.review_on}`);
   if (metadata.owner) metadataLines.push(`- [meta] owner: ${metadata.owner}`);
   metadataLines.push(`- [meta] created_at: ${createdAt}`);
   metadataLines.push(`- [meta] updated_at: ${updatedAt}`);
@@ -145,6 +152,13 @@ export function validateAddMemoryArgs(args: AddMemoryArgs): AddMemoryArgs {
   if (args.priority) {
     validateOneOf(args.priority, VALID_PRIORITIES, 'Priority must be one of: critical, helpful, archive');
   }
+  if ((args.decision_key !== undefined || args.review_on !== undefined) && args.category !== 'decisions') {
+    throw new Error('decision_key and review_on apply only to decisions.');
+  }
+  if (args.decision_key !== undefined && !isDecisionKey(args.decision_key)) {
+    throw new Error('decision_key must be a lowercase topic identifier (1–64 characters).');
+  }
+  if (args.review_on !== undefined && !isUtcReviewDay(args.review_on)) throw new Error('review_on must be a valid UTC date (YYYY-MM-DD).');
   if (args.title) validateMaxLength(args.title, 200, 'Title too long: maximum 200 characters');
   if (args.subtype) validateMaxLength(args.subtype, 100, 'Subtype too long: maximum 100 characters');
   if (args.source) validateMaxLength(args.source, 500, 'Source too long: maximum 500 characters');
@@ -239,6 +253,15 @@ export async function handleListMemories(
 ): Promise<string> {
   const { category } = args;
   if (category && !Object.hasOwn(CATEGORY_FILES, category)) throw new Error('Invalid memory category.');
+  if (args.view !== undefined && args.view !== 'preview' && args.view !== 'decision_health') throw new Error('Invalid memory view.');
+  if (args.view === 'decision_health') {
+    if (category !== undefined && category !== 'decisions') throw new Error('decision_health applies only to decisions.');
+    const budget = decisionReviewByteBudget(args.byte_budget);
+    const data = serviceClient.readApprovedMemoryFile('.memories/decisions.md');
+    if (!data || scanContentForSecrets(data.content).contentHasSecrets) return JSON.stringify({ status: 'unavailable_or_missing' });
+    return decisionHealthReport(data.content, budget);
+  }
+  if (args.byte_budget !== undefined) throw new Error('byte_budget is supported only for decision_health.');
   if (!serviceClient.hasApprovedMemoryState()) {
     return `# 📚 Memories\n\n_No available memories yet._\n\nUse the \`add_memory\` tool to start storing memories.`;
   }
@@ -320,6 +343,14 @@ Memories are stored only in the approved categories of \`.memories/\`; they are 
         type: 'string',
         description: 'Optional title for the memory (useful for decisions)',
       },
+      decision_key: {
+        type: 'string', pattern: '^[a-z][a-z0-9._-]{0,63}$',
+        description: 'Optional stable decision topic for manual review; scope the key to one project decision.',
+      },
+      review_on: {
+        type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$',
+        description: 'Optional UTC date to flag a decision for review; never automatically expires or approves it.',
+      },
       subtype: {
         type: 'string',
         description: 'Optional subtype label (for example: review_finding, failed_attempt, incident)',
@@ -373,7 +404,7 @@ export const listMemoriesTool = {
   name: 'list_memories',
   description: `List all stored memories, optionally filtered by category.
 
-Shows file stats, entry counts, and content preview for each memory category.`,
+Default: category stats and preview. For a read-only, bounded decision review, set view to decision_health. It returns entry numbers, not note text; differently worded guidance is a review signal, not proof of a contradiction.`,
   inputSchema: {
     type: 'object',
     properties: {
@@ -382,6 +413,8 @@ Shows file stats, entry counts, and content preview for each memory category.`,
         enum: ['preferences', 'decisions', 'facts'],
         description: 'Optional: Filter to a specific category',
       },
+      view: { type: 'string', enum: ['preview', 'decision_health'], description: 'Read-only decision health or legacy preview.' },
+      byte_budget: { type: 'integer', minimum: 384, maximum: 8192, description: 'Maximum UTF-8 report bytes (decision_health only, default 2048).' },
     },
     required: [],
   },

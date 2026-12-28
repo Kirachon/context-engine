@@ -113,6 +113,136 @@ describe('local handler memo and verified-source fallback', () => {
     expect(other).toContain('workspaceB'); expect(other).not.toContain('revision1');
   });
 
+  describe('reactive commit invalidation', () => {
+    const a = 'aaaaaaaaaaaa1234567890123456789012345678';
+    const b = 'bbbbbbbbbbbb1234567890123456789012345678';
+    const options = { includeMemories: false, includeRelated: false, minRelevance: 0, maxFiles: 3 };
+    const persist = (c: ContextServiceClient) => {
+      // Persist only in this test's disposable workspace. Flush explicitly so assertions don't depend on timers.
+      jest.spyOn(c as any, 'isPersistentCacheEnabled').mockReturnValue(true);
+      jest.spyOn(c as any, 'isPersistentContextCacheEnabled').mockReturnValue(true);
+      jest.spyOn(c as any, 'schedulePersistentCacheWrite').mockImplementation(() => {});
+      jest.spyOn(c as any, 'schedulePersistentContextCacheWrite').mockImplementation(() => {});
+    };
+    const flush = (c: ContextServiceClient) => Promise.all([
+      c['writePersistentCacheToDisk'](), c['writePersistentContextCacheToDisk'](),
+    ]);
+    beforeEach(() => {
+      jest.replaceProperty(process, 'env', { ...process.env, REACTIVE_COMMIT_CACHE: 'true' });
+      client.enableCommitCache(a);
+      client.getIndexStatus();
+    });
+
+    it('invalidates the active handler memo and scoped/ordinary/question keyword entries, not unrelated commits', async () => {
+      const source = jest.spyOn(client, 'getContextForPrompt');
+      const warm = () => internalContextBundle(query, client, options);
+      await warm(); await warm();
+      expect(source).toHaveBeenCalledTimes(1);
+      const scope = handlerMemoScope(client);
+      const key = client['getKeywordFallbackSearchCacheKey'](query, 2, { includePaths: ['a.ts'] });
+      const structured = JSON.stringify([key, 'question-scope']);
+      for (const k of [key, structured]) client['setCachedKeywordFallbackSearch'](k, [{path:'a.ts',content:'warm'}]);
+      client.invalidateCommitCache(b);
+      expect(handlerMemoScope(client)).toBe(scope);
+      await warm(); expect(source).toHaveBeenCalledTimes(1);
+      expect(client['getCachedKeywordFallbackSearch'](structured)?.[0].content).toBe('warm');
+      client.invalidateCommitCache(a.slice(0, 12));
+      expect(handlerMemoScope(client)).not.toBe(scope);
+      for (const k of [key, structured]) expect(client['getCachedKeywordFallbackSearch'](k)).toBeNull();
+      await warm(); expect(source).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([false, true])('does not join or republish stale in-flight semantic work (bypass=%s)', async bypassCache => {
+      let started!: () => void, release!: () => void;
+      const entered = new Promise<void>(done => { started = done; });
+      const paused = new Promise<void>(done => { release = done; });
+      const result = (content: string) => [{ path: 'a.ts', content }];
+      const provider = jest.spyOn(client['retrievalProvider'], 'search')
+        .mockImplementationOnce(async () => { started(); await paused; return result('old'); })
+        .mockResolvedValue(result('new'));
+      const old = client.semanticSearch(query, 1, {bypassCache});
+      await entered;
+      client.invalidateCommitCache(a);
+      const fresh = await client.semanticSearch(query, 1, {bypassCache});
+      expect(fresh[0].content).toBe('new');
+      release();
+      expect((await old)[0].content).toBe('old'); // the original caller keeps its own result
+      expect((await client.semanticSearch(query, 1))[0].content).toBe('new');
+      expect(provider).toHaveBeenCalledTimes(bypassCache ? 3 : 2);
+    });
+
+    it('does not publish a late keyword scan after explicit invalidation', async () => {
+      let started!: () => void, release!: () => void;
+      const entered = new Promise<void>(done => { started = done; });
+      const paused = new Promise<void>(done => { release = done; });
+      const scan = jest.spyOn(client as any, 'getCachedFallbackFiles')
+        .mockImplementationOnce(async () => { started(); await paused; return ['a.ts']; })
+        .mockResolvedValue(['keep.ts']);
+      const old = client['keywordFallbackSearch'](query, 1);
+      await entered;
+      client.invalidateCommitCache(a);
+      const fresh = await client['keywordFallbackSearch'](query, 1);
+      expect(fresh[0]?.path).toBe('keep.ts');
+      release();
+      expect((await old)[0]?.path).toBe('a.ts');
+      expect((await client['keywordFallbackSearch'](query, 1))[0]?.path).toBe('keep.ts');
+      expect(scan).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not republish a context bundle that was already building when the active commit was evicted', async () => {
+      persist(client);
+      let started!: () => void, release!: () => void;
+      const entered = new Promise<void>(done => { started = done; });
+      const paused = new Promise<void>(done => { release = done; });
+      const originalSearch = client.semanticSearch.bind(client);
+      jest.spyOn(client, 'semanticSearch').mockImplementationOnce(async (...args) => {
+        started(); await paused;
+        return originalSearch(...args);
+      });
+      const writes = jest.spyOn(client as any, 'setPersistentContextBundle');
+      const old = client.getContextForPrompt(query, options);
+      await entered;
+      client.invalidateCommitCache(a);
+      await client.getContextForPrompt(query, options);
+      expect(writes).toHaveBeenCalledTimes(1);
+      release(); await old;
+      expect(writes).toHaveBeenCalledTimes(1);
+    });
+
+    it('selectively removes search and context disk entries on a cold client while preserving other commit and nonreactive entries', async () => {
+      persist(client);
+      // The query itself contains the first commit prefix; it is not a namespace.
+      const q = query + ' ' + a.slice(0, 12);
+      const warm = async () => {
+        await client.semanticSearch(q, 2);
+        await client.getContextForPrompt(q, options);
+      };
+      client.disableCommitCache(); await warm();
+      const plainSearch = [...client['persistentSearchCache'].keys()];
+      const plainContext = [...client['persistentContextCache'].keys()];
+      expect(plainSearch.length).toBeGreaterThan(0); expect(plainContext.length).toBeGreaterThan(0);
+      client.enableCommitCache(b); await warm();
+      const keepSearch = [...client['persistentSearchCache'].keys()];
+      const keepContext = [...client['persistentContextCache'].keys()];
+      expect(keepSearch.length).toBeGreaterThan(plainSearch.length);
+      expect(keepContext.length).toBeGreaterThan(plainContext.length);
+      client.enableCommitCache(a); await warm();
+      expect(client['persistentSearchCache'].size).toBeGreaterThan(keepSearch.length);
+      expect(client['persistentContextCache'].size).toBeGreaterThan(keepContext.length);
+      await flush(client);
+      const cold = new ContextServiceClient(root); persist(cold);
+      expect(cold['persistentCacheLoaded']).toBe(false);
+      cold.invalidateCommitCache(a);
+      expect([...cold['persistentSearchCache'].keys()]).toEqual(keepSearch);
+      expect([...cold['persistentContextCache'].keys()]).toEqual(keepContext);
+      await flush(cold);
+      const reader = new ContextServiceClient(root); persist(reader);
+      reader['loadPersistentCacheIfNeeded'](); reader['loadPersistentContextCacheIfNeeded']();
+      expect([...reader['persistentSearchCache'].keys()]).toEqual(keepSearch);
+      expect([...reader['persistentContextCache'].keys()]).toEqual(keepContext);
+    });
+  });
+
   it('rechecks access before returning a warm handler-memo hit', async () => {
     const memo = new Map<string,unknown>();
     let tighten = false;

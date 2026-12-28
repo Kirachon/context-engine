@@ -76,3 +76,48 @@ The first successful progress/approval update converts a verified, unheld bookma
 A pending approval, rejected/held approval, approval-only legacy status, mixed format, mismatched scope, or invalid checkpoint fails closed. Do not treat an old approval as new authorization. Resolve any held legacy plan using the previous build or explicitly reconcile the work with the operator before proceeding. A completed/failed legacy plan is available for read-only review.
 
 Stop other sessions using earlier plan writers before switching builds. The compatibility layer coordinates the old index lock during conversion, but running old and new writers together is unsupported. Keep a backup of the old plan store before migration; never delete an unverified writer lock.
+
+## Optional host checkpoint: resume with one guarded lookup
+
+For a long-running task, a trusted host can remember **which execution run** to reopen after compaction. The adapter is opt-in, independent of the client's model, and runs entirely on the local filesystem. It does **not** record edits, test results or conversations automatically. Continue to mark steps honestly. No hook is installed by building or starting Context Engine.
+
+1. Build this checkout. Pick the exact workspace, an existing saved plan with a simple ID (letters, digits, hyphen or underscore), and a named slot for this task.
+2. Create an **empty, owner-private directory outside the project** for pointer files. On Unix use mode `0700`; on Windows restrict its NTFS ACL to your user. Use a local filesystem supporting hard links. Don't use a team share, project settings synced to others, or temporary public storage.
+3. Configure the **trusted host**, not the model, to call `node /absolute/install/bin/context-engine-checkpoint.mjs` with the arguments below. Bind to exactly one server alias, plan and workspace. Don't reuse one slot for concurrent tasks, users or replacement runs.
+
+### Model-independent host contract
+
+Both commands read **one JSON event** from stdin (max 128 KiB). Use absolute installation/workspace/storage paths. Set the working directory reported by the host to the same explicitly allowed workspace, not a parent or a project discovered from a response.
+
+```text
+node /absolute/install/bin/context-engine-checkpoint.mjs capture --workspace /absolute/project --store /private/ce-pins --plan plan_123 --slot my-task --server context-engine
+node /absolute/install/bin/context-engine-checkpoint.mjs resume  --workspace /absolute/project --store /private/ce-pins --plan plan_123 --slot my-task --server context-engine
+```
+
+- **Capture after a successful tool use.** Pass `cwd`, `tool_name` (e.g. `mcp__context-engine__start_step`), `tool_input` and `tool_response` from that exact call. Accepted tools: `view_progress`, `start_step`, `complete_step`, `fail_step`. Supports MCP single text results and their documented host serialization. Inputs to unrelated tools, other projects/plans and unsuccessful responses produce no pointer.
+- **On resume or after compaction**, pass only `{"cwd":"/absolute/project"}` to `resume`. A matching bookmark emits a single ordinary MCP request descriptor, e.g. `{"name":"view_progress","arguments":{"plan_id":"plan_123","expected_run_id":"<recorded UUID>"}}`. Dispatch it through the host's **existing authorized MCP connection**. Empty stdout means no applicable bookmark. Exit 1 means the pointer or configuration is invalid: fall back to the manual verification above. The adapter never calls a model or executes the returned request itself.
+- **Verify before editing.** A guarded read must report `success: true`, the matching `run_id`, and `checkpoint.review_before_editing: true`. Otherwise stop. A dangling or replaced run cannot resolve to the replacement's progress. An approval hold must be resolved separately. Even if there is no hold, review the Git diff, current files, approvals and actual test evidence; recovered progress is a prior record, not fresh verification. Continue passing the pinned run ID on explicit step mutations.
+- **Lifecycle/privacy.** The first matching call pins the run. Further calls to the same run reuse that tiny pointer; progress continues to live in the existing plan store. The private file contains only a scope digest and the observed run UUID. Scope includes the canonical workspace, branch (or detached commit if applicable), server alias, plan and slot. It is not an identity or authorization token. No project name/path, notes, test output, transcript, credential or approval state is copied into a pin. The adapter does not open the host's transcript path. Let the host supply only the fields needed. Do not forward an entire conversation. Use a fresh slot when explicitly choosing a different run; remove old pointer files in your dedicated private store when no longer needed.
+
+### Claude Code hook example (optional)
+
+[Claude Code's hooks reference](https://code.claude.com/docs/en/hooks) documents successful tool results on `PostToolUse` and additional context on `SessionStart`. In your **private, trusted settings** add the following entries alongside your existing hooks, after replacing all example paths, the plan ID and slot. Quotes around each argument are needed if a path contains spaces. Use an absolute path to your trusted Node executable for a locked-down host.
+
+```json
+{
+  "hooks": {
+    "PostToolUse": [{
+      "matcher": "^mcp__context-engine__(start_step|complete_step|fail_step|view_progress)$",
+      "hooks": [{"type":"command","command":"node /absolute/install/bin/context-engine-checkpoint.mjs claude --workspace /absolute/project --store /private/ce-pins --plan plan_123 --slot my-task"}]
+    }],
+    "SessionStart": [{
+      "matcher": "^(startup|resume|compact)$",
+      "hooks": [{"type":"command","command":"node /absolute/install/bin/context-engine-checkpoint.mjs claude --workspace /absolute/project --store /private/ce-pins --plan plan_123 --slot my-task"}]
+    }]
+  }
+}
+```
+
+A resume event adds only a short **read-only lookup instruction**. The host/model is not guaranteed to act on it. The adapter was exercised against the documented event shapes; no hosted model or commercial client session is required or implied. If your client exposes different events, translate its tool result and resume signal to the model-independent contract. If it has no supported lifecycle hooks, use explicit handoff instead. Remove the hook entries to turn the adapter off; saved plans and their progress are unaffected.
+
+**Try it without an account:** after `npm ci && npm run build`, run `node scripts/ci/session-checkpoint-smoke.mjs` from this checkout. Two fresh offline MCP clients open a disposable fictional workspace. The check deliberately replaces a plan in that workspace to verify that an old pointer fails closed. No hooks or settings are installed.

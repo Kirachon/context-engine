@@ -54,10 +54,10 @@ function truncateContent(content: string, maxChars: number): { content: string; 
   if (content.length <= maxChars) {
     return { content, truncated: false };
   }
-  return {
-    content: content.slice(0, maxChars),
-    truncated: true,
-  };
+  // Never split a valid surrogate pair at a UTF-16 character budget.
+  const edge = /[\uD800-\uDBFF]/.test(content[maxChars - 1] ?? '')
+    && /[\uDC00-\uDFFF]/.test(content[maxChars] ?? '') ? maxChars - 1 : maxChars;
+  return { content: content.slice(0, Math.max(0, edge)), truncated: true };
 }
 
 function buildItemFingerprint(kind: ContextPackItemKind, path: string | undefined, rank: number, content: string): string {
@@ -249,7 +249,9 @@ function applySizeAndBudgetLimits(
     const nextTotalChars = totalContentChars + trimmedContent.length;
     if (nextTotalChars > limits.maxTotalContentChars) {
       truncationReasons.add('max_total_content_chars');
-      break;
+      // This item does not fit, but a shorter relevant item later in the
+      // ordered, already-authorized bundle still might. Never fetch more.
+      continue;
     }
 
     const itemTokenCount =
@@ -259,19 +261,31 @@ function applySizeAndBudgetLimits(
 
     if (usedTokens + itemTokenCount > requestedTokenBudget) {
       truncationReasons.add('token_budget');
-      break;
+      continue;
     }
 
-    const item: ContextPackItem =
-      trimmedContent === sourceItem.content
-        ? sourceItem
-        : {
-            ...sourceItem,
-            content: trimmedContent,
-            token_count: itemTokenCount,
-            id: computeContextPackItemId(sourceItem.kind, sourceItem.path, sourceItem.rank, trimmedContent),
-          };
-
+    if (trimmedContent.length === 0 && sourceItem.content.length > 0) continue;
+    const rank = selected.length;
+    const changedContent = trimmedContent !== sourceItem.content;
+    const item: ContextPackItem = !changedContent && rank === sourceItem.rank ? sourceItem : {
+      ...sourceItem,
+      content: trimmedContent,
+      token_count: itemTokenCount,
+      id: computeContextPackItemId(sourceItem.kind, sourceItem.path, rank, trimmedContent),
+      rank,
+    };
+    if (changedContent && item.lines) {
+      // We are returning a prefix, not all the original lines. Never claim
+      // that an unparseable input range still describes the shortened text.
+      const range = /^(\d+)(?:-(\d+))?$/.exec(item.lines);
+      if (range) {
+        const start = Number(range[1]);
+        const end = start + (trimmedContent.replace(/\n$/, '').match(/\n/g)?.length ?? 0);
+        item.lines = `${start}-${end}`;
+      } else {
+        delete item.lines;
+      }
+    }
     selected.push(item);
     usedTokens += item.token_count;
     totalContentChars = nextTotalChars;
@@ -280,7 +294,7 @@ function applySizeAndBudgetLimits(
   const truncated = truncationReasons.size > 0 || selected.length < items.length;
 
   return {
-    items: selected.map((item, index) => ({ ...item, rank: index })),
+    items: selected,
     tokenBudget: {
       requested: requestedTokenBudget,
       used: usedTokens,

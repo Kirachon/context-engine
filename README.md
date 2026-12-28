@@ -125,6 +125,9 @@ This implementation follows a clean 5-layer architecture:
 - Index, search, and retrieve code and navigate symbols with local-native retrieval.
 - Inspect index status, graph fallback reasons, context selection, and provenance.
 - Save project knowledge, implementation plans, and explicitly recorded progress.
+- Review recorded decisions for due dates and differently worded guidance; these are review prompts, not automatically resolved conflicts.
+- Check code-change impact and discover existing test candidates without inventing filenames or claiming tests have passed.
+- Optionally capture a saved run identity through supported host lifecycle hooks and recover it using guarded plan reads.
 - Use a compact local plan outline or choose provider-backed planning and review.
 - Inspect the runtime tool inventory with `tool_manifest({})`. Use the actual tool list and schemas as the source of truth.
 
@@ -132,7 +135,7 @@ This implementation follows a clean 5-layer architecture:
 
 Context Engine is not an unlimited context window or an automatic transcript backup. Its index helps a new agent find relevant code. Saved plans and approved project memories help recover explicitly recorded decisions and progress.
 
-See [Session handoff](https://github.com/Kirachon/context-engine/blob/main/docs/SESSION_HANDOFF.md) for a manual checkpoint/resume workflow that works through MCP tools rather than a particular agent's compaction mechanism.
+See [Session handoff](https://github.com/Kirachon/context-engine/blob/main/docs/SESSION_HANDOFF.md) for a manual checkpoint/resume workflow that works through MCP tools rather than a particular agent's compaction mechanism. The same guide includes an optional host adapter. It records a run pointer only and cannot observe arbitrary edits or auto-authorize work. The [decision health guide](https://github.com/Kirachon/context-engine/blob/main/docs/MEMORY_OPERATIONS_RUNBOOK.md) and [impact analysis guide](https://github.com/Kirachon/context-engine/blob/main/docs/IMPACT_ANALYSIS_EVIDENCE.md) describe the new read-only review surfaces.
 
 ## Developer validation
 

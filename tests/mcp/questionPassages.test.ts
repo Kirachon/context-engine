@@ -72,7 +72,7 @@ describe('local question passage rollout', () => {
   const previous = { ...FEATURE_FLAGS };
   const env = {
     CE_RETRIEVAL_PROVIDER: 'local_native', CONTEXT_ENGINE_OFFLINE_ONLY: '1',
-    CE_RETRIEVAL_QUESTION_PASSAGES_V1: 'true', CE_PERF_PROFILE: 'default',
+    CE_RETRIEVAL_QUESTION_PASSAGES_V1: 'true', CE_RETRIEVAL_QUESTION_ACTIONS_V1: 'false', CE_PERF_PROFILE: 'default',
     CE_INTERNAL_REQUEST_CACHE: 'false', CE_WATCHER_POLICY_REFRESH: 'false',
   };
   const prior = Object.keys(env).map(key => [key, process.env[key]] as const);
@@ -282,6 +282,33 @@ describe('local question passage rollout', () => {
     expect(normal.getIndexStatus().isStale).toBe(false);
     expect((normal as any).getResultCacheFingerprint()).not.toBe((client as any).getResultCacheFingerprint());
     expect((await normal.localKeywordSearch(query, 5)).some(row => row.questionPassage)).toBe(false);
+  });
+
+  it('isolates the actions experiment from the original passages and freshness cache keys', async () => {
+    const question = 'Where can we cancel a shipment?';
+    fs.writeFileSync(path.join(root, 'a.ts'), 'export function countShipment() {}');
+    fs.writeFileSync(path.join(root, 'z.ts'), 'export function abortShipment() {}');
+    expect((await client.indexWorkspace()).errors).toEqual([]);
+    const read = async (c: ContextServiceClient) => (await handleCodebaseRetrieval({ query: question, top_k: 5 }, c))
+      .structuredContent as CodebaseRetrievalOutput;
+    const key = (c: ContextServiceClient, q = question) => (c as any).getResultCacheFingerprint(q);
+    const fresh = 'How does the shipment index become stale?';
+    delete process.env.CE_RETRIEVAL_QUESTION_ACTIONS_V1;
+    const pilot = new ContextServiceClient(root);
+    expect(pilot.getIndexStatus().isStale).toBe(false);
+    expect(key(pilot)).toMatch(/:question-passages-v1$/);
+    expect((await read(pilot)).results[0].file).toBe('a.ts');
+    process.env.CE_RETRIEVAL_QUESTION_ACTIONS_V1 = 'true';
+    const experiment = new ContextServiceClient(root);
+    expect(experiment.getIndexStatus().isStale).toBe(false);
+    expect(key(experiment)).toMatch(/:question-passages-actions-v1$/);
+    expect(key(experiment, fresh)).toBe(key(pilot, fresh));
+    expect((await read(experiment)).results[0].file).toBe('z.ts');
+    delete process.env.CE_RETRIEVAL_QUESTION_PASSAGES_V1;
+    const noPilot = new ContextServiceClient(root);
+    expect(noPilot.getIndexStatus().isStale).toBe(false);
+    expect(key(noPilot)).not.toMatch(/:question-passages/);
+    expect((noPilot as any).questionActions).toBe(false);
   });
 
   it('disables the experiment for incompatible runtime profiles', () => {

@@ -20,7 +20,7 @@ const definitionFixture = {
 
 const referencesFixture = [
   { path: 'src/caller.ts' },
-  { path: 'tests/target.test.ts' },
+  { path: 'tests/target.test.ts', chunkId: 'tests/target.test.ts#graph-ref-L3' },
 ];
 
 const callersFixture = [
@@ -35,7 +35,8 @@ describe('testDiscovery', () => {
   it('detects common test path patterns', () => {
     expect(isTestPath('tests/auth/login.test.ts')).toBe(true);
     expect(isTestPath('src/auth/__tests__/login.spec.ts')).toBe(true);
-    expect(isTestPath('src/auth/login.ts')).toBe(false);
+    for (const file of ['pkg/rates_test.go', 'test_rates.py', 'pkg/rates_test.py', 'tests/rates.rs', 'spec/model_spec.rb', 'PricingTests.cs', 'RatesTest.java', 'RatesTest.php']) expect(isTestPath(file)).toBe(true);
+    for (const file of ['src/auth/login.ts', 'tests/readme.md', 'tests/__fixtures__/sample.ts', 'src/rates.spec.ts.map']) expect(isTestPath(file)).toBe(false);
   });
 
   it('derives deterministic naming convention candidates for source files', () => {
@@ -53,7 +54,7 @@ describe('testDiscovery', () => {
     ]);
   });
 
-  it('discovers graph-backed and heuristic test candidates for a symbol', () => {
+  it('returns only observed test sites by default; no fabricated files', () => {
     const candidates = discoverTestCandidates({
       symbol: 'targetSymbol',
       definition: definitionFixture,
@@ -70,8 +71,8 @@ describe('testDiscovery', () => {
       })
     );
     expect(candidates.some((candidate) => candidate.path === 'tests/target.test.ts')).toBe(true);
-    expect(candidates.some((candidate) => candidate.path === 'src/target.test.ts')).toBe(true);
-    expect(candidates.some((candidate) => candidate.path === 'tests/caller.test.ts')).toBe(true);
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0]?.evidence).toBe('source_checked_graph');
   });
 
   it('builds runtime impact excluding test files', () => {
@@ -84,7 +85,7 @@ describe('testDiscovery', () => {
       })
     ).toEqual([
       { path: 'src/callee.ts', role: 'callee', symbol: 'childCall' },
-      { path: 'src/caller.ts', role: 'reference' },
+      { path: 'src/caller.ts', role: 'reference', roles: ['reference', 'caller'] },
       { path: 'src/target.ts', role: 'definition', symbol: 'targetSymbol' },
     ]);
   });
@@ -106,8 +107,7 @@ describe('testDiscovery', () => {
     expect(enrichment.runtime_impact).toHaveLength(3);
     expect(enrichment.recommended_validation[0]).toEqual(
       expect.objectContaining({
-        kind: 'test_command',
-        command: 'npm test -- --runInBand tests/target.test.ts',
+        kind: 'smoke_check',
       })
     );
     expect(enrichment.risks.some((risk) => risk.code === 'test_coverage_gap')).toBe(false);
@@ -135,6 +135,18 @@ describe('testDiscovery', () => {
     );
   });
 
+  it('distinguishes inferred from source-checked, including mismatched receipts and overlapping roles', () => {
+    const result = buildImpactAnalysisEnrichment({
+      symbol: 'targetSymbol', definition: definitionFixture,
+      references: [{ path: 'tests/billing.test.ts', chunkId: 'src/accounts.ts#graph-ref-L1' }],
+      callers: [{ file: 'src/both.ts' }], callees: [{ file: 'src/both.ts', calleeSymbol: 'helper' }],
+      riskLevel: 'low', riskReasons: [], degraded: false, degradedReasons: [],
+    });
+    expect(result.test_candidates).toEqual([expect.objectContaining({ evidence: 'navigation_match', confidence: 'medium' })]);
+    expect(result.test_candidates[0]).not.toHaveProperty('related_source');
+    expect(result.risks.map(r => r.code)).toEqual(expect.arrayContaining(['shared_runtime_module','test_coverage_gap']));
+  });
+
   it('normalizes Windows-style paths deterministically', () => {
     expect(normalizeAnalysisPath('src\\target.ts')).toBe('src/target.ts');
     expect(
@@ -151,6 +163,6 @@ describe('testDiscovery', () => {
         runtimeImpact: [{ path: 'src/target.ts', role: 'definition', symbol: 'targetSymbol' }],
         riskLevel: 'low',
       })[0]?.command
-    ).toBe('npm test -- --runInBand tests/target.test.ts');
+    ).toBeUndefined();
   });
 });

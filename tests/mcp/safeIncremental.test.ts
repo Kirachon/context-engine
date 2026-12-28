@@ -11,7 +11,7 @@ import { ContextServiceClient } from '../../src/mcp/serviceClient.js';
 describe('local incremental index publication', () => {
   const flags = { ...FEATURE_FLAGS };
   const tmp = fs.realpathSync(os.tmpdir());
-  const env = { CE_RETRIEVAL_PROVIDER: 'local_native', CONTEXT_ENGINE_OFFLINE_ONLY: '1', CE_WATCHER_POLICY_REFRESH: 'false' };
+  const env = { CE_RETRIEVAL_PROVIDER: 'local_native', CONTEXT_ENGINE_OFFLINE_ONLY: '1', CE_WATCHER_POLICY_REFRESH: 'false', CE_SKIP_UNCHANGED_INCREMENTAL_BATCH: 'false' };
   const previous = Object.keys(env).map(key => [key, process.env[key]] as const);
   let root: string;
   let client: ContextServiceClient;
@@ -44,6 +44,98 @@ describe('local incremental index publication', () => {
     if (root && path.dirname(fs.realpathSync(root)) === tmp && path.basename(root).startsWith('ce-inc-publish-')) {
       fs.rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  const enableNoopTrial = async () => {
+    process.env.CE_SKIP_UNCHANGED_INCREMENTAL_BATCH = 'true';
+    Object.assign(FEATURE_FLAGS, {
+      index_state_store: true, skip_unchanged_indexing: true, hash_normalize_eol: false,
+      rollout_kill_switch: false, retrieval_request_memo_v2: false, retrieval_hybrid_v1: false,
+      retrieval_chunk_search_v1: false, retrieval_sqlite_fts5_v1: false, retrieval_lancedb_v1: false,
+    });
+    // Rebuild once with the exact same feature flags used by the trial.
+    expect((await client.indexWorkspace({ force: true })).errors).toEqual([]);
+    expect(client.getIndexStatus().isStale).toBe(false);
+  };
+
+  it('skips a verified all-identical batch without rewriting artifacts or claiming a new index', async () => {
+    await enableNoopTrial();
+    const before = artifacts();
+    const lastIndexed = client.getIndexStatus().lastIndexed;
+    const graph = jest.spyOn(client as any, 'refreshGraphStore');
+    const result = await client.indexFiles(['a.ts', 'b.ts', 'a.ts']);
+    expect(result).toMatchObject({ indexed: 0, skipped: 2, unchangedSkipped: 2, errors: [], fileOutcomes: { unchanged: 2 } });
+    expect(artifacts()).toEqual(before);
+    expect(graph).not.toHaveBeenCalled();
+    expect(client.getIndexStatus().lastIndexed).toEqual(lastIndexed);
+  });
+
+  it('does not skip a same-size/time edit or a mixed changed/unchanged batch', async () => {
+    await enableNoopTrial();
+    const original = fs.statSync(file('a.ts'));
+    const version = store.load().version;
+    write('a.ts', first);
+    fs.utimesSync(file('a.ts'), original.atime, original.mtime);
+    const result = await client.indexFiles(['a.ts', 'b.ts']);
+    expect(result.indexed).toBe(2);
+    expect(store.load().version).toBe(version + 1);
+    expect(store.load().files['a.ts'].hash).toBe(hashIndexStateContent(first));
+    expect(client.getIndexStatus().isStale).toBe(false);
+  });
+
+  it('rejects an all-identical trial if a peer publishes while reading', async () => {
+    await enableNoopTrial();
+    const subject = client as any;
+    const read = subject.readFileContentsAsync.bind(client);
+    const peer = new ContextServiceClient(root);
+    let updated: ReturnType<typeof artifacts> | undefined;
+    jest.spyOn(subject, 'readFileContentsAsync').mockImplementationOnce(async (...args: unknown[]) => {
+      const result = await read(...args);
+      write('b.ts', second);
+      expect((await peer.indexFiles(['b.ts'])).errors).toEqual([]);
+      updated = artifacts();
+      return result;
+    });
+    await expect(client.indexFiles(['a.ts'])).rejects.toThrow(/index changed|source identity changed/i);
+    expect(artifacts()).toEqual(updated);
+  });
+
+  it('rejects no-op publication after an ignore change during the read', async () => {
+    await enableNoopTrial();
+    const before = artifacts();
+    const subject = client as any;
+    const read = subject.readFileContentsAsync.bind(client);
+    jest.spyOn(subject, 'readFileContentsAsync').mockImplementationOnce(async (...args: unknown[]) => {
+      const result = await read(...args);
+      write('.contextignore', 'a.ts\n');
+      return result;
+    });
+    await expect(client.indexFiles(['a.ts'])).rejects.toThrow(/access changed|source identity changed/i);
+    expect(artifacts()).toEqual(before);
+  });
+
+  (path.sep === '/' ? it : it.skip)('refuses a symlink substituted for formerly indexed regular text', async () => {
+    await enableNoopTrial();
+    const before = artifacts();
+    const bytes = fs.readFileSync(file('a.ts'));
+    fs.unlinkSync(file('a.ts'));
+    fs.writeFileSync(file('target.ts'), bytes);
+    fs.symlinkSync(file('target.ts'), file('a.ts'));
+    await expect(client.indexFiles(['a.ts'])).rejects.toThrow(/regular paths/i);
+    expect(artifacts()).toEqual(before);
+  });
+
+  it('keeps ordinary behavior when opt-in is disabled or EOL normalization is active', async () => {
+    await enableNoopTrial();
+    process.env.CE_SKIP_UNCHANGED_INCREMENTAL_BATCH = 'false';
+    const version = store.load().version;
+    expect((await client.indexFiles(['a.ts'])).indexed).toBe(1);
+    expect(store.load().version).toBe(version + 1);
+    process.env.CE_SKIP_UNCHANGED_INCREMENTAL_BATCH = 'true';
+    FEATURE_FLAGS.hash_normalize_eol = true;
+    expect((await client.indexWorkspace({ force: true })).errors).toEqual([]);
+    client.getIndexStatus();
+    expect((await client.indexFiles(['a.ts'])).indexed).toBe(1);
   });
 
   it('serializes overlapping updates on one client, without losing either change', async () => {

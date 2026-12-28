@@ -306,6 +306,7 @@ export const viewProgressTool: Tool = {
     type: 'object',
     properties: {
       plan_id: { type: 'string', description: 'Plan ID' },
+      expected_run_id: { type: 'string', description: 'Optional checkpoint guard: only read the previously observed run, not a replacement with the same plan ID.' },
     },
     required: ['plan_id'],
   },
@@ -575,6 +576,10 @@ export async function handleViewProgress(args: Record<string, unknown>): Promise
   const saved = await getPersistenceService().getRuntimeSnapshot(planId);
   if (!saved?.runtime?.execution) return operationFailureResponse(
     'No execution state found for plan', 'Initialize execution state for this plan, then retry.');
+  const guarded = args.expected_run_id !== undefined;
+  if (guarded && validateNonEmptyString(args.expected_run_id, 'expected_run_id must be a non-empty string') !== saved.runtime.run_id) {
+    return operationFailureResponse('Saved run changed', 'Review the current plan explicitly; this checkpoint does not identify that run.');
+  }
   const execService = new ExecutionTrackingService();
   try {
     const state = saved.runtime.execution;
@@ -583,6 +588,11 @@ export async function handleViewProgress(args: Record<string, unknown>): Promise
       success: true, progress: execService.getProgress(planId),
       ready_steps: state.ready_steps || [], current_steps: state.current_steps || [],
       run_id: saved.runtime.run_id,
+      ...(guarded ? { checkpoint: {
+        source: 'recorded_progress', plan_status: state.status,
+        approval_hold: saved.runtime.approvals.some(request => request.status !== 'approved'),
+        review_before_editing: true,
+      } } : {}),
     }, null, 2);
   } finally { execService.stopCleanupTimer(); }
 }

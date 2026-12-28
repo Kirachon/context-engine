@@ -230,9 +230,10 @@ export function findDraftConflicts(
         contradicted: isContradiction(candidate, approvedMemory),
       };
     })
+    // Rank witnesses, not unrelated or agreeing notes. A display cap must not mask a contradiction.
+    .filter((match) => match.contradicted)
     .sort((left, right) => right.relevance_score - left.relevance_score || left.approved_index - right.approved_index)
     .slice(0, Math.max(1, topN))
-    .filter((match) => match.contradicted)
     .map(({ contradicted: _contradicted, ...match }) => match);
 }
 
