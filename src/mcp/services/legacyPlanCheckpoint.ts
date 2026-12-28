@@ -6,6 +6,7 @@ import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import type { EnhancedPlanOutput, PersistedPlanMetadata, PlanExecutionState } from '../types/planning.js';
+import { workspaceGitEnv } from '../../workspace/gitBoundary.js';
 import { readPlanFile } from './planStoreSafety.js';
 
 export interface LegacyCheckpointFields {
@@ -26,32 +27,29 @@ export function hasLegacyCheckpoint(record: LegacyCheckpointFields): boolean {
     Object.prototype.hasOwnProperty.call(record, key));
 }
 function gitHead(root: string): string | null {
-  for (let dir = root; ; dir = path.dirname(dir)) {
-    const git = path.join(dir, '.git');
-    const entry = fs.lstatSync(git, { throwIfNoEntry: false });
-    if (entry) {
-      if (entry.isSymbolicLink()) throw invalid();
-      if (entry.isDirectory()) {
-        const headFile = path.join(git, 'HEAD');
-        if (dir !== root && !fs.lstatSync(headFile, { throwIfNoEntry: false })) return null;
-        const head = readPlanFile(headFile).trim();
-        if (/^(?:ref: refs\/heads\/\S+|[0-9a-f]{40}|[0-9a-f]{64})$/.test(head)) return head;
-      } else if (entry.isFile()) {
-        // Worktree/submodule: Git resolves the metadata; do not follow the raw pointer.
-        const env = { ...process.env };
-        for (const key of ['GIT_DIR','GIT_WORK_TREE','GIT_COMMON_DIR','GIT_INDEX_FILE','GIT_PREFIX']) delete env[key];
-        const run = (args: string[]) => spawnSync('git', args, { cwd: root, env, encoding: 'utf8', timeout: 2000, windowsHide: true });
-        const branch = run(['symbolic-ref', '--quiet', 'HEAD']);
-        if (branch.status === 0 && /^refs\/heads\/\S+$/.test(branch.stdout.trim())) return 'ref: ' + branch.stdout.trim();
-        if (branch.status === 1) {
-          const commit = run(['rev-parse', '--verify', 'HEAD']);
-          if (commit.status === 0 && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit.stdout.trim())) return commit.stdout.trim();
-        }
+  const git = path.join(root, '.git');
+  const entry = fs.lstatSync(git, { throwIfNoEntry: false });
+  if (entry) {
+    if (entry.isSymbolicLink()) throw invalid();
+    if (entry.isDirectory()) {
+      const headFile = path.join(git, 'HEAD');
+      const head = readPlanFile(headFile).trim();
+      if (/^(?:ref: refs\/heads\/\S+|[0-9a-f]{40}|[0-9a-f]{64})$/.test(head)) return head;
+    } else if (entry.isFile()) {
+      // Linked worktrees require a matching backlink; other gitfiles fail closed.
+      const env = workspaceGitEnv(root);
+      if (!env) throw invalid();
+      const run = (args: string[]) => spawnSync('git', args, { cwd: root, env, encoding: 'utf8', timeout: 2000, windowsHide: true });
+      const branch = run(['symbolic-ref', '--quiet', 'HEAD']);
+      if (branch.status === 0 && /^refs\/heads\/\S+$/.test(branch.stdout.trim())) return 'ref: ' + branch.stdout.trim();
+      if (branch.status === 1) {
+        const commit = run(['rev-parse', '--verify', 'HEAD']);
+        if (commit.status === 0 && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit.stdout.trim())) return commit.stdout.trim();
       }
-      throw invalid();
     }
-    if (path.dirname(dir) === dir) return null;
+    throw invalid();
   }
+  return null;
 }
 export function legacyCheckpointScope(workspace: string): string {
   const root = fs.realpathSync.native(workspace);

@@ -117,7 +117,7 @@ Context Engine MCP Server
 Usage: context-engine-mcp [options]
 
 Options:
-  --workspace, -w <path>   Workspace directory to index (default: current directory with git-root fallback)
+  --workspace, -w <path>   Workspace directory to index (default: exact current directory)
   --index, -i              Index on startup (stdio waits for client scope)
   --watch, -W              Enable filesystem watcher for incremental indexing
   --http                   Enable HTTP server (in addition to stdio)
@@ -189,7 +189,6 @@ Examples:
     workspaceResolution = await resolveWorkspacePath({
       explicitWorkspace: explicitWorkspacePath,
       cwd: process.cwd(),
-      logWarning: (message) => console.error(message),
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

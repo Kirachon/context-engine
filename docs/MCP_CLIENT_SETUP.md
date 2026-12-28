@@ -11,7 +11,15 @@ Follow the [source quick start](../README.md). You need:
 
 For example, on Windows: `D:\GitProjects\context-engine\dist\index.js` and `D:\GitProjects\your-project`.
 
-The server chooses a workspace at startup: an explicit `--workspace` first, otherwise the process's working directory or its nearest Git root. It does not infer the editor's current file. For a first connection, use both absolute paths and check the actual workspace before indexing. Reuse an auto-detecting client entry across projects only when the client launches a fresh process in the intended repo.
+### Source read privacy
+
+`.gitignore`, `.contextignore` and `.augment-ignore` choose what to discover and index. They are not confidentiality controls: an explicitly named, ignored generated file can still be read. By default the workspace-root `private/` subtree, credential-like names (including `.env*` environment files, private-key/keystore formats and credentials JSON/YAML), Git internals and private plan storage are not source. This is a name-based guard, not a content scanner for arbitrary files.
+
+To protect other paths, set `CE_PROTECTED_PATHS` in the server launch environment, e.g. `["staff-only","reports/draft.csv"]`. Entries are literal files or directory prefixes relative to the selected workspace, not Git patterns. Matching is case-insensitive on all platforms; a malformed setting refuses source reads. Restart after changing it. The policy applies to direct file reads, resource reads, and source discovery. Existing copies in a client, previously generated outputs or external indexes are not retroactively erased. Choose a private location for engine state and do not use a workspace writable by untrusted users. Hard links are not an access boundary.
+
+Repository-wide Git context and reviews require selection of the repository itself and authorization for the whole workspace. A normal subdirectory does not grant access to parent branch names, changes or diffs. A linked Git worktree with a matching backlink is supported; arbitrary Git pointers and submodules without a worktree backlink are not. A legacy bookmark tied to a broader parent branch is not silently reauthorized.
+
+The server chooses a workspace at startup: an explicit `--workspace` first, otherwise the process's exact working directory. A nested folder never implicitly authorizes its parent Git repository. It does not infer the editor's current file. For a first connection, use both absolute paths and check the actual workspace before indexing. Reuse an auto-detecting client entry across projects only when the client launches a fresh process in the intended repo.
 
 ## 2. Start with local retrieval
 

@@ -9,6 +9,7 @@
  */
 
 import crypto from 'crypto';
+import { captureGitGrant } from '../../workspace/gitBoundary.js';
 import type { ContextServiceClient } from '../serviceClient.js';
 import type { ReviewOptions } from '../types/codeReview.js';
 import type { EnterpriseReviewResult } from '../../reviewer/types.js';
@@ -494,8 +495,10 @@ async function runChunkedParallelGitReview(
 ): Promise<ChunkExecutionResult<ReviewGitDiffOutput> | null> {
   if (!isChunkedParallelEnabled()) return null;
 
+  const assertGrant = captureGitGrant(serviceClient);
   const workspacePath = serviceClient.getWorkspacePath();
   const diffResult = await loadGitDiffResult(args, workspacePath);
+  assertGrant();
   if (!diffResult.diff.trim() || diffResult.changed_files.length === 0) {
     throw buildEmptyReviewDiffScopeError(diffResult, 'review_git_diff');
   }
@@ -506,6 +509,7 @@ async function runChunkedParallelGitReview(
   }
 
   const chunkRuns = await runWithConcurrency(chunks, getReviewAutoParallelWorkers(), async (chunk) => {
+    assertGrant();
     try {
       const resultStr = await handleReviewGitDiff(
         {
@@ -526,6 +530,7 @@ async function runChunkedParallelGitReview(
     }
   });
 
+  assertGrant();
   const successful = chunkRuns
     .filter((run): run is { ok: true; output: ReviewGitDiffOutput } => run.ok)
     .map((run) => run.output);
@@ -610,6 +615,7 @@ export async function performReviewAuto(
     );
   }
   const { selected, rationale } = selectTool(args);
+  const assertGrant = selected === 'review_git_diff' ? captureGitGrant(serviceClient) : undefined;
   const responseVersion = args.response_version ?? 'v1';
   const useV2 = responseVersion === 'v2';
   const normalizedDiff = normalizeOptionalDiffInput(args.diff);
@@ -654,6 +660,7 @@ export async function performReviewAuto(
       );
       output = parseJsonOrThrow<EnterpriseReviewResult>(resultStr, 'review_diff output');
     }
+    assertGrant?.();
     const result: ReviewAutoResult = { selected_tool: selected, rationale, output };
     if (chunkExecution) {
       result.chunked_execution = chunkExecution;
@@ -701,6 +708,7 @@ export async function performReviewAuto(
     );
     output = parseJsonOrThrow<ReviewGitDiffOutput>(resultStr, 'review_git_diff output');
   }
+  assertGrant?.();
   const result: ReviewAutoResult = { selected_tool: selected, rationale, output };
   if (chunkExecution) {
     result.chunked_execution = chunkExecution;

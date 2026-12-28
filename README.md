@@ -58,7 +58,7 @@ See [client setup](https://github.com/Kirachon/context-engine/blob/main/docs/MCP
 3. Check the index state and freshness guidance. If indexing is needed, call `index_workspace({})` in the client and wait for completion. A saved marker alone is not proof that the current files were checked; use the status diagnostics and follow guidance for checked index state.
 4. Try `semantic_search({"query":"where is authentication handled?","top_k":5})`, then read or inspect the returned files in your project.
 
-By default, without `--workspace`, the process uses the nearest Git root when launched from a repository, or its current directory otherwise. This works across repos only when the client actually launches it in the intended project. It does not follow your editor tab or automatically switch projects once running. Restart with an explicit workspace when needed.
+By default, without `--workspace`, the process uses its exact current directory. It never widens a nested workspace to a parent repository. To use the whole repository, select its root explicitly. This works across repos only when the client actually launches it in the intended project. It does not follow your editor tab or automatically switch projects once running. Restart with an explicit workspace when needed.
 
 Missing or stale indexes can trigger background indexing when enabled. Set `CE_AUTO_INDEX_ON_STARTUP=false` in the client's server environment if you prefer to verify the workspace and index manually first.
 

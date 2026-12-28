@@ -1,0 +1,48 @@
+import { createHash } from 'node:crypto';
+import { Minimatch } from 'minimatch';
+
+// These basename patterns are case-insensitive, deny-only and apply at any depth.
+// Keep the git pathspecs and the filesystem checks generated from the same set.
+const names = ['.git', '.ssh', '.aws', '.gnupg', '.env', '.env.*', '*.pem', '*.key', '*.p12',
+  '*.jks', '*.keystore', 'id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519', '*.pfx', '.netrc',
+  'credentials.json', 'credentials.yaml', 'credentials.yml', '*secrets*.json', '*secrets*.yaml', '*secrets*.yml',
+  '.context-engine-plans', '.augment-plans', '.context-engine-memory-suggestions',
+  '.context-engine-*cache*.json', '.augment-*cache*.json', '.context-engine-*index*', '.augment-*index*',
+  '.context-engine-graph', '.context-engine-graph*.json', '.context-engine-lancedb', '.context-engine-discovery-manifest*.json'];
+const fixed = new Set(names.filter(name => !name.includes('*')));
+const compiled = names.filter(name => name.includes('*')).map(name => new Minimatch(name, { dot: true, nocase: true }));
+const canon = (s: string): string => s.replace(/\\/g, '/').toLowerCase().split('/').map(n => n.replace(/[. ]+$/, '')).join('/');
+const invalid = () => new Error('Invalid CE_PROTECTED_PATHS: expected a JSON array of literal workspace-relative paths. Source reads are blocked.');
+let last: { raw?: string; paths: string[]; fingerprint: string } | undefined;
+function policy() {
+  const raw = process.env.CE_PROTECTED_PATHS;
+  if (last && last.raw === raw) return last;
+  let values: unknown;
+  try { values = raw === undefined ? [] : JSON.parse(raw); } catch { throw invalid(); }
+  if (!Array.isArray(values) || values.length > 256) throw invalid();
+  const paths = ['private', '.context-engine/context-packs'];
+  for (const value of values) {
+    if (typeof value !== 'string' || value.length > 1024 || value !== value.trim() ||
+        /[:*?"<>|\x00-\x1f[\]]/.test(value)) throw invalid();
+    const parts = value.replace(/\\/g, '/').replace(/\/$/, '').split('/');
+    if (parts.some(s => !s || /[. ]$/.test(s))) throw invalid();
+    paths.push(canon(parts.join('/')));
+  }
+  const fingerprint = createHash('sha256').update(JSON.stringify(['read-policy-v1', names, paths])).digest('hex').slice(0,24);
+  return last = { raw, paths, fingerprint };
+}
+export function protectedPathFingerprint(): string { return policy().fingerprint; }
+export function isProtectedSourcePath(relative: string): boolean {
+  const { paths } = policy();
+  const normalized = canon(relative);
+  return normalized.includes(':') || paths.some(p => normalized === p || normalized.startsWith(p + '/')) ||
+    normalized.split('/').some(n => fixed.has(n) || compiled.some(m => m.match(n)));
+}
+
+/** Caller uses these for trusted Git status/show/diff commands only. */
+export function protectedGitExclusions(): string[] {
+  return [
+    ...policy().paths.map(p => ':(exclude,top,icase,literal)' + p),
+    ...names.flatMap(n => ['**/' + n, '**/' + n + '/**']).map(p => ':(exclude,top,icase,glob)' + p),
+  ];
+}
