@@ -25,7 +25,7 @@ import { featureEnabled } from '../config/features.js';
 import { envBool, envInt, envMs, envPerfProfile } from '../config/env.js';
 import { resetWatchedScope, watchedPolicy, watchedScope } from '../internal/discovery/watchedPolicy.js';
 import { checkPathEligibility } from '../internal/discovery/discoveryManifest.js';
-import { compileIgnoreRules, IgnoreGlobMatcher, type CompiledIgnoreRules } from '../internal/discovery/ignoreCompiler.js';
+import { compileIgnoreRules, IgnoreGlobMatcher, isPrivatePlanStorePath, PRIVATE_PLAN_STORE_DIRECTORY_NAMES, type CompiledIgnoreRules } from '../internal/discovery/ignoreCompiler.js';
 import { incCounter, observeDurationMs, setGauge } from '../metrics/metrics.js';
 import { formatRequestLogPrefix } from '../telemetry/requestContext.js';
 import { assertPathInsideWorkspace, resolveRealPathInsideWorkspace } from '../workspace/pathValidation.js';
@@ -70,7 +70,6 @@ import {
   publishIndexFile,
 } from './indexStateStore.js';
 import { isMemorySuggestionPath, MEMORY_SUGGESTIONS_DIR, MemorySuggestionStore } from './memorySuggestionStore.js';
-import { isPrivatePlanStorePath } from '../security/privatePlanPaths.js';
 import { filterDefaultMemories } from './memoryQuarantine.js';
 import {
   APPROVED_MEMORY_DIR, APPROVED_MEMORY_PATHS, hasApprovedMemoryState, isApprovedMemoryStatePath,
@@ -1356,7 +1355,7 @@ const DEFAULT_EXCLUDED_DIRS = new Set([
   '.webpack',
   '.esbuild',
   '.rollup.cache',
-  MEMORY_SUGGESTIONS_DIR, '.context-engine-plans', '.augment-plans',
+  MEMORY_SUGGESTIONS_DIR, ...PRIVATE_PLAN_STORE_DIRECTORY_NAMES,
 
   // === Temporary & Generated ===
   'tmp',

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { assessPathSafety, type PathSafetyReason } from './pathSafety.js';
-import { isPrivatePlanStorePath } from './privatePlanPaths.js';
+import { isPrivatePlanStorePath } from '../internal/discovery/ignoreCompiler.js';
 import { isSecretLikePath, sanitizeForPolicyLog, scanContentForSecrets } from './secretScanner.js';
 
 export type ContextSafetyMode = 'strict' | 'balanced' | 'permissive';
