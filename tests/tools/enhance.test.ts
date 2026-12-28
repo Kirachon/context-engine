@@ -559,6 +559,18 @@ Here is an enhanced version of the original instruction that is more specific an
       }, mockServiceClient as any)).rejects.toThrow(/authentication and valid provider configuration/i);
     });
 
+    it('explains intentional offline mode without asking the operator to authenticate', async () => {
+      mockServiceClient.searchAndAsk.mockRejectedValue(
+        new Error('Offline mode enforced (CONTEXT_ENGINE_OFFLINE_ONLY=1) does not allow CE_AI_PROVIDER=openai_session. Disable offline mode to use openai_session.')
+      );
+
+      const result = handleEnhancePrompt({
+        prompt: 'test local-only mode',
+      }, mockServiceClient as any);
+      await expect(result).rejects.toThrow(/AI enhancement is disabled while CONTEXT_ENGINE_OFFLINE_ONLY is enabled/i);
+      await expect(result).rejects.not.toThrow(/ensure your OpenAI session is authenticated/i);
+    });
+
     it('returns structured JSON metadata when CE_ENHANCE_PROMPT_RESPONSE_FORMAT=json and AI succeeds', async () => {
       process.env.CE_ENHANCE_PROMPT_RESPONSE_FORMAT = 'json';
       mockServiceClient.searchAndAsk.mockResolvedValue(

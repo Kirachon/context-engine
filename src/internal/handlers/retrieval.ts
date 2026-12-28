@@ -21,7 +21,7 @@ import type {
   RetrievalRerankGateState,
 } from './types.js';
 import { getInternalCache } from './performance.js';
-import { watchedScope } from '../discovery/watchedPolicy.js';
+import { handlerMemoScope } from './handlerMemoScope.js';
 
 const RETRIEVE_CACHE_KEY_VERSION = 'v2';
 
@@ -243,6 +243,7 @@ export async function internalRetrieveCode(
   serviceClient: ContextServiceClient,
   options?: InternalRetrieveOptions
 ): Promise<InternalRetrieveResult> {
+  const accessCurrent = serviceClient.captureLookupAccessScope?.();
   const normalizedScope = normalizePathScopeInput({
     includePaths: options?.includePaths,
     excludePaths: options?.excludePaths,
@@ -254,7 +255,8 @@ export async function internalRetrieveCode(
         excludePaths: normalizedScope.excludePaths,
       }
     : undefined;
-  const qualityGuardEnabled = featureEnabled('retrieval_quality_guard_v1');
+  const qualityGuardEnabled = featureEnabled('retrieval_quality_guard_v1') &&
+    serviceClient.canUseSavedRetrievalIndexes?.() !== false;
 
   const resolveResultWithOptionalFallback = async (): Promise<InternalRetrieveResult> => {
     const start = Date.now();
@@ -303,6 +305,7 @@ export async function internalRetrieveCode(
       }
     }
 
+    if (serviceClient.isLookupPolicyCurrent?.() === false || accessCurrent?.() === false) results = [];
     const signals = summarizeSignals(results as Array<{ matchType?: string; retrievalSource?: string }>);
     const rankingDiagnostics = buildRankingDiagnostics(results as Array<{
       relevanceScore?: number;
@@ -358,16 +361,16 @@ export async function internalRetrieveCode(
       && (normalizedOptions?.perQueryTopK ?? normalizedOptions?.topK ?? 10) <= 10
     ? serviceClient.getQuestionMemoScope?.(query) : undefined;
   const generation = passageScope();
-  if (normalizedOptions?.bypassCache || generation === null) {
+  const scope = handlerMemoScope(serviceClient);
+  if (normalizedOptions?.bypassCache || generation === null || scope === null) {
     return resolveResultWithOptionalFallback();
   }
 
   const cache = getInternalCache();
-  const scope = watchedScope(serviceClient);
   const key = buildRetrieveCacheKey(query, serviceClient, normalizedOptions);
-  const cacheKey = generation ? JSON.stringify([scope, generation, key]) : scope ? JSON.stringify([scope, key]) : key;
+  const cacheKey = JSON.stringify([scope, generation, key]);
   const cached = cache.get<InternalRetrieveResult>(cacheKey);
-  if (cached) {
+  if (cached && accessCurrent?.() !== false) {
     const cacheFlow = createRetrievalFlowContext(query, {
       signal: normalizedOptions?.signal,
       metadata: {
@@ -415,7 +418,7 @@ export async function internalRetrieveCode(
   // an aborted signal is only a narrow tail race -- but skip the cache
   // publication defensively rather than rely solely on that upstream
   // rejection.
-  if (options?.signal?.aborted !== true && scope === watchedScope(serviceClient) && generation === passageScope()) {
+  if (options?.signal?.aborted !== true && scope === handlerMemoScope(serviceClient) && generation === passageScope()) {
     cache.set(cacheKey, stripFlowMetadata(output));
   }
   return output;

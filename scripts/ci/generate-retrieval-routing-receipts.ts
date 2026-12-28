@@ -236,16 +236,21 @@ async function collectRoutingReceiptRollup(args: CliArgs): Promise<RoutingReceip
     process.env.CE_PERF_PROFILE = args.perfProfile;
   }
 
+  // This opt-in proof command must exercise a verified local generation, not
+  // the intentionally unverified marker-only default used by ordinary clients.
   const { ContextServiceClient } = await import('../../src/mcp/serviceClient.js');
   const client = new ContextServiceClient(args.workspace);
   const statusBefore = client.getIndexStatus();
-  const shouldRefreshIndex =
-    !statusBefore ||
-    statusBefore.status !== 'idle' ||
-    typeof statusBefore.fileCount !== 'number' ||
-    statusBefore.fileCount === 0;
-  if (shouldRefreshIndex) {
+  if (statusBefore.isStale || statusBefore.freshnessCheckIncomplete ||
+      statusBefore.status !== 'idle' || !statusBefore.fileCount ||
+      !client.canUseSavedRetrievalIndexes()) {
     await client.indexWorkspace();
+  }
+  const verifiedStatus = client.getIndexStatus();
+  if (verifiedStatus.isStale || verifiedStatus.freshnessCheckIncomplete ||
+      verifiedStatus.status !== 'idle' || !verifiedStatus.fileCount ||
+      !client.canUseSavedRetrievalIndexes()) {
+    throw new Error('Routing receipt requires a verified current source index; refresh indexing and retry.');
   }
 
   const cases = getDatasetCases(dataset, selectedDatasetId);
@@ -326,6 +331,8 @@ async function run(): Promise<number> {
         `Holdout artifact dataset does not match routing receipt dataset (holdout=${String(holdoutDatasetId)} fixture=${datasetInfo.datasetId}).`
       );
     }
+    // Set before the provenance module imports the immutable feature snapshot.
+    process.env.CE_INDEX_STATE_STORE = 'true';
     const { resolveCommitSha, resolveEnvFingerprint, resolveFeatureFlagsSnapshot, resolveWorkspaceFingerprint } =
       await import('./bench-provenance.js');
     const commitSha = resolveCommitSha();
@@ -336,6 +343,7 @@ async function run(): Promise<number> {
       workspace: path.resolve(args.workspace),
       dataset_id: args.datasetId ?? null,
       CE_PERF_PROFILE: process.env.CE_PERF_PROFILE ?? null,
+      CE_INDEX_STATE_STORE: process.env.CE_INDEX_STATE_STORE ?? null,
       CE_RETRIEVAL_DECLARATION_ROUTING_V1: process.env.CE_RETRIEVAL_DECLARATION_ROUTING_V1 ?? null,
       declaration_routing_enabled: args.declarationRoutingEnabled ? 'true' : 'false',
       CE_RETRIEVAL_SHADOW_COMPARE_ENABLED: process.env.CE_RETRIEVAL_SHADOW_COMPARE_ENABLED ?? null,

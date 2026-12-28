@@ -180,7 +180,7 @@ internalPromptEnhancer(prompt, serviceClient): string
 - ❌ Retrieval logic
 - ❌ Formatting decisions
 
-**Tools Exposed** (38 total):
+**Selected tool families** (historical enumeration; see the live `tool_manifest` / `tools/list` for the current inventory):
 
 #### Core Context Tools
 1. **index_workspace** - Index workspace files
@@ -347,14 +347,14 @@ Layer 3 maintains no state. Each tool call is independent.
 
 ### 4. Agent-Agnostic
 
-No LLM-specific logic anywhere in the stack. Works with any MCP client.
+Local retrieval is exposed through the agent-agnostic MCP interface. Model-assisted server workflows are a separate provider boundary; the current provider is OpenAI session via Codex CLI. Clients need working MCP/tool support.
 
 ### 5. Local-First
 
-- No cloud dependencies
-- No exposed network ports
-- No data leaves the machine
-- All processing happens locally
+- Local-native indexing, retrieval and symbol navigation use workspace-local state.
+- The default stdio transport does not open an HTTP listener; HTTP is an explicit transport option.
+- Provider-backed operations can launch Codex CLI and send context to its service. External source grounding is an explicit optional network operation. The client can independently send results to its own model.
+- See [provider privacy and network boundaries](docs/providers/privacy-boundary.md); use offline mode, avoid external grounding, and apply OS network policy when a hard egress boundary is required.
 
 ## Planning Mode Architecture (v1.4.0+)
 
@@ -544,15 +544,15 @@ These can be added **without architectural changes**:
 
 ### Authentication
 
-- Uses configured provider session/environment when AI-assisted flows are enabled
-- No credentials stored in code
-- Session file: `~/.augment/session.json`
+- Local retrieval does not require an internal AI provider login.
+- AI-assisted workflows use the configured OpenAI session provider through the Codex CLI; the separately installed provider handles its own session/authentication.
+- Do not place credentials in code or indexable files.
 
 ### Data Privacy
 
-- All data stays local
-- No legacy-provider network dependency in active local-native retrieval paths
-- No telemetry or tracking
+- The active local-native retrieval path does not depend on the legacy provider.
+- The distinction between local and provider-backed tools is described in [the privacy boundary](docs/providers/privacy-boundary.md).
+- Optional telemetry/observability settings and the MCP client's own model transport must be considered separately; no absolute no-egress guarantee is implied.
 
 ### Input Validation
 

@@ -11,6 +11,7 @@ import { evaluateContextResourcePolicy } from '../../src/security/contextPolicy.
 import {
   RootsManager,
   parseFileRootUri,
+  refreshRootsFromClient,
 } from '../../src/mcp/roots/rootsManager.js';
 
 function toFileUri(absolutePath: string): string {
@@ -207,4 +208,76 @@ describe('RootsManager', () => {
     expect(parseFileRootUri(toFileUri(absolutePath))).toBe(path.normalize(absolutePath));
     expect(parseFileRootUri('https://example.com/not-a-root')).toBeNull();
   });
+
+  it('distinguishes unsupported roots from a negotiated empty scope, including resource reads', () => {
+    const workspaceDir = createWorkspace({
+      'src/allowed.ts': 'export const fictional = true;',
+      'docs/blocked.md': 'fictional resource',
+    });
+    const manager = new RootsManager(workspaceDir);
+    const context = {
+      workspaceRoot: workspaceDir,
+      get allowedRoots() { return manager.getAllowedRootsForPolicy(); },
+    };
+    const read = (file: string) => readPolicyEnforcedFileResource(
+      'context-engine://files/' + encodeURIComponent(file), context
+    );
+    expect(context.allowedRoots).toBeUndefined();
+    expect(manager.isRefreshPending()).toBe(false);
+    expect(() => read('docs/blocked.md')).not.toThrow();
+    manager.configureFromClientCapabilities({ roots: { listChanged: true } });
+    expect(manager.isEnforcementActive()).toBe(true);
+    expect(manager.getIndexingRoots()).toEqual([]);
+    expect(manager.isRefreshPending()).toBe(true);
+    expect(context.allowedRoots).toEqual([]);
+    expect(() => read('src/allowed.ts')).toThrow(/blocked by context policy/i);
+    expect(evaluateContextResourcePolicy({
+      workspaceRoot: workspaceDir, requestedPath: 'src/not-created.ts', allowedRoots: [],
+    }).receipts[0]?.reason).toBe('outside_client_root');
+    manager.updateRoots([{ uri: toFileUri(path.join(workspaceDir, 'src')) }]);
+    expect(manager.isRefreshPending()).toBe(false);
+    expect(() => read('src/allowed.ts')).not.toThrow();
+    expect(() => read('docs/blocked.md')).toThrow(/blocked by context policy/i);
+    manager.updateRoots([]);
+    expect(manager.isRefreshPending()).toBe(false);
+    expect(() => read('src/allowed.ts')).toThrow(/blocked by context policy/i);
+    manager.updateRoots([{ uri: 'https://example.invalid/root' }]);
+    expect(context.allowedRoots).toEqual([]);
+    expect(() => read('src/allowed.ts')).toThrow(/blocked by context policy/i);
+    manager.configureFromClientCapabilities({});
+    expect(() => read('docs/blocked.md')).not.toThrow();
+  });
+
+  it('fences old roots during refresh and ignores a delayed older list response', async () => {
+    const workspaceDir = createWorkspace({
+      'src/allowed.ts': 'export const fictional = true;',
+      'docs/blocked.md': 'fictional resource',
+    });
+    const manager = new RootsManager(workspaceDir);
+    manager.configureFromClientCapabilities({ roots: { listChanged: true } });
+    manager.updateRoots([{ uri: toFileUri(workspaceDir) }]);
+    const previous = manager.getAllowedRoots();
+    let resolveFirst!: (value: { roots: { uri: string }[] }) => void;
+    const first = refreshRootsFromClient({
+      listRoots: () => new Promise(resolve => { resolveFirst = resolve; }),
+    }, manager);
+    expect(manager.getAllowedRoots()).not.toBe(previous);
+    expect(manager.isRefreshPending()).toBe(true);
+    expect(manager.isRelativePathAllowed('docs/blocked.md')).toBe(false);
+    await expect(refreshRootsFromClient({
+      listRoots: async () => ({ roots: [{ uri: toFileUri(path.join(workspaceDir, 'src')) }] }),
+    }, manager)).resolves.toMatchObject({ accepted: true });
+    resolveFirst({ roots: [{ uri: toFileUri(workspaceDir) }] });
+    await expect(first).resolves.toBeNull();
+    expect(manager.isRefreshPending()).toBe(false);
+    expect(manager.isRelativePathAllowed('src/allowed.ts')).toBe(true);
+    expect(manager.isRelativePathAllowed('docs/blocked.md')).toBe(false);
+    await expect(refreshRootsFromClient({
+      listRoots: async () => { throw new Error('fictional unavailable'); },
+    }, manager)).rejects.toThrow('fictional unavailable');
+    expect(manager.getAllowedRootsForPolicy()).toEqual([]);
+    expect(manager.isRefreshPending()).toBe(true);
+    expect(manager.isRelativePathAllowed('src/allowed.ts')).toBe(false);
+  });
+
 });

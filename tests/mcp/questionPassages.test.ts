@@ -315,6 +315,11 @@ describe('local question passage rollout', () => {
     expect(await client.localKeywordSearch(query, 5, { bypassCache: true })).toEqual([]);
     expect(read).toHaveBeenCalledTimes(150);
     read.mockClear();
+    // Keep the read-count spy, but use real eligible paths so the final
+    // filesystem/ignore verification is not testing invented files.
+    fs.writeFileSync(path.join(root,'plain.ts'),'// empty');
+    fs.mkdirSync(path.join(root,'artifacts'), { recursive: true });
+    fs.writeFileSync(path.join(root,'artifacts','collector.ts'),body);
     files.mockResolvedValue(['plain.ts', 'artifacts/collector.ts']);
     const rows = await client.localKeywordSearch(query, 5, { bypassCache: true });
     expect(rows[0].path).toBe('artifacts/collector.ts');

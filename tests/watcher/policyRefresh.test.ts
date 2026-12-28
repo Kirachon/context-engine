@@ -164,8 +164,8 @@ describe('watcher: changing only root ignore rules', () => {
     mkdirSync(control);
     await emit('change', '.gitignore');
     expect(indexed()).toEqual(before);
-    expect(await mcp(active)).toEqual(before);
-    expect(await bypass(new ContextServiceClient(root))).toEqual(before);
+    expect(await mcp(active)).toEqual([]);
+    expect(await bypass(new ContextServiceClient(root))).toEqual([]);
     rmSync(control, { recursive: true });
     writeFileSync(control, '*.ts\n');
     await emit('change', '.gitignore');
@@ -187,8 +187,10 @@ describe('watcher: changing only root ignore rules', () => {
       scan.mockRestore();
     }
     expect(indexed()).toEqual(all);
-    expect(await mcp(active)).toEqual(all);
-    expect(await bypass(new ContextServiceClient(root))).toEqual(all);
+    // A known tighter policy must not disclose the previous source set
+    // while reconciliation is pending. The persisted index survives.
+    expect(await mcp(active)).toEqual([]);
+    expect(await bypass(new ContextServiceClient(root))).toEqual([]);
     await emit('change', '.contextignore');
     expect(indexed()).toEqual(all.slice(1));
     expect(await mcp(active)).toEqual(all.slice(1));
@@ -216,7 +218,7 @@ describe('watcher: changing only root ignore rules', () => {
     const read = () => internalContextBundle(query, active, {
       includeMemories: false, includeSummaries: false, includeRelated: false, minRelevance: 0, maxFiles: 10,
     });
-    await read();
+    await expect(read()).rejects.toThrow(/access changed|policy changed/i);
     expect(sorted((await read()).files.map(file => file.path))).toEqual(['src/a.ts', 'src/keep.ts']);
     expect(calls).toHaveBeenCalledTimes(2);
   });

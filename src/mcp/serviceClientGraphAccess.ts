@@ -107,6 +107,19 @@ export class ServiceClientGraphAccess {
     };
   }
 
+  // Never force hydration or clone a complete graph for the optional fast rescue.
+  peekUniqueExactDefinition(symbol: string, getIndexedFiles: () => Record<string, { hash: string }> | null) {
+    return this.graphStore?.getUniqueExactDefinition(symbol, getIndexedFiles) ?? null;
+  }
+
+  peekExactRawHashProof(manifestGeneration: string) {
+    const store = this.graphStore;
+    const generation = this.cacheGeneration;
+    const proof = store?.getExactRawHashProof(manifestGeneration);
+    return proof ? (relativePath: string) => store === this.graphStore && generation === this.cacheGeneration
+      ? proof(relativePath) : undefined : null;
+  }
+
   getStore(): Promise<WorkspacePersistentGraphStore | null> {
     // A cold read is not an unavailable store. Readers, refresh and clear
     // must all wait for this same validation instead of skipping work.

@@ -70,6 +70,8 @@ export class RootsManager {
   private listChangedSupported = false;
   private enforcementActive = false;
   private allowedRoots: string[] = [];
+  private refreshGeneration = 0;
+  private refreshPending = false;
 
   constructor(workspacePath: string) {
     this.workspacePath = path.resolve(workspacePath);
@@ -81,10 +83,32 @@ export class RootsManager {
   configureFromClientCapabilities(capabilities?: { roots?: ClientRootsCapability }): void {
     this.rootsSupported = Boolean(capabilities?.roots);
     this.listChangedSupported = Boolean(capabilities?.roots?.listChanged);
-    if (!this.rootsSupported) {
-      this.enforcementActive = false;
-      this.allowedRoots = [];
-    }
+    // Clients without roots keep single-workspace behavior. Once a client
+    // explicitly negotiates roots, no paths are authorized until its list arrives.
+    this.refreshGeneration += 1;
+    this.enforcementActive = this.rootsSupported;
+    this.refreshPending = this.rootsSupported;
+    this.allowedRoots = [];
+  }
+
+  /** A changed list may revoke paths. Fence the old scope while its replacement
+   * is in flight, and never allow a delayed older reply to reinstate it. */
+  beginRootsRefresh(): number | null {
+    if (!this.rootsSupported) return null;
+    this.enforcementActive = true;
+    this.refreshPending = true;
+    this.allowedRoots = [];
+    return ++this.refreshGeneration;
+  }
+
+  completeRootsRefresh(generation: number, roots: readonly Root[]): RootsUpdateResult | null {
+    if (!this.rootsSupported || generation !== this.refreshGeneration) return null;
+    return this.updateRoots(roots);
+  }
+
+  /** Distinguish unknown/pending scope from a confirmed empty scope for index publication. */
+  isRefreshPending(): boolean {
+    return this.refreshPending;
   }
 
   isRootsSupported(): boolean {
@@ -170,8 +194,10 @@ export class RootsManager {
       }
     }
 
+    this.refreshGeneration += 1;
     this.allowedRoots = dedupeRoots(acceptedRoots);
     this.enforcementActive = true;
+    this.refreshPending = false;
 
     return {
       accepted: true,
@@ -239,12 +265,11 @@ export async function refreshRootsFromClient(
   server: Pick<Server, 'listRoots'>,
   rootsManager: RootsManager
 ): Promise<RootsUpdateResult | null> {
-  if (!rootsManager.isRootsSupported()) {
-    return null;
-  }
+  const generation = rootsManager.beginRootsRefresh();
+  if (generation === null) return null;
 
   const result = await server.listRoots();
-  return rootsManager.updateRoots(result.roots ?? []);
+  return rootsManager.completeRootsRefresh(generation, result.roots ?? []);
 }
 
 export function attachRootsHandlers(

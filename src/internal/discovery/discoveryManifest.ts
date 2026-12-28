@@ -44,6 +44,15 @@ export interface DiscoveryManifest {
 
 export type DiscoveryIgnoreOptions = Omit<IgnoreCompilerOptions, 'workspacePath'>;
 
+/** Internal strict proof policy. Never use timestamps as content evidence. */
+export interface StrictDiscoveryVerification {
+  readonly expectedRawHash: (relativePath: string) => string | undefined;
+  readonly signal?: AbortSignal;
+  readonly hashConcurrency?: 4 | 8 | 16;
+  /** Cooperative bounded reads only on positively identified local Linux filesystems. */
+  readonly cooperativeLocalReads?: boolean;
+}
+
 export interface RunDiscoveryOptions {
   readonly workspacePath: string;
   /** Absolute directories to walk. Defaults to `[workspacePath]` when omitted/empty. */
@@ -51,6 +60,7 @@ export interface RunDiscoveryOptions {
   readonly ignore?: DiscoveryIgnoreOptions;
   /** Publication consumers must distinguish unreadable entries from deletions. */
   readonly readMode?: 'strict' | 'best-effort';
+  readonly strictVerification?: StrictDiscoveryVerification;
 }
 
 export interface DiscoveryRunResult {
@@ -98,9 +108,9 @@ function isFileSegmentExcluded(
   return ignoreRules.matchesIgnoreRule(relativeFilePath, 'file');
 }
 
-async function hashFileContent(absolutePath: string): Promise<string | null> {
+async function hashFileContent(absolutePath: string, signal?: AbortSignal): Promise<string | null> {
   try {
-    const contents = await fs.promises.readFile(absolutePath);
+    const contents = signal ? await fs.promises.readFile(absolutePath, { signal }) : await fs.promises.readFile(absolutePath);
     return crypto.createHash('sha256').update(contents).digest('hex');
   } catch {
     return null;
@@ -114,7 +124,93 @@ const PARALLEL_FILE_LIMIT = 1024 * 1024;
 
 type HashCandidate = { absolutePath: string; relativePath: string };
 
-async function flushStrictHashes(batch: HashCandidate[], results: Map<string, string>): Promise<void> {
+// Small raw proofs on known local Linux filesystems avoid per-file libuv
+// scheduling overhead. Unknown/network filesystems, Windows, and large files
+// retain the asynchronous verifier. The event loop yields after each batch
+// and after a 4ms slice; a single slow OS operation is not preemptible.
+const LOCAL_LINUX_FS_TYPES = new Set([0xef53, 0x58465342, 0x794c7630, 0x01021994]);
+const SMALL_PROOF_LIMIT = 64 * 1024;
+
+async function cooperativeProofDevice(workspacePath: string, verification?: StrictDiscoveryVerification): Promise<number | undefined> {
+  if (!verification?.cooperativeLocalReads || process.platform !== 'linux' ||
+      typeof fs.promises.statfs !== 'function' || typeof fs.constants.O_NOFOLLOW !== 'number' ||
+      typeof fs.constants.O_NONBLOCK !== 'number') return undefined;
+  try {
+    if (!LOCAL_LINUX_FS_TYPES.has((await fs.promises.statfs(workspacePath)).type)) return undefined;
+    const device = (await fs.promises.stat(workspacePath)).dev;
+    return Number.isSafeInteger(device) ? device : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Read a bounded regular file through a no-follow descriptor. Any identity
+ * or size change fails closed. Only exactly the observed bytes are hashed. */
+function hashSmallLocalFile(absolutePath: string, expected: fs.Stats): string {
+  // O_NONBLOCK prevents a replacement FIFO from blocking the event loop
+  // between lstat and open; fstat then rejects the non-regular descriptor.
+  const fd = fs.openSync(absolutePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const opened = fs.fstatSync(fd);
+    if (!opened.isFile() || opened.dev !== expected.dev || opened.ino !== expected.ino ||
+        !opened.ino || opened.size !== expected.size || opened.size > SMALL_PROOF_LIMIT) {
+      throw new Error('Incomplete discovery: source identity changed.');
+    }
+    // One extra byte detects growth without allowing unbounded allocation.
+    const bytes = Buffer.allocUnsafe(opened.size + 1);
+    let count = 0;
+    while (count < bytes.length) {
+      const read = fs.readSync(fd, bytes, count, bytes.length - count, null);
+      if (!read) break;
+      count += read;
+    }
+    const final = fs.fstatSync(fd);
+    if (count !== opened.size || final.size !== opened.size || !final.isFile() ||
+        final.dev !== opened.dev || final.ino !== opened.ino ||
+        final.mtimeMs !== opened.mtimeMs || final.ctimeMs !== opened.ctimeMs) {
+      throw new Error('Incomplete discovery: source changed while reading.');
+    }
+    return crypto.createHash('sha256').update(bytes.subarray(0, count)).digest('hex');
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+async function flushCooperativeProof(
+  batch: HashCandidate[], results: Map<string, string>,
+  verification: StrictDiscoveryVerification, device: number,
+): Promise<void> {
+  let sliceStart = performance.now();
+  for (const file of batch) {
+    verification.signal?.throwIfAborted();
+    const stats = fs.lstatSync(file.absolutePath);
+    if (!stats.isFile()) throw new Error('Incomplete discovery: could not inspect an eligible file.');
+    const hash = stats.dev === device && stats.ino && Number.isSafeInteger(stats.ino) && stats.size <= SMALL_PROOF_LIMIT
+      ? hashSmallLocalFile(file.absolutePath, stats)
+      : await hashFileContent(file.absolutePath, verification.signal);
+    verification.signal?.throwIfAborted();
+    if (hash === null || verification.expectedRawHash(file.relativePath) !== hash) {
+      throw new Error('Current discovery does not match the expected raw content.');
+    }
+    results.set(file.relativePath, hash);
+    if (performance.now() - sliceStart >= 4) {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      verification.signal?.throwIfAborted();
+      sliceStart = performance.now();
+    }
+  }
+  // Even dense trees of tiny files yield so the caller can cancel.
+  await new Promise<void>(resolve => setImmediate(resolve));
+  verification.signal?.throwIfAborted();
+  batch.length = 0;
+}
+
+
+async function flushStrictHashes(batch: HashCandidate[], results: Map<string, string>, verification?: StrictDiscoveryVerification, cooperativeDevice?: number): Promise<void> {
+  verification?.signal?.throwIfAborted();
+  if (verification && cooperativeDevice !== undefined) {
+    return flushCooperativeProof(batch, results, verification, cooperativeDevice);
+  }
   // lstat does not follow a replacement symlink. This is a scheduling hint,
   // never a substitute for checking the bytes, even at an unchanged mtime.
   let parallel = batch.length > 1;
@@ -128,13 +224,19 @@ async function flushStrictHashes(batch: HashCandidate[], results: Map<string, st
     }
   }
 
+  verification?.signal?.throwIfAborted();
   // hashFileContent converts failures to null, so Promise.all drains the
   // entire batch before we reject. Apply in traversal order, not I/O order:
   // distinct Unicode names can tie under the final localeCompare sort.
-  const hashes = parallel ? await Promise.all(batch.map(file => hashFileContent(file.absolutePath))) : null;
+  const hashes = parallel ? await Promise.all(batch.map(file => hashFileContent(file.absolutePath, verification?.signal))) : null;
+  verification?.signal?.throwIfAborted();
   for (const [index, file] of batch.entries()) {
-    const hash = hashes ? hashes[index] : await hashFileContent(file.absolutePath);
+    const hash = hashes ? hashes[index] : await hashFileContent(file.absolutePath, verification?.signal);
+    verification?.signal?.throwIfAborted();
     if (hash === null) throw new Error('Incomplete discovery: could not read an eligible file.');
+    if (verification && verification.expectedRawHash(file.relativePath) !== hash) {
+      throw new Error('Current discovery does not match the expected raw content.');
+    }
     results.set(file.relativePath, hash);
   }
   batch.length = 0;
@@ -145,8 +247,19 @@ async function walkDirectory(
   relativeDirPath: string,
   ignoreRules: CompiledIgnoreRules,
   results: Map<string, string>,
-  strict: boolean
+  strict: boolean,
+  verification?: StrictDiscoveryVerification,
+  cooperativeDevice?: number
 ): Promise<void> {
+  verification?.signal?.throwIfAborted();
+  // Do not synchronously inspect files within a different mounted filesystem.
+  // Directory metadata for switching strategies is obtained asynchronously.
+  if (cooperativeDevice !== undefined) {
+    const directory = await fs.promises.lstat(absoluteDirPath);
+    if (!directory.isDirectory()) throw new Error('Incomplete discovery: directory identity changed.');
+    if (directory.dev !== cooperativeDevice) cooperativeDevice = undefined;
+    verification?.signal?.throwIfAborted();
+  }
   let entries: fs.Dirent[];
   try {
     entries = await fs.promises.readdir(absoluteDirPath, { withFileTypes: true });
@@ -158,7 +271,9 @@ async function walkDirectory(
   entries.sort((left, right) => left.name.localeCompare(right.name));
 
   const pending: HashCandidate[] = [];
+  const batchSize = verification?.hashConcurrency === 16 ? 16 : verification?.hashConcurrency === 8 ? 8 : STRICT_HASH_BATCH_SIZE;
   for (const entry of entries) {
+    verification?.signal?.throwIfAborted();
     const absoluteEntryPath = path.join(absoluteDirPath, entry.name);
     const relativeEntryPath = relativeDirPath ? `${relativeDirPath}/${entry.name}` : entry.name;
 
@@ -189,8 +304,8 @@ async function walkDirectory(
       if (isDirectorySegmentExcluded(ignoreRules, relativeEntryPath, entry.name)) {
         continue;
       }
-      if (pending.length) await flushStrictHashes(pending, results);
-      await walkDirectory(absoluteEntryPath, relativeEntryPath, ignoreRules, results, strict);
+      if (pending.length) await flushStrictHashes(pending, results, verification, cooperativeDevice);
+      await walkDirectory(absoluteEntryPath, relativeEntryPath, ignoreRules, results, strict, verification, cooperativeDevice);
       continue;
     }
 
@@ -202,15 +317,20 @@ async function walkDirectory(
         continue;
       }
       if (strict) {
+        // An unexpected eligible path already invalidates the proof. Refuse
+        // before reading it; earlier directory batches remain fully drained.
+        if (verification && verification.expectedRawHash(relativeEntryPath) === undefined) {
+          throw new Error('Current discovery contains an unexpected eligible path.');
+        }
         pending.push({ absolutePath: absoluteEntryPath, relativePath: relativeEntryPath });
-        if (pending.length === STRICT_HASH_BATCH_SIZE) await flushStrictHashes(pending, results);
+        if (pending.length === batchSize) await flushStrictHashes(pending, results, verification, cooperativeDevice);
       } else {
         const hash = await hashFileContent(absoluteEntryPath);
         if (hash !== null) results.set(relativeEntryPath, hash);
       }
     }
   }
-  if (pending.length) await flushStrictHashes(pending, results);
+  if (pending.length) await flushStrictHashes(pending, results, verification, cooperativeDevice);
 }
 
 function normalizeRootLabel(workspacePath: string, absoluteRoot: string): string {
@@ -232,18 +352,23 @@ function resolveIndexingRoots(workspacePath: string, indexingRoots?: readonly st
  * scanning a subroot never changes the shape of the resulting paths.
  */
 export async function runFullDiscovery(options: RunDiscoveryOptions): Promise<DiscoveryRunResult> {
+  if (options.strictVerification && options.readMode !== 'strict') throw new Error('Raw proof requires strict discovery.');
+  options.strictVerification?.signal?.throwIfAborted();
   const workspacePath = path.resolve(options.workspacePath);
   const ignoreRules = compileIgnoreRules({ workspacePath, ...options.ignore }, options.readMode);
   const absoluteRoots = resolveIndexingRoots(workspacePath, options.indexingRoots);
+  const cooperativeDevice = options.strictVerification?.cooperativeLocalReads
+    ? await cooperativeProofDevice(workspacePath, options.strictVerification) : undefined;
 
   const results = new Map<string, string>();
   for (const absoluteRoot of absoluteRoots) {
     const relativeRootPath = normalizeRootLabel(workspacePath, absoluteRoot);
     await walkDirectory(
-      absoluteRoot, relativeRootPath === '.' ? '' : relativeRootPath, ignoreRules, results, options.readMode === 'strict'
+      absoluteRoot, relativeRootPath === '.' ? '' : relativeRootPath, ignoreRules, results, options.readMode === 'strict', options.strictVerification, cooperativeDevice
     );
   }
 
+  options.strictVerification?.signal?.throwIfAborted();
   const files = [...results.entries()]
     .map(([filePath, hash]) => ({ path: filePath, hash }))
     .sort((left, right) => left.path.localeCompare(right.path));

@@ -1,7 +1,8 @@
-import * as fs from 'fs';
-import * as path from 'path';
+import { readApprovedMemoryFile, splitApprovedMemoryEntries, type ApprovedMemoryFile } from '../approvedMemoryFiles.js';
+import { compileIgnoreRules } from '../../internal/discovery/ignoreCompiler.js';
+import { scanContentForSecrets } from '../../security/secretScanner.js';
 
-import type { CompletePlanState, EnhancedPlanStep } from '../types/planning.js';
+import type { CompletePlanState, EnhancedPlanStep, StepExecutionState } from '../types/planning.js';
 import {
   readPersistedPlanState,
   type PersistedPlanStateReadReason,
@@ -46,6 +47,8 @@ export interface HandoffStepSummary {
   description: string;
   acceptance_criteria: string[];
   linked_files: string[];
+  completion_notes?: string;
+  files_modified?: string[];
 }
 
 export interface SharedHandoffPayload {
@@ -65,6 +68,7 @@ export interface SharedHandoffPayload {
 export type ApprovedMemoriesReadResult = {
   ok: true;
   memories: HandoffMemoryRecord[];
+  unavailable?: boolean;
 };
 
 export type ReviewFindingsReadResult =
@@ -135,7 +139,7 @@ function compareMemoryRecords(left: HandoffMemoryRecord, right: HandoffMemoryRec
     || left.content.localeCompare(right.content);
 }
 
-function summarizeStep(step: EnhancedPlanStep): HandoffStepSummary {
+function summarizeStep(step: EnhancedPlanStep, state?: StepExecutionState): HandoffStepSummary {
   const linkedFiles = new Set<string>();
   for (const file of step.files_to_modify ?? []) linkedFiles.add(file.path);
   for (const file of step.files_to_create ?? []) linkedFiles.add(file.path);
@@ -147,6 +151,8 @@ function summarizeStep(step: EnhancedPlanStep): HandoffStepSummary {
     description: step.description,
     acceptance_criteria: [...(step.acceptance_criteria ?? [])],
     linked_files: [...linkedFiles].sort((left, right) => left.localeCompare(right)),
+    ...(state?.notes ? { completion_notes: state.notes } : {}),
+    ...(state?.files_modified?.length ? { files_modified: [...state.files_modified] } : {}),
   };
 }
 
@@ -172,52 +178,42 @@ function collectPlanLinkedFiles(planState: CompletePlanState, approvedMemories: 
   return [...linkedFiles].sort((left, right) => left.localeCompare(right));
 }
 
+function eligibleStepNumbers(planState: CompletePlanState, kind: 'current' | 'ready'): number[] {
+  if (planState.execution.status === 'completed' || planState.execution.status === 'failed') return [];
+  const states = planState.execution.steps ?? [];
+  const declared = kind === 'current' ? planState.execution.current_steps ?? [] : planState.execution.ready_steps ?? [];
+  const status = kind === 'current' ? 'in_progress' : 'ready';
+  return declared.filter(stepNumber => getStepByNumber(planState, stepNumber) &&
+    (states.length === 0 || states.some(step => step.step_number === stepNumber && step.status === status)));
+}
+
 function buildNextActions(planState: CompletePlanState, currentStep: HandoffStepSummary | null): string[] {
   const actions: string[] = [];
-
-  if (currentStep) {
-    actions.push(`Continue step ${currentStep.step_number}: ${currentStep.title}`);
-  }
-
-  const readySteps = (planState.execution.ready_steps ?? [])
-    .map((stepNumber) => getStepByNumber(planState, stepNumber))
-    .filter((step): step is EnhancedPlanStep => Boolean(step));
-
-  for (const step of readySteps) {
-    if (actions.length >= 3) break;
-    if (currentStep && step.step_number === currentStep.step_number) continue;
-    actions.push(`Queue step ${step.step_number}: ${step.title}`);
-  }
-
-  if (actions.length === 0) {
-    const executionOrder = planState.plan.dependency_graph?.execution_order ?? [];
-    const completed = new Set(
-      (planState.execution.steps ?? [])
-        .filter((step) => step.status === 'completed')
-        .map((step) => step.step_number)
-    );
-    const nextStepNumber = executionOrder.find((stepNumber) => !completed.has(stepNumber))
-      ?? planState.plan.steps?.[0]?.step_number;
-    const nextStep = nextStepNumber !== undefined ? getStepByNumber(planState, nextStepNumber) : undefined;
-    if (nextStep) {
-      actions.push(`Start step ${nextStep.step_number}: ${nextStep.title}`);
+  for (const request of planState.pending_approvals ?? []) {
+    if (request.status === 'pending' && actions.length < 3) {
+      actions.push(`Review pending approval ${request.id}: ${request.summary}`);
     }
   }
-
+  // Approval requests are advisory workflow records, not tool permissions. Still,
+  // the handoff must not recommend starting more work while a review is pending.
+  if (actions.length || planState.execution.status === 'completed' || planState.execution.status === 'failed') return actions;
+  const current = eligibleStepNumbers(planState, 'current');
+  if (currentStep && actions.length < 3) {
+    actions.push(`${current.includes(currentStep.step_number) ? 'Continue' : 'Start'} step ${currentStep.step_number}: ${currentStep.title}`);
+  }
+  for (const number of eligibleStepNumbers(planState, 'ready')) {
+    if (actions.length >= 3) break;
+    if (currentStep?.step_number === number) continue;
+    const step = getStepByNumber(planState, number)!;
+    actions.push(`Queue step ${step.step_number}: ${step.title}`);
+  }
+  if (actions.length === 0 && (planState.execution.steps ?? []).some(step => step.status === 'blocked' || step.status === 'failed' || step.status === 'pending')) {
+    actions.push('No ready step is recorded. Review dependencies, failures, or pending work before continuing.');
+  }
   return actions;
 }
 
-function parsePersistedMemoryFile(category: MemoryCategory, filePath: string, relativePath: string): HandoffMemoryRecord[] {
-  const content = fs.readFileSync(filePath, 'utf-8');
-  const lines = content.split(/\r?\n/u);
-  let cursor = 0;
-
-  if (/^#\s+/u.test(lines[0] ?? '')) {
-    cursor += 1;
-    while (cursor < lines.length && (lines[cursor] ?? '').trim().length > 0) cursor += 1;
-    while (cursor < lines.length && (lines[cursor] ?? '').trim().length === 0) cursor += 1;
-  }
-
+function parsePersistedMemoryFile(category: MemoryCategory, content: string, relativePath: string): HandoffMemoryRecord[] {
   const records: HandoffMemoryRecord[] = [];
   let title: string | undefined;
   let contentLines: string[] = [];
@@ -260,8 +256,8 @@ function parsePersistedMemoryFile(category: MemoryCategory, filePath: string, re
     metadata = new Map<string, string>();
   };
 
-  for (let index = cursor; index < lines.length; index += 1) {
-    const rawLine = lines[index] ?? '';
+  for (const entry of splitApprovedMemoryEntries(content)) {
+    for (const rawLine of entry.split(/\r?\n/u)) {
     const line = rawLine.trim();
 
     const headingMatch = /^###\s+\[[^\]]+\]\s+(.+)$/u.exec(line);
@@ -273,7 +269,11 @@ function parsePersistedMemoryFile(category: MemoryCategory, filePath: string, re
 
     const metadataMatch = /^-\s+\[meta\]\s+([a-z_]+)\s*:\s*(.+)$/iu.exec(line);
     if (metadataMatch) {
-      metadata.set(metadataMatch[1]!.toLowerCase(), metadataMatch[2]!.trim());
+      const key = metadataMatch[1]!.toLowerCase();
+      const value = metadataMatch[2]!.trim();
+      if (key === 'priority') {
+        if (metadata.get(key) !== 'archive') metadata.set(key, value.toLowerCase());
+      } else metadata.set(key, value);
       continue;
     }
 
@@ -303,9 +303,9 @@ function parsePersistedMemoryFile(category: MemoryCategory, filePath: string, re
     }
 
     contentLines.push(line);
+    }
+    flush();
   }
-
-  flush();
   return records;
 }
 
@@ -322,68 +322,61 @@ export type { PersistedPlanStateReadResult, PersistedPlanStateReadReason };
 
 export function readPersistedApprovedMemories(
   workspacePath: string,
-  options: { includeArchive?: boolean } = {}
+  options: { includeArchive?: boolean; readCategory?: (relativePath: string) => ApprovedMemoryFile | undefined } = {}
 ): ApprovedMemoriesReadResult {
-  const memoriesDir = path.join(workspacePath, MEMORIES_DIR);
-  if (!fs.existsSync(memoriesDir)) {
-    return { ok: true, memories: [] };
-  }
-
   const memories: HandoffMemoryRecord[] = [];
-  for (const [category, fileName] of Object.entries(CATEGORY_FILES) as Array<[MemoryCategory, string]>) {
-    const filePath = path.join(memoriesDir, fileName);
-    if (!fs.existsSync(filePath)) {
-      continue;
+  let unavailable = false;
+  const readCategory = options.readCategory ?? ((relativePath: string) => {
+    const rules = compileIgnoreRules({ workspacePath }, 'strict');
+    if (rules.matchesIgnoreRule(MEMORIES_DIR, 'directory') || rules.matchesIgnoreRule(relativePath, 'file')) {
+      throw new Error('Approved memory category unavailable under current workspace policy.');
     }
-    memories.push(...parsePersistedMemoryFile(category, filePath, `${MEMORIES_DIR}/${fileName}`));
+    return readApprovedMemoryFile(workspacePath, relativePath);
+  });
+  for (const [category, fileName] of Object.entries(CATEGORY_FILES) as Array<[MemoryCategory, string]>) {
+    const relativePath = `${MEMORIES_DIR}/${fileName}`;
+    try {
+      const data = readCategory(relativePath);
+      if (!data) continue;
+      if (scanContentForSecrets(data.content).contentHasSecrets) throw new Error('Approved memory category unavailable.');
+      memories.push(...parsePersistedMemoryFile(category, data.content, relativePath));
+    } catch {
+      if (!options.readCategory) throw new Error('Approved memory category unavailable under current policy or file safety limits.');
+      unavailable = true;
+    }
   }
-
-  // Hard-exclude archive-priority memories from default handoff ranking (non-destructive:
-  // the underlying .memories files are untouched; pass includeArchive: true for explicit
-  // archive access).
   const defaultMemories = filterDefaultMemories(memories, options);
   defaultMemories.sort(compareMemoryRecords);
-  return {
-    ok: true,
-    memories: defaultMemories,
-  };
+  return { ok: true, memories: defaultMemories, ...(unavailable ? { unavailable: true } : {}) };
+}
+
+export function selectRecentReviewFindings(
+  memories: HandoffMemoryRecord[],
+  options: { planId?: string; linkedFiles?: string[]; limit?: number } = {}
+): HandoffMemoryRecord[] {
+  const candidates = memories.filter(memory => memory.subtype === 'review_finding');
+  const linkedCandidates = candidates.filter(record => matchesPlanOrFiles(record, options.planId, options.linkedFiles));
+  const hasFilters = Boolean(options.planId) || Boolean(options.linkedFiles?.length);
+  return [...(hasFilters ? linkedCandidates : candidates)]
+    .sort((left, right) =>
+      compareIsoDateDesc(left.updated_at || left.created_at, right.updated_at || right.created_at)
+      || compareMemoryRecords(left, right))
+    .slice(0, options.limit ?? 5);
 }
 
 export function readRecentReviewFindings(
   workspacePath: string,
-  options: {
-    planId?: string;
-    linkedFiles?: string[];
-    limit?: number;
-    includeArchive?: boolean;
-  } = {}
+  options: { planId?: string; linkedFiles?: string[]; limit?: number; includeArchive?: boolean } = {}
 ): ReviewFindingsReadResult {
   try {
     const approved = readPersistedApprovedMemories(workspacePath, { includeArchive: options.includeArchive });
-    const candidates = approved.memories.filter((memory) => memory.subtype === 'review_finding');
-    if (candidates.length === 0) {
-      return { ok: true, findings: [] };
-    }
-
-    const linkedCandidates = candidates.filter((record) => matchesPlanOrFiles(record, options.planId, options.linkedFiles));
-    const hasFilters = Boolean(options.planId) || Boolean(options.linkedFiles?.length);
-    const selectedPool = hasFilters ? linkedCandidates : candidates;
-    const selected = [...selectedPool]
-      .sort((left, right) =>
-        compareIsoDateDesc(left.updated_at || left.created_at, right.updated_at || right.created_at)
-        || compareMemoryRecords(left, right))
-      .slice(0, options.limit ?? 5);
-
-    return {
-      ok: true,
-      findings: selected,
-    };
-  } catch (error) {
+    return { ok: true, findings: selectRecentReviewFindings(approved.memories, options) };
+  } catch {
     return {
       ok: false,
       reason: 'findings_unavailable',
       findings: [],
-      message: error instanceof Error ? error.message : String(error),
+      message: 'Approved memories unavailable under current policy or file safety limits.',
     };
   }
 }
@@ -403,12 +396,10 @@ export function composeSharedHandoffPayload(input: {
     .map((stepNumber) => getStepByNumber(input.planState, stepNumber))
     .filter((step): step is EnhancedPlanStep => Boolean(step))
     .sort((left, right) => left.step_number - right.step_number)
-    .map(summarizeStep);
+    .map(step => summarizeStep(step, input.planState.execution.steps.find(state => state.step_number === step.step_number)));
 
-  const currentStepNumber = input.planState.execution.current_steps?.[0]
-    ?? input.planState.execution.ready_steps?.[0]
-    ?? input.planState.plan.dependency_graph?.execution_order?.find((stepNumber) => !completedStepNumbers.has(stepNumber))
-    ?? input.planState.plan.steps?.[0]?.step_number;
+  const currentStepNumber = eligibleStepNumbers(input.planState, 'current')[0]
+    ?? eligibleStepNumbers(input.planState, 'ready')[0];
   const currentStep = currentStepNumber !== undefined
     ? getStepByNumber(input.planState, currentStepNumber)
     : undefined;

@@ -11,8 +11,28 @@ async function flushFanoutScheduling(): Promise<void> {
 describe('retrieve fanout concurrency guardrails', () => {
   const originalEnv = { ...process.env };
   const originalMetrics = FEATURE_FLAGS.metrics;
+  const mib = 1024 * 1024;
+
+  beforeEach(() => {
+    // These assertions exercise fanout under normal pressure. A long Jest run
+    // may itself exceed the real runtime's conservative RSS guardrail.
+    process.env.CE_MEMORY_PRESSURE_RSS_ELEVATED_BYTES = String(1280 * mib);
+    process.env.CE_MEMORY_PRESSURE_RSS_HIGH_BYTES = String(1536 * mib);
+    process.env.CE_MEMORY_PRESSURE_RSS_CRITICAL_BYTES = String(1792 * mib);
+    process.env.CE_MEMORY_PRESSURE_HEAP_ELEVATED_RATIO = '0.8';
+    process.env.CE_MEMORY_PRESSURE_HEAP_HIGH_RATIO = '0.88';
+    process.env.CE_MEMORY_PRESSURE_HEAP_CRITICAL_RATIO = '0.94';
+    jest.spyOn(process, 'memoryUsage').mockReturnValue({
+      rss: 512 * mib,
+      heapTotal: 32 * mib,
+      heapUsed: 8 * mib,
+      external: 0,
+      arrayBuffers: 0,
+    });
+  });
 
   afterEach(() => {
+    jest.restoreAllMocks();
     process.env = { ...originalEnv };
     FEATURE_FLAGS.metrics = originalMetrics;
   });
@@ -97,6 +117,44 @@ describe('retrieve fanout concurrency guardrails', () => {
     expect(metricsText).toMatch(/context_engine_retrieval_fanout_execution_seconds_bucket\{[^}]*backend="semantic"[^}]*\}\s+\d+/);
     expect(metricsText).toContain('context_engine_retrieval_fanout_observed_max_queue_depth');
     expect(metricsText).toContain('context_engine_retrieval_fanout_concurrency_limit');
+  });
+
+  it('retains the runtime fanout and variant caps under critical pressure', async () => {
+    jest.mocked(process.memoryUsage).mockReturnValue({
+      rss: 1900 * mib,
+      heapTotal: 32 * mib,
+      heapUsed: 8 * mib,
+      external: 0,
+      arrayBuffers: 0,
+    });
+    const search = jest.fn(async (query: string) => [
+      { path: query, content: query, relevanceScore: 0.5, lines: '1-1' },
+    ]);
+    const flow = createRetrievalFlowContext('auth login service flow');
+    const results = await retrieve('auth login service flow', {
+      semanticSearch: search,
+    } as any, {
+      enableExpansion: true,
+      rewriteMode: 'v2',
+      profile: 'rich',
+      maxVariants: 4,
+      fanoutConcurrency: 12,
+      enableDense: false,
+      enableLexical: false,
+      enableFusion: false,
+      enableRerank: false,
+      flow,
+    });
+
+    expect(search).toHaveBeenCalledTimes(1);
+    expect(results).toHaveLength(1);
+    expect(flow.metadata).toMatchObject({
+      fanoutConcurrencyCap: 1,
+      fanoutVariantCount: 1,
+      fanoutBackendCount: 1,
+      fanoutPlannedTasks: 1,
+      fanoutObservedMaxInFlight: 1,
+    });
   });
 
   it('keeps result ordering stable across different fanout caps', async () => {

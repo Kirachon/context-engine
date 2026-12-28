@@ -1,23 +1,18 @@
-import { afterEach, describe, expect, it } from '@jest/globals';
+import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
+import { ContextServiceClient } from '../../src/mcp/serviceClient.js';
 import { FEATURE_FLAGS } from '../../src/config/features.js';
 import { createDraftSuggestionRecord } from '../../src/mcp/memorySuggestions.js';
 import { MemorySuggestionStore } from '../../src/mcp/memorySuggestionStore.js';
 import { handleReviewMemorySuggestions } from '../../src/mcp/tools/memoryReview.js';
 
-function createMockServiceClient(workspacePath: string, options?: { failIndex?: boolean }) {
-  return {
-    getWorkspacePath: () => workspacePath,
-    indexFiles: async () => {
-      if (options?.failIndex) {
-        throw new Error('index follow-up failed');
-      }
-      return { indexed: 1, skipped: 0, errors: [], duration: 1 };
-    },
-  } as any;
+function createMockServiceClient(workspacePath: string, options?: { failReadback?: boolean }) {
+  const client = new ContextServiceClient(workspacePath);
+  if (options?.failReadback) jest.spyOn(client, 'readApprovedMemoryFile').mockReturnValue(undefined);
+  return client;
 }
 
 describe('review_memory_suggestions tool', () => {
@@ -81,7 +76,7 @@ describe('review_memory_suggestions tool', () => {
     }
   });
 
-  it('marks approved drafts as promoted_pending_index when indexing follow-up fails', async () => {
+  it('marks approved drafts as promoted_pending_index when policy-checked readback cannot verify availability', async () => {
     FEATURE_FLAGS.memory_suggestions_v1 = true;
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ce-memory-review-pending-index-'));
     const store = new MemorySuggestionStore(tmp);
@@ -92,7 +87,7 @@ describe('review_memory_suggestions tool', () => {
         source_type: 'review_outputs',
         source_ref: 'review://2',
         category: 'facts',
-        content: 'A durable memory write can succeed even if reindexing needs a retry.',
+        content: 'A durable memory write can succeed even if verified readback needs a retry.',
         score_breakdown: {
           repetition: 1,
           directive_strength: 0.8,
@@ -108,7 +103,7 @@ describe('review_memory_suggestions tool', () => {
       const response = JSON.parse(
         await handleReviewMemorySuggestions(
           { action: 'approve', session_id: 'session-2' },
-          createMockServiceClient(tmp, { failIndex: true })
+          createMockServiceClient(tmp, { failReadback: true })
         )
       ) as { success: boolean; updated_drafts?: Array<{ state: string }> };
 

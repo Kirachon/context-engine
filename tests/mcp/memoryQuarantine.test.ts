@@ -85,22 +85,7 @@ describe('serviceClient default memory retrieval quarantine', () => {
         'utf-8'
       );
 
-      const archivedContent = [
-        '### [2026-01-01] Archived fact',
-        '- Old Auggie-era claim that should not leak into default retrieval.',
-        '- [meta] priority: archive',
-        '- [meta] subtype: quarantine',
-      ].join('\n');
-      const currentContent = [
-        '### [2026-01-01] Current fact',
-        '- The retrieval runtime is local-native.',
-        '- [meta] priority: critical',
-      ].join('\n');
-
-      jest.spyOn(isolatedClient as any, 'semanticSearch').mockResolvedValue([
-        { path: '.memories/facts.md', content: currentContent, relevanceScore: 0.8 },
-        { path: '.memories/facts.md', content: archivedContent, relevanceScore: 0.95 },
-      ]);
+      jest.spyOn(isolatedClient, 'semanticSearch').mockResolvedValue([]);
 
       const bundle = await isolatedClient.getContextForPrompt('quarantine default retrieval test', {
         maxFiles: 1,
@@ -224,9 +209,7 @@ describe('repository .memories/** Auggie-era quarantine (real files)', () => {
   });
 
   it('keeps list_memories (explicit archive access) showing raw archived content', async () => {
-    const mockClient = {
-      getWorkspacePath: () => REPO_ROOT,
-    } as any;
+    const mockClient = new ContextServiceClient(REPO_ROOT);
 
     const factsListing = await handleListMemories({ category: 'facts' }, mockClient);
     expect(factsListing).toContain('facts.md');

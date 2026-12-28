@@ -46,6 +46,7 @@ exports[`plan management contract snapshots captures end-to-end management handl
       "skipped_steps": 0,
       "total_steps": 2,
     },
+    "run_id": "<run-id>",
     "step": {
       "completed_at": "<fixed-time>",
       "duration_ms": 0,
@@ -62,7 +63,7 @@ exports[`plan management contract snapshots captures end-to-end management handl
     "success": true,
   },
   "delete_plan": {
-    "file_path": "<workspace>/.context-engine-plans/plan_contract.plan.json",
+    "file_path": "<workspace>/.context-engine-plans/plan_contract--rev-<revision-id>.plan.json",
     "plan_id": "plan_contract",
     "success": true,
   },
@@ -79,6 +80,7 @@ exports[`plan management contract snapshots captures end-to-end management handl
       "skipped_steps": 1,
       "total_steps": 2,
     },
+    "run_id": "<run-id>",
     "step": {
       "completed_at": "<fixed-time>",
       "error": "intentional failure",
@@ -94,7 +96,7 @@ exports[`plan management contract snapshots captures end-to-end management handl
     "plans": [
       {
         "created_at": "<fixed-time>",
-        "file_path": "<workspace>/.context-engine-plans/plan_contract.plan.json",
+        "file_path": "<workspace>/.context-engine-plans/plan_contract--rev-<revision-id>.plan.json",
         "goal": "Plan v2",
         "id": "plan_contract",
         "name": "Plan V2",
@@ -225,6 +227,7 @@ Start contract flow
       "summary": "Approve step 1: Step 1",
       "type": "step",
     },
+    "run_id": "<run-id>",
     "success": true,
   },
   "respond_approval": {
@@ -357,16 +360,17 @@ Start contract flow
     "success": true,
   },
   "save_plan_v1": {
-    "file_path": "<workspace>/.context-engine-plans/plan_contract.plan.json",
+    "file_path": "<workspace>/.context-engine-plans/plan_contract--rev-<revision-id>.plan.json",
     "plan_id": "plan_contract",
     "success": true,
   },
   "save_plan_v2": {
-    "file_path": "<workspace>/.context-engine-plans/plan_contract.plan.json",
+    "file_path": "<workspace>/.context-engine-plans/plan_contract--rev-<revision-id>.plan.json",
     "plan_id": "plan_contract",
     "success": true,
   },
   "start_step": {
+    "run_id": "<run-id>",
     "step": {
       "retry_count": 0,
       "started_at": "<fixed-time>",
@@ -414,6 +418,7 @@ Start contract flow
       "total_steps": 2,
     },
     "ready_steps": [],
+    "run_id": "<run-id>",
     "success": true,
   },
 }

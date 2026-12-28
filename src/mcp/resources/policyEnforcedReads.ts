@@ -1,9 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { ErrorCode, McpError, type ReadResourceResult } from '@modelcontextprotocol/sdk/types.js';
-import type { ContextPackItem, ContextPackV3 } from '../../context/types/contextPack.js';
+import { DEFAULT_CONTEXT_PACK_LIMITS, type ContextPackItem, type ContextPackV3 } from '../../context/types/contextPack.js';
 import type { ContextServiceClient } from '../serviceClient.js';
 import {
+  DEFAULT_MAX_FILE_SIZE_BYTES,
   evaluateContextResourcePolicy,
   formatPolicyReceiptForLog,
   type ContextPolicyEvaluation,
@@ -24,6 +25,7 @@ export interface ResourceReadContext {
   workspaceRoot: string;
   mode?: ContextSafetyMode;
   serviceClient?: Pick<ContextServiceClient, 'symbolDefinition'>;
+  /** undefined = legacy unrestricted workspace; [] = negotiated deny-all. */
   allowedRoots?: readonly string[];
 }
 
@@ -264,6 +266,23 @@ export async function readPolicyEnforcedSymbolResource(
 
   const evaluation = enforcePolicyForPath(uri, definition.file, resolvedContext);
   resolveExistingFile(uri, evaluation);
+  // A definition may carry a cached snippet, not exactly the current file bytes.
+  // Never publish a sensitive snapshot just because its live file is safe now.
+  const snippet = definition.snippet;
+  if (typeof snippet === 'string' &&
+      (snippet.length > DEFAULT_MAX_FILE_SIZE_BYTES || scanContentForSecrets(snippet).contentHasSecrets)) {
+    const mode = resolvedContext.mode ?? 'balanced';
+    const oversized = snippet.length > DEFAULT_MAX_FILE_SIZE_BYTES;
+    const action = oversized || mode === 'strict' ? 'block' : 'redact';
+    throw resourcePolicyBlockedError(uri, {
+      allowed: false, action,
+      receipts: [{
+        policyId: 'context-resource-policy', action,
+        reason: oversized ? 'large_file' : 'content_secret', path: definition.file,
+        message: 'Symbol snapshot is not safe to publish.', mode,
+      }],
+    });
+  }
 
   return buildTextResourceContents(
     uri,
@@ -285,6 +304,90 @@ export async function readPolicyEnforcedSymbolResource(
   );
 }
 
+/** Bound scans of already-stored payloads; normal assembled packs use the same
+ * item/aggregate defaults. Reject malformed or oversized text without echoing it. */
+const PACK_READ_LIMIT_MESSAGE = 'Saved context pack exceeds safe read limits or is malformed.';
+const ROOT_SCOPE_REDACTION = '[REDACTED: SAVED TEXT HAS NO VERIFIED ROOT PROVENANCE]';
+
+function allowsWholeWorkspace(workspaceRoot: string, allowedRoots?: readonly string[]): boolean {
+  if (allowedRoots === undefined) return true;
+  try {
+    const workspace = fs.realpathSync(workspaceRoot);
+    return allowedRoots.some(root => {
+      try { return path.relative(fs.realpathSync(root), workspace) === ''; }
+      catch { return false; }
+    });
+  } catch {
+    return false;
+  }
+}
+const PACK_KINDS = new Set(['file', 'snippet', 'memory', 'hint', 'external']);
+const PACK_TRUNCATION_REASONS = new Set(['token_budget', 'max_items', 'max_item_content_chars', 'max_total_content_chars']);
+function safeCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+function safeNonnegativeNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+function optionalTextWithin(value: unknown, maxChars: number): boolean {
+  return value === undefined || (typeof value === 'string' && value.length <= maxChars);
+}
+function assertReadableContextPack(pack: ContextPackV3): void {
+  const limit = DEFAULT_CONTEXT_PACK_LIMITS;
+  const invalid = () => new McpError(ErrorCode.InvalidRequest, PACK_READ_LIMIT_MESSAGE);
+  if (!pack || pack.schema_version !== '3.0' || typeof pack.id !== 'string' ||
+      !/^ctxp_[a-f0-9]{16}$/.test(pack.id) ||
+      !Array.isArray(pack.items) || pack.items.length > limit.maxItems ||
+      !pack.metadata || !pack.token_budget || typeof pack.query !== 'string' ||
+      !optionalTextWithin(pack.metadata.summary, DEFAULT_MAX_FILE_SIZE_BYTES)) {
+    throw invalid();
+  }
+  const metadata = pack.metadata;
+  const budget = pack.token_budget;
+  if (!safeCount(metadata.item_count) || !safeCount(metadata.file_count) ||
+      typeof metadata.truncated !== 'boolean' ||
+      (metadata.truncation_reasons !== undefined &&
+        (!Array.isArray(metadata.truncation_reasons) || metadata.truncation_reasons.length > PACK_TRUNCATION_REASONS.size ||
+         !metadata.truncation_reasons.every(reason => PACK_TRUNCATION_REASONS.has(reason)))) ||
+      (metadata.search_time_ms !== undefined && !safeNonnegativeNumber(metadata.search_time_ms)) ||
+      typeof metadata.assembled_at !== 'string' || metadata.assembled_at.length > 64 ||
+      Number.isNaN(Date.parse(metadata.assembled_at)) ||
+      !safeCount(budget.requested) || !safeCount(budget.used) || typeof budget.truncated !== 'boolean') {
+    throw invalid();
+  }
+  let itemChars = 0;
+  let totalChars = pack.query.length + (metadata.summary?.length ?? 0) + metadata.assembled_at.length;
+  for (const item of pack.items) {
+    if (!item || typeof item.id !== 'string' || item.id.length > 128 ||
+        !PACK_KINDS.has(item.kind) || !safeCount(item.rank) || !safeCount(item.token_count) ||
+        (item.relevance !== undefined && (!safeNonnegativeNumber(item.relevance) || item.relevance > 1)) ||
+        typeof item.content !== 'string' || item.content.length > limit.maxItemContentChars ||
+        !optionalTextWithin(item.path, 4096) ||
+        !optionalTextWithin(item.lines, 128) ||
+        !optionalTextWithin(item.selection_rationale, limit.maxItemContentChars)) {
+      throw invalid();
+    }
+    itemChars += item.content.length;
+    totalChars += item.id.length + item.content.length + (item.selection_rationale?.length ?? 0) +
+      (item.path?.length ?? 0) + (item.lines?.length ?? 0);
+    if (itemChars > limit.maxTotalContentChars || totalChars > DEFAULT_MAX_FILE_SIZE_BYTES) {
+      throw invalid();
+    }
+  }
+  if (totalChars > DEFAULT_MAX_FILE_SIZE_BYTES) throw invalid();
+}
+
+function storedPackReceipt(
+  mode: ContextSafetyMode,
+  action: ContextPolicyReceipt['action'],
+  reason: ContextPolicyReceipt['reason'],
+  message: string
+): ContextPolicyReceipt {
+  // A caller with narrowed roots must not learn paths or contents of an
+  // inaccessible saved pack via its denial receipt.
+  return { policyId: 'context-resource-policy', mode, action, reason, path: 'saved-context-pack', message };
+}
+
 export function applyContextPackResourcePolicy(
   pack: ContextPackV3,
   context: ResourceReadContext,
@@ -292,45 +395,106 @@ export function applyContextPackResourcePolicy(
 ): ContextPackV3 {
   const resolvedContext = requireWorkspaceContext(context, uri);
   const mode = resolvedContext.mode ?? 'balanced';
+  // Read after asynchronous store loading, not from a startup snapshot.
+  const allowedRoots = resolvedContext.allowedRoots;
+  if (allowedRoots?.length === 0) {
+    throw resourcePolicyBlockedError(uri, {
+      allowed: false, action: 'block',
+      receipts: [storedPackReceipt(mode, 'block', 'outside_client_root', 'No client roots are currently authorized.')],
+    });
+  }
+  assertReadableContextPack(pack);
+  const narrowed = !allowsWholeWorkspace(resolvedContext.workspaceRoot, allowedRoots);
   const receipts: ContextPolicyReceipt[] = [];
   let hasBlock = false;
 
+  function checkedText(text: string): string {
+    if (!scanContentForSecrets(text).contentHasSecrets) return text;
+    const action = mode === 'strict' ? 'block' : 'redact';
+    receipts.push(storedPackReceipt(mode, action, 'content_secret', 'Saved context pack text matches secret-like patterns.'));
+    if (action === 'block') hasBlock = true;
+    return '[REDACTED BY CONTEXT POLICY]';
+  }
+
+  /** Saved aggregate text has no reliable file-level provenance. Keep authorized
+   * path-linked items useful under narrowed roots while hiding historical prose
+   * from a previous broader scope; strict secret checks still apply. */
+  function checkedHistoricalProse(text: string): string {
+    const scanned = checkedText(text);
+    return narrowed && text.trim() && scanned === text ? ROOT_SCOPE_REDACTION : scanned;
+  }
+
   const items = pack.items.map((item) => {
-    const itemResult = applyContextPackItemPolicy(item, resolvedContext.workspaceRoot, mode);
-    if (itemResult.receipts.length > 0) {
-      receipts.push(...itemResult.receipts);
-    }
-    if (itemResult.blocked) {
-      hasBlock = true;
-    }
-    return itemResult.item;
+    const itemResult = applyContextPackItemPolicy(item, resolvedContext.workspaceRoot, mode, allowedRoots);
+    receipts.push(...itemResult.receipts);
+    if (itemResult.blocked) hasBlock = true;
+    if (itemResult.blocked) return itemResult.item;
+    const safe = itemResult.item;
+    // Reconstruct the supported V3 fields; arbitrary extra persisted JSON must
+    // not bypass scanning through a spread of the disk record.
+    return {
+      id: checkedText(safe.id),
+      kind: safe.kind,
+      rank: safe.rank,
+      ...(safe.path !== undefined ? { path: checkedText(safe.path) } : {}),
+      // Scan bytes stored in the pack even when a linked file now passes policy.
+      content: narrowed && !safe.path ? checkedHistoricalProse(safe.content) : checkedText(safe.content),
+      token_count: safe.token_count,
+      ...(safe.relevance !== undefined ? { relevance: safe.relevance } : {}),
+      ...(safe.lines !== undefined ? { lines: checkedText(safe.lines) } : {}),
+      ...(safe.selection_rationale !== undefined
+        ? { selection_rationale: checkedHistoricalProse(safe.selection_rationale) }
+        : {}),
+    };
   });
+  const query = checkedHistoricalProse(pack.query);
+  const savedMetadata = pack.metadata;
+  const metadata = {
+    item_count: savedMetadata.item_count,
+    file_count: savedMetadata.file_count,
+    truncated: savedMetadata.truncated,
+    ...(savedMetadata.truncation_reasons !== undefined
+      ? { truncation_reasons: [...savedMetadata.truncation_reasons] } : {}),
+    ...(savedMetadata.summary !== undefined ? { summary: checkedHistoricalProse(savedMetadata.summary) } : {}),
+    ...(savedMetadata.search_time_ms !== undefined ? { search_time_ms: savedMetadata.search_time_ms } : {}),
+    assembled_at: checkedText(savedMetadata.assembled_at),
+  };
 
   if (hasBlock) {
-    throw resourcePolicyBlockedError(uri, {
-      allowed: false,
-      action: 'block',
-      receipts,
-    });
+    throw resourcePolicyBlockedError(uri, { allowed: false, action: 'block', receipts });
   }
 
   return {
-    ...pack,
-    items,
+    schema_version: '3.0', id: pack.id, query, items, metadata,
+    token_budget: {
+      requested: pack.token_budget.requested,
+      used: pack.token_budget.used,
+      truncated: pack.token_budget.truncated,
+    },
   };
 }
 
 function applyContextPackItemPolicy(
   item: ContextPackItem,
   workspaceRoot: string,
-  mode: ContextSafetyMode
+  mode: ContextSafetyMode,
+  allowedRoots?: readonly string[]
 ): { item: ContextPackItem; receipts: ContextPolicyReceipt[]; blocked: boolean } {
+  if (!item.path && allowedRoots !== undefined &&
+      (item.kind === 'file' || item.kind === 'snippet' || item.kind === 'memory')) {
+    return {
+      item,
+      receipts: [storedPackReceipt(mode, 'block', 'outside_client_root', 'Stored workspace item lacks a path to authorize.')],
+      blocked: true,
+    };
+  }
   if (item.path) {
     const evaluation = evaluateContextResourcePolicy({
       workspaceRoot,
       requestedPath: item.path,
       mode,
       fieldName: 'path',
+      allowedRoots,
     });
 
     if (!evaluation.allowed) {
@@ -338,43 +502,15 @@ function applyContextPackItemPolicy(
       return {
         item: blocked
           ? item
-          : {
-              ...item,
-              content: '[REDACTED BY CONTEXT POLICY]',
-            },
-        receipts: evaluation.receipts,
+          : { ...item, content: '[REDACTED BY CONTEXT POLICY]' },
+        receipts: evaluation.receipts.map(receipt => storedPackReceipt(
+          mode, receipt.action, receipt.reason, 'Saved context pack item is restricted by resource policy.'
+        )),
         blocked,
       };
     }
-
-    return { item, receipts: [], blocked: false };
   }
-
-  const secretScan = scanContentForSecrets(item.content);
-  if (!secretScan.contentHasSecrets) {
-    return { item, receipts: [], blocked: false };
-  }
-
-  const action = mode === 'strict' ? 'block' : 'redact';
-  const receipt: ContextPolicyReceipt = {
-    policyId: 'context-resource-policy',
-    action,
-    reason: 'content_secret',
-    path: item.id,
-    message: 'Context pack item content matches secret-like patterns.',
-    mode,
-  };
-
-  return {
-    item: action === 'block'
-      ? item
-      : {
-          ...item,
-          content: '[REDACTED BY CONTEXT POLICY]',
-        },
-    receipts: [receipt],
-    blocked: action === 'block',
-  };
+  return { item, receipts: [], blocked: false };
 }
 
 export async function readPolicyEnforcedContextPackResource(
@@ -386,7 +522,7 @@ export async function readPolicyEnforcedContextPackResource(
   const encodedPackId = uri.slice(CONTEXT_PACK_RESOURCE_URI_PREFIX.length);
   const packId = decodeResourceSegment(encodedPackId, uri);
   const pack = await loadPack(packId);
-  if (!pack) {
+  if (!pack || pack.id !== packId) {
     throw new McpError(ErrorCode.InvalidParams, `Resource not found: ${uri}`);
   }
 

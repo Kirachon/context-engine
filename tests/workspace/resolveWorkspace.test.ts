@@ -110,6 +110,11 @@ describe('resolveWorkspacePath', () => {
   it('keeps cwd and warns clearly when no git root exists', async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ctx-workspace-non-git-'));
     const warnings: string[] = [];
+    // Model an actually non-repository hierarchy regardless of ancestor Git
+    // markers supplied by the test host. Keep the real upward traversal.
+    const noGitMarker = jest.spyOn(fs.promises, 'stat').mockRejectedValue(
+      Object.assign(new Error('fixture: no git marker'), { code: 'ENOENT' })
+    );
 
     try {
       const result = await resolveWorkspacePath({
@@ -122,7 +127,10 @@ describe('resolveWorkspacePath', () => {
       expect(result.warning).toContain('No git root found');
       expect(warnings).toHaveLength(1);
       expect(warnings[0]).toContain(path.resolve(tempDir));
+      expect(noGitMarker).toHaveBeenNthCalledWith(1, path.join(path.resolve(tempDir), '.git'));
+      expect(noGitMarker).toHaveBeenLastCalledWith(path.join(path.parse(path.resolve(tempDir)).root, '.git'));
     } finally {
+      noGitMarker.mockRestore();
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
   });

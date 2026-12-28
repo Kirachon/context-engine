@@ -7,6 +7,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { readApprovedMemoryFile } from '../../src/mcp/approvedMemoryFiles.js';
 import { jest, describe, it, expect, beforeEach } from '@jest/globals';
 import { handleGetContext, GetContextArgs, getContextTool } from '../../src/mcp/tools/context.js';
 import { ContextServiceClient, ContextBundle, FileContext } from '../../src/mcp/serviceClient.js';
@@ -32,6 +33,8 @@ describe('get_context_for_prompt Tool', () => {
       semanticSearch: jest.fn(),
       getContextForPrompt: jest.fn(),
       getWorkspacePath: jest.fn(() => process.cwd()),
+      captureLookupAccessScope: () => () => true,
+      readApprovedMemoryFile: (relativePath: string) => readApprovedMemoryFile(mockServiceClient.getWorkspacePath(), relativePath),
       indexWorkspace: jest.fn(),
       clearCache: jest.fn(),
       getIndexStatus: jest.fn(() => ({
@@ -309,7 +312,7 @@ describe('get_context_for_prompt Tool', () => {
         expect(result).toContain('## 🔁 Active Handoff');
         expect(result).toContain('Deliver the shared handoff core slice');
         expect(result).toContain('Linked review finding');
-        expect(result).toContain('Continue step 1: Add shared adapters');
+        expect(result).toContain('Start step 1: Add shared adapters');
       } finally {
         fs.rmSync(tempDir, { recursive: true, force: true });
       }

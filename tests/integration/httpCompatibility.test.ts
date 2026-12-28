@@ -1,6 +1,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { readApprovedMemoryFile } from '../../src/mcp/approvedMemoryFiles.js';
 import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import request from 'supertest';
 import { DEFAULT_NEGOTIATED_PROTOCOL_VERSION } from '@modelcontextprotocol/sdk/types.js';
@@ -32,6 +33,8 @@ type MockServiceClient = {
   callRelationships: ReturnType<typeof jest.fn>;
   getContextForPrompt: ReturnType<typeof jest.fn>;
   getWorkspacePath: ReturnType<typeof jest.fn>;
+  captureLookupAccessScope: () => () => boolean;
+  readApprovedMemoryFile: (relativePath: string) => ReturnType<typeof readApprovedMemoryFile>;
   getFile: ReturnType<typeof jest.fn>;
   searchAndAsk: ReturnType<typeof jest.fn>;
 };
@@ -52,7 +55,7 @@ function createMockServiceClient(): MockServiceClient {
     },
   ];
 
-  return {
+  const serviceClient: MockServiceClient = {
     // This two-file fixture has no graph, even when another suite has
     // generated graph artifacts in the repository used as the workspace.
     getGraphNavigationSnapshot: jest.fn(async () => ({
@@ -127,9 +130,12 @@ function createMockServiceClient(): MockServiceClient {
       },
     })),
     getWorkspacePath: jest.fn(() => process.cwd()),
+    captureLookupAccessScope: () => () => true,
+    readApprovedMemoryFile: (relativePath: string) => readApprovedMemoryFile(String(serviceClient.getWorkspacePath()), relativePath),
     getFile: jest.fn(async (filePath: string) => `contents:${filePath}`),
     searchAndAsk: jest.fn(async (query: string) => `ENHANCED:${query}`),
   };
+  return serviceClient;
 }
 
 function createApp(serviceClient = createMockServiceClient()) {

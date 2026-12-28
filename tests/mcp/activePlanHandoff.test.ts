@@ -1,8 +1,12 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { readApprovedMemoryFile } from '../../src/mcp/approvedMemoryFiles.js';
 import { describe, expect, it, jest } from '@jest/globals';
 
+import { ContextServiceClient } from '../../src/mcp/serviceClient.js';
+import { RootsManager } from '../../src/mcp/roots/rootsManager.js';
+import { pathToFileURL } from 'node:url';
 import { buildActivePlanHandoff } from '../../src/mcp/handoff/activePlan.js';
 import { getPlanPersistenceService, initializePlanManagementServices } from '../../src/mcp/tools/planManagement.js';
 
@@ -16,6 +20,8 @@ describe('active plan handoff helper', () => {
     });
     const serviceClient = {
       getWorkspacePath: () => tempDir,
+      captureLookupAccessScope: () => () => true,
+      readApprovedMemoryFile: (relativePath: string) => readApprovedMemoryFile(tempDir, relativePath),
     };
 
     try {
@@ -48,6 +54,8 @@ describe('active plan handoff helper', () => {
     });
     const serviceClient = {
       getWorkspacePath: () => tempDir,
+      captureLookupAccessScope: () => () => true,
+      readApprovedMemoryFile: (relativePath: string) => readApprovedMemoryFile(tempDir, relativePath),
     };
 
     try {
@@ -74,6 +82,8 @@ describe('active plan handoff helper', () => {
     fs.mkdirSync(memoryFile, { recursive: true });
     const serviceClient = {
       getWorkspacePath: () => tempDir,
+      captureLookupAccessScope: () => () => true,
+      readApprovedMemoryFile: (relativePath: string) => readApprovedMemoryFile(tempDir, relativePath),
     };
 
     try {
@@ -109,6 +119,8 @@ describe('active plan handoff helper', () => {
     );
     const serviceClient = {
       getWorkspacePath: () => tempDir,
+      captureLookupAccessScope: () => () => true,
+      readApprovedMemoryFile: (relativePath: string) => readApprovedMemoryFile(tempDir, relativePath),
     };
 
     try {
@@ -127,6 +139,8 @@ describe('active plan handoff helper', () => {
     });
     const serviceClient = {
       getWorkspacePath: () => tempDir,
+      captureLookupAccessScope: () => () => true,
+      readApprovedMemoryFile: (relativePath: string) => readApprovedMemoryFile(tempDir, relativePath),
     };
 
     try {
@@ -138,6 +152,62 @@ describe('active plan handoff helper', () => {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
   });
+  it('uses one current policy-checked approved memory snapshot across root changes', async () => {
+    const id = 'plan-live-roots';
+    const tempDir = await createHandoffWorkspace(id);
+    const priorOffline = process.env.CONTEXT_ENGINE_OFFLINE_ONLY;
+    process.env.CONTEXT_ENGINE_OFFLINE_ONLY = '1';
+    try {
+      const src = path.join(tempDir,'src'); fs.mkdirSync(src);
+      const client = new ContextServiceClient(tempDir);
+      const manager = new RootsManager(tempDir);
+      manager.configureFromClientCapabilities({roots:{listChanged:true}});
+      client.setRootsManager(manager);
+      const fullRoots = [{uri:pathToFileURL(tempDir).href}];
+      const narrowRoots = [{uri:pathToFileURL(src).href}];
+      const read = jest.spyOn(client,'readApprovedMemoryFile');
+      const assertBlocked = async () => {
+        const h = await buildActivePlanHandoff(client,id);
+        expect(h.status).toBe('degraded');
+        expect(h.payload?.approved_memories).toEqual([]);
+        expect(h.payload?.recent_review_findings).toEqual([]);
+        expect(h.diagnostics).toEqual(expect.arrayContaining([expect.objectContaining({reason:'findings_unavailable'})]));
+      };
+      await assertBlocked();
+      manager.updateRoots(fullRoots); read.mockClear();
+      const full = await buildActivePlanHandoff(client,id);
+      expect(full.payload?.approved_memories.length).toBeGreaterThan(0);
+      expect(full.payload?.recent_review_findings.length).toBeGreaterThan(0);
+      expect(read).toHaveBeenCalledTimes(3);
+      expect(read.mock.calls.every(call => call[1]?.strict === true)).toBe(true);
+      manager.updateRoots(narrowRoots); await assertBlocked();
+      manager.beginRootsRefresh(); await assertBlocked();
+      manager.updateRoots([]); await assertBlocked();
+      manager.updateRoots(fullRoots);
+      fs.writeFileSync(path.join(tempDir,'.memories','facts.md'), ['# Facts','', '### [2026-04-20] Allowed fact','- Fictional linked fact.','- [meta] subtype: review_finding', '- [meta] linked_plans: '+id,'- [meta] updated_at: 2026-04-20T00:00:00Z',''].join('\n'));
+      fs.writeFileSync(path.join(tempDir,'.contextignore'),'.memories/decisions.md\n');
+      const partial = await buildActivePlanHandoff(client,id);
+      expect(partial.status).toBe('degraded');
+      expect(partial.payload?.approved_memories.map(m=>m.title)).toEqual(['Allowed fact']);
+      expect(partial.payload?.recent_review_findings.map(m=>m.title)).toEqual(['Allowed fact']);
+      fs.unlinkSync(path.join(tempDir,'.contextignore'));
+      read.mockRestore();
+      const checkedReader = client.readApprovedMemoryFile.bind(client);
+      const late = jest.spyOn(client,'readApprovedMemoryFile').mockImplementationOnce((p,opts)=>{
+        const value=checkedReader(p,opts); manager.beginRootsRefresh(); return value;
+      });
+      await assertBlocked();
+      late.mockRestore();
+      manager.updateRoots(fullRoots);
+      const restored=await buildActivePlanHandoff(client,id);
+      expect(restored.payload?.approved_memories.length).toBeGreaterThan(1);
+    } finally {
+      if (priorOffline === undefined) delete process.env.CONTEXT_ENGINE_OFFLINE_ONLY;
+      else process.env.CONTEXT_ENGINE_OFFLINE_ONLY = priorOffline;
+      fs.rmSync(tempDir,{recursive:true,force:true});
+    }
+  });
+
 });
 
 async function createHandoffWorkspace(

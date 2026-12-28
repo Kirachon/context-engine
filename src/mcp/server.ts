@@ -202,13 +202,16 @@ export class ContextEngineMCPServer {
   }
 
   private setupHandlers(): void {
+    const rootsManager = this.rootsManager;
     const attached = attachMcpHandlers(this.server, this.serviceClient, {
       wrapOperation: (operation, fn) => runWithStdioRequestContext(operation, fn),
       wrapToolCall: (fn) => runWithStdioRequestContext('tools/call', fn),
       readResource: {
         workspaceRoot: this.workspacePath,
         serviceClient: this.serviceClient,
-        allowedRoots: this.rootsManager.getAllowedRootsForPolicy(),
+        // The handlers are attached before root negotiation, and a client may
+        // narrow its roots later. Resolve them at resource policy evaluation.
+        get allowedRoots() { return rootsManager.getAllowedRootsForPolicy(); },
       },
     });
     this.runtimeToolCount = attached.toolCount;

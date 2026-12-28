@@ -210,7 +210,7 @@ describe('ContextServiceClient', () => {
         },
       ]);
 
-      const bundle = await isolatedClient.getContextForPrompt('memory isolation test', {
+      const bundle = await isolatedClient.getContextForPrompt('Approved memories should still show up', {
         maxFiles: 1,
         includeRelated: false,
         includeMemories: true,
@@ -3633,124 +3633,68 @@ describe('ContextServiceClient', () => {
     });
 
     it('should rank memories with metadata and include a bounded startup memory pack', async () => {
-      const semanticSearchSpy = jest.spyOn(client as any, 'semanticSearch').mockImplementation(
-        async (...args: unknown[]) => {
-          const topK = typeof args[1] === 'number' ? args[1] : 0;
-          if (topK === 3) {
-            return [
-              {
-                path: 'src/memory-consumer.ts',
-                content: 'export const memo = true;',
-                relevanceScore: 0.88,
-                lines: '1-1',
-              },
-            ];
-          }
-
-          return [
-            {
-              path: '.memories/decisions.md',
-              content: [
-                '### [2026-04-10] Keep deterministic blockers',
-                '- Use deterministic blockers for PR gating.',
-                '- [meta] priority: critical',
-                '- [meta] subtype: review_finding',
-                '- [meta] created_at: 2026-04-10T00:00:00.000Z',
-                '- [meta] updated_at: 2026-04-10T00:00:00.000Z',
-              ].join('\n'),
-              relevanceScore: 0.41,
-            },
-            {
-              path: '.memories/facts.md',
-              content: [
-                '### [2025-01-01] Legacy fact',
-                '- Older baseline note.',
-                '- [meta] priority: archive',
-                '- [meta] created_at: 2025-01-01T00:00:00.000Z',
-              ].join('\n'),
-              relevanceScore: 0.92,
-            },
-            {
-              path: '.memories/preferences.md',
-              content: [
-                '### [2026-04-09] Keep plans compact',
-                '- Prefer concise execution artifacts.',
-                '- [meta] priority: helpful',
-                '- [meta] tags: docs, planning',
-              ].join('\n'),
-              relevanceScore: 0.66,
-            },
-          ];
-        }
-      );
-
-      const bundle = await client.getContextForPrompt('memory ranking test', {
-        maxFiles: 1,
-        tokenBudget: 1500,
-        includeRelated: false,
-        includeMemories: true,
-        bypassCache: true,
-      });
-
-      expect(semanticSearchSpy).toHaveBeenCalled();
-      // priority: archive memories are hard-excluded from the default candidate pool
-      // (memoryQuarantine.ts), so only the critical + helpful entries count here.
-      expect(bundle.metadata.memoryCandidates).toBe(2);
-      expect(bundle.metadata.memoriesIncluded).toBeGreaterThan(0);
-      expect(bundle.metadata.memoriesStartupPackIncluded).toBeGreaterThan(0);
-      expect(bundle.hints.some((hint) => hint.startsWith('Startup memory pack:'))).toBe(true);
-      expect(bundle.memories?.some((memory) =>
-        memory.category === 'decisions' &&
-        memory.priority === 'critical' &&
-        memory.startupPack === true
-      )).toBe(true);
-      expect(bundle.memories?.some((memory) =>
-        memory.startupPack === true
-      )).toBe(true);
-      expect(bundle.memories?.some((memory) => memory.priority === 'archive')).toBe(false);
-      expect(bundle.memories?.some((memory) => memory.content.includes('Older baseline note'))).toBe(false);
+      const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ce-rank-memory-'));
+      try {
+        const scoped = new ContextServiceClient(temp);
+        fs.mkdirSync(path.join(temp, '.memories'));
+        fs.writeFileSync(path.join(temp, '.memories', 'decisions.md'), [
+          '### [2026-04-10] Keep deterministic blockers',
+          '- Use deterministic blockers for PR gating workflow.',
+          '- [meta] priority: critical', '- [meta] subtype: review_finding',
+          '- [meta] created_at: 2026-04-10T00:00:00.000Z',
+          '- [meta] updated_at: 2026-04-10T00:00:00.000Z',
+        ].join('\n'));
+        fs.writeFileSync(path.join(temp, '.memories', 'facts.md'), [
+          '### [2025-01-01] Legacy fact', '- Older baseline note for PR gating workflow.',
+          '- [meta] priority: archive', '- [meta] created_at: 2025-01-01T00:00:00.000Z',
+        ].join('\n'));
+        fs.writeFileSync(path.join(temp, '.memories', 'preferences.md'), [
+          '### [2026-04-09] Keep plans compact', '- Prefer concise execution artifacts for PR gating workflow.',
+          '- [meta] priority: helpful', '- [meta] tags: docs, planning',
+        ].join('\n'));
+        const semanticSearchSpy = jest.spyOn(scoped, 'semanticSearch').mockResolvedValue([]);
+        const bundle = await scoped.getContextForPrompt('PR gating workflow', {
+          maxFiles: 1, tokenBudget: 1500, includeRelated: false, includeMemories: true, bypassCache: true,
+        });
+        expect(semanticSearchSpy).toHaveBeenCalled();
+        // priority: archive memories are hard-excluded from the default candidate pool
+        // (memoryQuarantine.ts), so only the critical + helpful entries count here.
+        expect(bundle.metadata.memoryCandidates).toBe(2);
+        expect(bundle.metadata.memoriesIncluded).toBeGreaterThan(0);
+        expect(bundle.metadata.memoriesStartupPackIncluded).toBeGreaterThan(0);
+        expect(bundle.hints.some((hint) => hint.startsWith('Startup memory pack:'))).toBe(true);
+        expect(bundle.memories?.some((memory) =>
+          memory.category === 'decisions' &&
+          memory.priority === 'critical' &&
+          memory.startupPack === true
+        )).toBe(true);
+        expect(bundle.memories?.some((memory) =>
+          memory.startupPack === true
+        )).toBe(true);
+        expect(bundle.memories?.some((memory) => memory.priority === 'archive')).toBe(false);
+        expect(bundle.memories?.some((memory) => memory.content.includes('Older baseline note'))).toBe(false);
+      } finally { fs.rmSync(temp, { recursive: true, force: true }); }
     });
 
     it('should preserve backward compatibility for memory entries without metadata fields', async () => {
-      const semanticSearchSpy = jest.spyOn(client as any, 'semanticSearch').mockImplementation(
-        async (...args: unknown[]) => {
-          const topK = typeof args[1] === 'number' ? args[1] : 0;
-          if (topK === 3) {
-            return [
-              {
-                path: 'src/legacy.ts',
-                content: 'export const legacy = true;',
-                relevanceScore: 0.8,
-                lines: '1-1',
-              },
-            ];
-          }
-
-          return [
-            {
-              path: '.memories/facts.md',
-              content: '- Legacy memory format with no [meta] markers.',
-              relevanceScore: 0.72,
-            },
-          ];
-        }
-      );
-
-      const bundle = await client.getContextForPrompt('legacy memory test', {
-        maxFiles: 1,
-        includeRelated: false,
-        includeMemories: true,
-        bypassCache: true,
-      });
-
-      expect(semanticSearchSpy).toHaveBeenCalled();
-      expect(bundle.metadata.memoriesIncluded).toBe(1);
-      expect(bundle.metadata.memoryCandidates).toBe(1);
-      expect(bundle.memories?.[0]).toEqual(
-        expect.objectContaining({
-          category: 'facts',
-        })
-      );
+      const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'ce-legacy-memory-'));
+      try {
+        const scoped = new ContextServiceClient(temp);
+        fs.mkdirSync(path.join(temp, '.memories'));
+        fs.writeFileSync(path.join(temp, '.memories', 'facts.md'), '- Legacy memory format with no [meta] markers.');
+        const semanticSearchSpy = jest.spyOn(scoped, 'semanticSearch').mockResolvedValue([]);
+        const bundle = await scoped.getContextForPrompt('legacy memory test', {
+          maxFiles: 1, includeRelated: false, includeMemories: true, bypassCache: true,
+        });
+        expect(semanticSearchSpy).toHaveBeenCalled();
+        expect(bundle.metadata.memoriesIncluded).toBe(1);
+        expect(bundle.metadata.memoryCandidates).toBe(1);
+        expect(bundle.memories?.[0]).toEqual(
+          expect.objectContaining({
+            category: 'facts',
+          })
+        );
+      } finally { fs.rmSync(temp, { recursive: true, force: true }); }
     });
   });
 
@@ -4277,7 +4221,7 @@ describe('ContextServiceClient', () => {
       }
     });
 
-    it('should skip startup auto-index for healthy workspaces', async () => {
+    it('should skip repeated startup auto-index for a recent unverified marker-only workspace', async () => {
       const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ctx-startup-healthy-'));
       fs.writeFileSync(path.join(tempDir, '.context-engine-context-state.json'), '{}', 'utf-8');
       fs.writeFileSync(
@@ -4306,7 +4250,8 @@ describe('ContextServiceClient', () => {
         await new Promise((resolve) => setImmediate(resolve));
 
         expect(result.started).toBe(false);
-        expect(result.reason).toBe('healthy');
+        expect(result.reason).toBe('stale');
+        expect(startupClient.getIndexStatus().freshnessCheckUnavailable).toBe('index_state_store_disabled');
         expect(backgroundSpy).not.toHaveBeenCalled();
       } finally {
         fs.rmSync(tempDir, { recursive: true, force: true });
