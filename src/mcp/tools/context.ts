@@ -687,7 +687,7 @@ Use this tool when you need to:
       },
       token_budget: {
         type: 'number',
-        description: 'Maximum tokens for the entire context (default: 8000). Adjust based on your context window.',
+        description: 'Estimated budget for selected source snippets and memories (default: 8000). Response metadata, formatting and external references are additional.',
         default: 8000,
       },
       include_related: {

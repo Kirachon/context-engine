@@ -15,6 +15,7 @@
  */
 
 import * as crypto from 'crypto';
+import { evidenceQueryTerms, estimateEvidenceTokens, selectEvidenceSlices } from '../context/evidenceSlices.js';
 import * as fs from 'fs';
 import * as path from 'path';
 import { createRequire } from 'module';
@@ -682,7 +683,7 @@ export type PathScopeOptions = PathScopeInput;
 export interface ContextOptions extends PathScopeInput {
   /** Maximum number of files to include (default: 5) */
   maxFiles?: number;
-  /** Maximum tokens for the entire context (default: 8000) */
+  /** Estimated budget for selected source snippets and memories (default: 8000); excludes response metadata */
   tokenBudget?: number;
   /** Include related/dependency files (default: true) */
   includeRelated?: boolean;
@@ -911,9 +912,6 @@ const INDEXABLE_FILES_BY_NAME = new Set([
 
 /** Default token budget for context */
 const DEFAULT_TOKEN_BUDGET = 8000;
-
-/** Approximate characters per token (conservative estimate) */
-const CHARS_PER_TOKEN = 4;
 
 /** Cache TTL in milliseconds (1 minute) */
 const CACHE_TTL_MS = envMs('CE_SEARCH_CACHE_TTL_MS', 60_000, { min: 0 });
@@ -7324,7 +7322,7 @@ export class ContextServiceClient {
    * Estimate token count for a string (conservative estimate)
    */
   private estimateTokens(text: string): number {
-    return Math.ceil(text.length / CHARS_PER_TOKEN);
+    return estimateEvidenceTokens(text);
   }
 
   /**
@@ -7436,75 +7434,6 @@ export class ContextServiceClient {
     } catch {
       return [];
     }
-  }
-
-  /**
-   * Smart snippet extraction - get the most relevant parts of content
-   */
-  private extractSmartSnippet(content: string, maxTokens: number): string {
-    const lines = content.split('\n');
-
-    // If content fits, return as-is
-    if (this.estimateTokens(content) <= maxTokens) {
-      return content;
-    }
-
-    // Priority: function/class definitions, then imports, then other
-    const priorityLines: { line: string; index: number; priority: number }[] = [];
-
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      let priority = 0;
-
-      // High priority: function/class definitions
-      if (/^(export\s+)?(async\s+)?function\s+\w+/.test(line.trim())) priority = 10;
-      else if (/^(export\s+)?(abstract\s+)?class\s+\w+/.test(line.trim())) priority = 10;
-      else if (/^(export\s+)?interface\s+\w+/.test(line.trim())) priority = 9;
-      else if (/^(export\s+)?type\s+\w+/.test(line.trim())) priority = 8;
-      // Medium priority: exports and constants
-      else if (/^export\s+(const|let|var)\s+/.test(line.trim())) priority = 7;
-      // Lower priority: imports (useful for context)
-      else if (/^import\s+/.test(line.trim())) priority = 5;
-      // Documentation comments
-      else if (/^\s*\/\*\*/.test(line) || /^\s*\*/.test(line)) priority = 4;
-      // Regular code
-      else if (line.trim().length > 0) priority = 1;
-
-      priorityLines.push({ line, index: i, priority });
-    }
-
-    // Sort by priority (descending) then by original order
-    priorityLines.sort((a, b) => {
-      if (b.priority !== a.priority) return b.priority - a.priority;
-      return a.index - b.index;
-    });
-
-    // Build snippet within token budget
-    const selectedLines: { line: string; index: number }[] = [];
-    let tokenCount = 0;
-
-    for (const { line, index, priority } of priorityLines) {
-      const lineTokens = this.estimateTokens(line + '\n');
-      if (tokenCount + lineTokens > maxTokens) break;
-      selectedLines.push({ line, index });
-      tokenCount += lineTokens;
-    }
-
-    // Sort by original order and join
-    selectedLines.sort((a, b) => a.index - b.index);
-
-    // Add ellipsis indicators for gaps
-    let result = '';
-    let lastIndex = -1;
-    for (const { line, index } of selectedLines) {
-      if (lastIndex !== -1 && index > lastIndex + 1) {
-        result += '\n// ... (lines omitted) ...\n';
-      }
-      result += line + '\n';
-      lastIndex = index;
-    }
-
-    return result.trim();
   }
 
   /** Keep approved memory state out of both source and context-bundle caches. */
@@ -7793,6 +7722,7 @@ export class ContextServiceClient {
 
     const watchScope = watchedScope(this);
     const normalizedCacheOptions = {
+      snippetSelectionVersion: 2,
       watchScope,
       maxFiles,
       tokenBudget,
@@ -7981,6 +7911,7 @@ export class ContextServiceClient {
 
     // Calculate per-file budget upfront for parallel processing
     const perFileBudget = Math.floor(tokenBudget / maxFiles);
+    const queryTerms = evidenceQueryTerms(query);
 
     // =========================================================================
     // PARALLELIZATION: Process all files concurrently using Promise.all
@@ -8002,28 +7933,21 @@ export class ContextServiceClient {
 
       for (const result of results) {
         const snippetBudget = Math.floor(perFileBudget / results.length);
-        const smartContent = this.extractSmartSnippet(result.content, snippetBudget);
-        const tokenCount = this.estimateTokens(smartContent);
+        const slices = selectEvidenceSlices(result.content, result.lines, snippetBudget, queryTerms);
         if (this.estimateTokens(result.content) > snippetBudget) {
           truncated = true;
           truncationReasons.add('token_budget');
         }
-
-        if (fileTokens + tokenCount > perFileBudget) {
-          truncated = true;
-          truncationReasons.add('token_budget');
-          break;
+        for (const slice of slices) {
+          const tokenCount = this.estimateTokens(slice.text);
+          snippets.push({
+            ...slice,
+            relevance: result.relevanceScore || 0,
+            tokenCount,
+            codeType: this.detectCodeType(slice.text),
+          });
+          fileTokens += tokenCount;
         }
-
-        snippets.push({
-          text: smartContent,
-          lines: result.lines || 'unknown',
-          relevance: result.relevanceScore || 0,
-          tokenCount,
-          codeType: this.detectCodeType(smartContent),
-        });
-
-        fileTokens += tokenCount;
       }
 
       // Skip files with no snippets

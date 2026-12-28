@@ -3185,6 +3185,31 @@ describe('ContextServiceClient', () => {
   });
 
   describe('Context For Prompt retrieval fast path', () => {
+    it('retains exact requested evidence across ten files at the minimum public token budget', async () => {
+      const files = Array.from({ length: 10 }, (_, i) => {
+        const name = 'sampleCap' + i, assignment = 'let ' + name + ' = ' + (19 + i);
+        return { path: 'source' + i + '.ts', content: 'function irrelevant() {}\n' + 'other(); '.repeat(24) + '\n' + assignment, lines: '8-10', relevanceScore: 0.97 };
+      });
+      jest.spyOn(client as any, 'localKeywordSearch').mockResolvedValue(files);
+      const query = files.map((_, i) => 'sampleCap' + i).join(' ');
+      for (const budget of [500, 1000]) {
+        const bundle = await client.getContextForPrompt(query, {
+          maxFiles: 10, tokenBudget: budget, includeMemories: false, includeRelated: false,
+          preferLocalSearch: true, bypassCache: true,
+        });
+        expect(bundle.metadata.totalFiles).toBe(10);
+        expect(bundle.metadata.truncated).toBe(budget === 500);
+        expect(bundle.metadata.totalTokens).toBeLessThanOrEqual(budget);
+        for (const [i, file] of bundle.files.entries()) {
+          const expected = files[i].content.split('\n').pop()!;
+          expect(file.snippets).toHaveLength(1);
+          expect(file.snippets[0].text).toContain(expected);
+          expect(file.snippets[0].lines).toBe(budget === 500 ? '10-10' : '8-10');
+          expect(files[i].content).toContain(file.snippets[0].text);
+        }
+      }
+    });
+
     it('should prefer local keyword search first for operational docs queries', async () => {
       const localSearchSpy = jest.spyOn(client as any, 'localKeywordSearch').mockResolvedValue([
         {
