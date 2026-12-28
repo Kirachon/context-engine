@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, it } from '@jest/globals';
+import { afterEach, describe, expect, it, jest } from '@jest/globals';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { FEATURE_FLAGS } from '../../src/config/features.js';
 import { ContextServiceClient } from '../../src/mcp/serviceClient.js';
 import {
   readPolicyEnforcedFileResource,
@@ -55,6 +56,78 @@ describe('RootsManager', () => {
     expect(manager.getIndexingRoots()).toEqual([path.resolve(workspaceDir)]);
     expect(manager.isRelativePathAllowed('src/allowed.ts')).toBe(true);
     expect(manager.isRelativePathAllowed('docs/readme.md')).toBe(true);
+  });
+
+  it('waits for the handshake, then permits a no-roots client to start exactly once', () => {
+    const manager = new RootsManager(createWorkspace({ 'a.ts': 'export const a = 1;' }));
+    const start = jest.fn();
+    manager.whenIndexScopeReady(start);
+    expect(start).not.toHaveBeenCalled();
+    manager.configureFromClientCapabilities({});
+    manager.configureFromClientCapabilities({});
+    expect(start).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([true, false])('retries an interrupted local startup once (new roots already received: %p)', async (earlyReply) => {
+    const root = createWorkspace({
+      'one/a.ts': 'export const first = 1;',
+      'two/b.ts': 'export const second = 2;',
+    });
+    const prevFlag = FEATURE_FLAGS.index_state_store;
+    const previousOffline = process.env.CONTEXT_ENGINE_OFFLINE_ONLY;
+    const previousProvider = process.env.CE_RETRIEVAL_PROVIDER;
+    FEATURE_FLAGS.index_state_store = true;
+    process.env.CONTEXT_ENGINE_OFFLINE_ONLY = 'false';
+    process.env.CE_RETRIEVAL_PROVIDER = 'local_native';
+    try {
+      const manager = new RootsManager(root);
+      const service = new ContextServiceClient(root);
+      service.setRootsManager(manager);
+      manager.configureFromClientCapabilities({ roots: { listChanged: true } });
+      manager.updateRoots([{ uri: toFileUri(root) }]);
+      const indexing = jest.spyOn(service, 'indexWorkspace');
+      const internal = service as unknown as {
+        readFileContentsAsync(file: string, signal?: AbortSignal): Promise<unknown>;
+      };
+      const read = internal.readFileContentsAsync.bind(service);
+      let reading!: () => void, release!: () => void, retrying!: () => void;
+      const entered = new Promise<void>(resolve => { reading = resolve; });
+      const resume = new Promise<void>(resolve => { release = resolve; });
+      const retry = new Promise<void>(resolve => { retrying = resolve; });
+      jest.spyOn(internal, 'readFileContentsAsync').mockImplementationOnce(async (...args) => {
+        reading();
+        await resume;
+        return read(...args);
+      });
+      const start = () => service.startAutoIndexOnStartupIfNeeded({
+        onRootsInterrupted: () => { retrying(); manager.whenIndexScopeReady(start); },
+      });
+      start();
+      await entered;
+      const generation = manager.beginRootsRefresh()!;
+      const finishRefresh = () => manager.completeRootsRefresh(generation, [{ uri: toFileUri(path.join(root, 'two')) }]);
+      if (earlyReply) finishRefresh();
+      release();
+      await retry;
+      if (!earlyReply) {
+        expect(indexing).toHaveBeenCalledTimes(1);
+        expect(fs.existsSync(path.join(root, '.context-engine-index-state.json'))).toBe(false);
+        finishRefresh();
+      }
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(indexing).toHaveBeenCalledTimes(2);
+      const result = await indexing.mock.results[1].value;
+      expect(result).toMatchObject({ errors: [] });
+      expect(service.getIndexStatus()).toMatchObject({ status: 'idle', fileCount: 1 });
+      expect(Object.keys(JSON.parse(fs.readFileSync(path.join(root, '.context-engine-index-state.json'), 'utf8')).files))
+        .toEqual(['two/b.ts']);
+    } finally {
+      FEATURE_FLAGS.index_state_store = prevFlag;
+      if (previousOffline === undefined) delete process.env.CONTEXT_ENGINE_OFFLINE_ONLY;
+      else process.env.CONTEXT_ENGINE_OFFLINE_ONLY = previousOffline;
+      if (previousProvider === undefined) delete process.env.CE_RETRIEVAL_PROVIDER;
+      else process.env.CE_RETRIEVAL_PROVIDER = previousProvider;
+    }
   });
 
   it('ignores roots updates from unsupported clients', () => {

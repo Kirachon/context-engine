@@ -72,6 +72,23 @@ export class RootsManager {
   private allowedRoots: string[] = [];
   private refreshGeneration = 0;
   private refreshPending = false;
+  private capabilitiesKnown = false;
+  private readonly waitingForIndexScope = new Set<() => void>();
+
+  /** Transport connection alone does not establish the stdio client's indexing scope.
+   * Wait across failed/empty lists; a successful later notification may authorize work. */
+  whenIndexScopeReady(callback: () => void): void {
+    this.waitingForIndexScope.add(callback);
+    this.notifyIndexScopeReady();
+  }
+
+  private notifyIndexScopeReady(): void {
+    if (!this.capabilitiesKnown ||
+        (this.rootsSupported && (this.refreshPending || this.allowedRoots.length === 0))) return;
+    const callbacks = [...this.waitingForIndexScope];
+    this.waitingForIndexScope.clear();
+    for (const callback of callbacks) callback();
+  }
 
   constructor(workspacePath: string) {
     this.workspacePath = path.resolve(workspacePath);
@@ -81,6 +98,7 @@ export class RootsManager {
   }
 
   configureFromClientCapabilities(capabilities?: { roots?: ClientRootsCapability }): void {
+    this.capabilitiesKnown = true;
     this.rootsSupported = Boolean(capabilities?.roots);
     this.listChangedSupported = Boolean(capabilities?.roots?.listChanged);
     // Clients without roots keep single-workspace behavior. Once a client
@@ -89,6 +107,7 @@ export class RootsManager {
     this.enforcementActive = this.rootsSupported;
     this.refreshPending = this.rootsSupported;
     this.allowedRoots = [];
+    this.notifyIndexScopeReady();
   }
 
   /** A changed list may revoke paths. Fence the old scope while its replacement
@@ -198,6 +217,7 @@ export class RootsManager {
     this.allowedRoots = dedupeRoots(acceptedRoots);
     this.enforcementActive = true;
     this.refreshPending = false;
+    this.notifyIndexScopeReady();
 
     return {
       accepted: true,

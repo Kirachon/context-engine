@@ -215,6 +215,12 @@ export interface IndexResult {
   fileOutcomeTotal?: number;
 }
 
+const ROOTS_INTERRUPTED_INDEX = 'Workspace roots refresh is pending or changed; previous index preserved.';
+
+export function indexInterruptedByRoots(result: IndexResult): boolean {
+  return result.errors.length === 1 && result.errors[0] === ROOTS_INTERRUPTED_INDEX;
+}
+
 export interface StartupAutoIndexResult {
   started: boolean;
   reason: 'healthy' | 'indexing' | 'unindexed' | 'stale' | 'error' | 'disabled';
@@ -4326,7 +4332,7 @@ export class ContextServiceClient {
     const checkCancelled = () => {
       throwIfAborted(options?.signal);
       if (rootManager !== this.rootsManager || allowedRoots !== rootManager?.getAllowedRoots() ||
-          rootManager?.isRefreshPending?.()) throw new Error('Workspace roots refresh is pending or changed; previous index preserved.');
+          rootManager?.isRefreshPending?.()) throw new Error(ROOTS_INTERRUPTED_INDEX);
       if (options?.isCancelled?.()) {
         const error = new Error('Workspace indexing was cancelled.');
         error.name = 'AbortError';
@@ -4742,6 +4748,8 @@ export class ContextServiceClient {
 
   startAutoIndexOnStartupIfNeeded(options?: {
     enabled?: boolean;
+    /** Re-arm only a stdio startup job interrupted by an actual change of scope. */
+    onRootsInterrupted?: () => void;
     log?: (message: string) => void;
   }): StartupAutoIndexResult {
     const enabled = options?.enabled ?? true;
@@ -4755,8 +4763,12 @@ export class ContextServiceClient {
       };
     }
 
-    const decision = evaluateStartupAutoIndex(this.getIndexStatus());
-    if (!decision.shouldAutoIndex) {
+    const status = this.getIndexStatus();
+    const decision = evaluateStartupAutoIndex(status);
+    const canRetryRoots = options?.onRootsInterrupted && this.rootsManager &&
+      !this.rootsManager.isRefreshPending() && this.rootsManager.getIndexingRoots().length > 0 &&
+      status.status === 'error' && status.lastError === ROOTS_INTERRUPTED_INDEX;
+    if (!decision.shouldAutoIndex && !canRetryRoots) {
       return {
         started: false,
         reason: decision.freshness.code,
@@ -4772,11 +4784,14 @@ export class ContextServiceClient {
       };
     }
 
+    const startScope = this.rootsManager?.getAllowedRoots();
     this.startupAutoIndexScheduled = true;
     this.updateIndexStatus({ status: 'indexing', lastError: undefined });
     setImmediate(() => {
       this.startupAutoIndexScheduled = false;
-      void this.runBackgroundIndexingCore().catch((error) => {
+      void this.runBackgroundIndexingCore(() => {
+        if (this.rootsManager?.getAllowedRoots() !== startScope) options?.onRootsInterrupted?.();
+      }).catch((error) => {
         const message = error instanceof Error ? error.message : String(error);
         log(`[startup] Background indexing failed: ${message}`);
       });
@@ -4789,7 +4804,7 @@ export class ContextServiceClient {
     };
   }
 
-  private async runBackgroundIndexingCore(): Promise<void> {
+  private async runBackgroundIndexingCore(onRootsInterrupted?: () => void): Promise<void> {
     if (this.isOfflineMode()) {
       const message = 'Background indexing is disabled while CONTEXT_ENGINE_OFFLINE_ONLY is enabled.';
       console.error(message);
@@ -4798,7 +4813,8 @@ export class ContextServiceClient {
     }
 
     if (this.isLocalNativeRetrievalProvider()) {
-      await this.indexWorkspace();
+      const result = await this.indexWorkspace();
+      if (indexInterruptedByRoots(result)) onRootsInterrupted?.();
       return;
     }
 

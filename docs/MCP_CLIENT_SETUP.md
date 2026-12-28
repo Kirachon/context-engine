@@ -170,6 +170,12 @@ Merge only the server entry into the existing config; do not overwrite other ser
 
 The `context-engine-mcp` command is a convenience launcher for an installed compiled package. An absolute `node /path/to/dist/index.js` command works directly. Neither command has to run from the Context Engine installation directory; the workspace is independent from the location of the compiled server. Use `--help` for supported flags and `--version` for the installed build version. Unknown arguments and invalid ports are rejected before starting; `--workspace=<path>` and `--port=<port>` are also accepted.
 
+### Startup indexing and client roots
+
+Over stdio, both automatic startup indexing and explicit `--index` wait for the MCP handshake. A client without the roots capability uses the configured workspace. When a client negotiates roots, indexing waits for a successful nonempty list of accepted roots. A slow or failed list does not accept the previous scope; a confirmed empty list also does not trigger a startup rebuild. If a roots change interrupts a startup build, the server preserves the previous index and retries after another usable scope is confirmed. Other indexing errors are not automatically retried. If the client never supplies a usable list, correct its workspace selection and reconnect; do not clear the old index.
+
+The current `--watch` watches the whole workspace. On stdio it starts only after negotiation, and only for clients with no roots capability or a fixed scope that includes the whole workspace. For narrower or changeable roots, use `index_workspace` after edits. Explicit offline-only mode still blocks automatic background indexing; manual local indexing and an explicit `--index` remain available. HTTP-only startup does not wait for a stdio handshake.
+
 ## Common failures
 
 - **Server not found:** check that Node is available to the client, the absolute entrypoint exists, and the built files came from the intended installation.
