@@ -1,10 +1,11 @@
 import {
-  buildImpactAnalysisEnrichment,
+  buildImpactAnalysisEnrichment, isTestPath, TEST_SEARCH_GLOBS,
   type ImpactRisk,
   type RecommendedValidation,
   type RuntimeImpactEntry,
   type TestCandidate,
 } from '../../analysis/testDiscovery.js';
+import { matchesNormalizedPathScope } from '../tooling/pathScope.js';
 import { impactAnalysisOutputSchema } from '../schemas/convertedToolOutputSchemas.js';
 import { ContextServiceClient } from '../serviceClient.js';
 import type { ContextEngineToolResult } from '../types/toolResult.js';
@@ -25,6 +26,7 @@ export interface ImpactAnalysisArgs {
   symbol: string;
   top_k?: number;
   bypass_cache?: boolean;
+  expand_tests?: boolean;
   include_paths?: string[];
   exclude_paths?: string[];
   workspacePath?: string;
@@ -33,6 +35,7 @@ export interface ImpactAnalysisArgs {
 
 type SearchResult = {
   path: string;
+  chunkId?: string;
 };
 
 type SymbolDefinitionResult =
@@ -47,6 +50,12 @@ type SymbolDefinitionResult =
     };
 
 type CallRelationshipsResult = {
+  metadata?: {
+    resolutionBackend?: string;
+    graphStatus?: string;
+    fallbackReason?: string | null;
+    graphDegradedReason?: string | null;
+  };
   callers: Array<{ file: string; line: number; snippet: string; score: number; callerSymbol?: string }>;
   callees: Array<{ file: string; line: number; snippet: string; score: number; calleeSymbol: string }>;
 };
@@ -157,6 +166,8 @@ export function buildImpactAnalysisStructuredContent(params: {
   relationships: CallRelationshipsResult;
   definitionDiagnostics: SymbolNavigationDiagnostics | null;
   referenceDiagnostics: SymbolNavigationDiagnostics | null;
+  supplementalTestReferences?: SearchResult[];
+  testLookup?: 'not_needed' | 'disabled' | 'narrow_include_preserved' | 'performed';
   relationshipDiagnostics: SymbolNavigationDiagnostics | null;
 }): ImpactAnalysisStructuredContent {
   const impactedFiles = buildImpactFiles(
@@ -177,10 +188,23 @@ export function buildImpactAnalysisStructuredContent(params: {
     params.referenceDiagnostics,
     params.relationshipDiagnostics,
   ]);
+  // Missing receipts must not be interpreted as three successful operations.
+  if ([params.definitionDiagnostics, params.referenceDiagnostics, params.relationshipDiagnostics].includes(null)) {
+    degraded.degraded = true;
+    degraded.degraded_reasons.push('missing_navigation_receipt');
+  }
+  const relationshipReceipt = params.relationships.metadata;
+  const definitionReceipt = params.definition.metadata;
   const enrichment = buildImpactAnalysisEnrichment({
     symbol: params.symbol,
     definition: params.definition,
     references: params.references,
+    supplementalTestReferences: params.supplementalTestReferences,
+    graphDefinition: definitionReceipt?.backend === 'graph' && definitionReceipt.graph_status === 'ready'
+      && !definitionReceipt.fallback_reason && !definitionReceipt.graph_degraded_reason,
+    graphCallSites: relationshipReceipt?.resolutionBackend === 'graph'
+      && relationshipReceipt.graphStatus === 'ready' && !relationshipReceipt.fallbackReason
+      && !relationshipReceipt.graphDegradedReason,
     callers: params.relationships.callers,
     callees: params.relationships.callees,
     riskLevel: risk.level,
@@ -222,6 +246,11 @@ export function buildImpactAnalysisStructuredContent(params: {
         symbol_references: params.referenceDiagnostics,
         call_relationships: params.relationshipDiagnostics,
       },
+      test_reference_lookup: params.testLookup ?? 'not_needed',
+      diagnostics_attribution: 'aggregate_navigation_receipts_are_best_effort_on_shared_clients;_candidate_evidence_uses_result_owned_receipts',
+      test_candidates_are: 'observed_name_or_call_matches_not_proof_of_test_coverage',
+      symbol_identity: 'name_based_matches_may_refer_to_different_same_named_declarations',
+      reference_limit_reached: params.references.length >= Math.min(50, params.topK),
       analysis_scope: 'direct_definition_references_and_call_edges_only',
       transitive: false,
       deterministic: true,
@@ -240,18 +269,26 @@ export async function handleImpactAnalysis(
   const symbol = validateTrimmedNonEmptyString(args.symbol, 'symbol');
   validateFiniteNumberInRange(args.top_k, 1, 100, 'invalid top_k');
   validateBoolean(args.bypass_cache, 'invalid bypass_cache');
+  validateBoolean(args.expand_tests, 'invalid expand_tests');
   const topK = args.top_k ?? 25;
   const bypassCache = args.bypass_cache ?? false;
   const includePaths = args.include_paths ? validatePathScopeGlobs(args.include_paths, 'include_paths') : undefined;
   const excludePaths = args.exclude_paths ? validatePathScopeGlobs(args.exclude_paths, 'exclude_paths') : undefined;
 
+  const accessCurrent = serviceClient.captureLookupAccessScope?.();
+  const checkScope = () => {
+    if (accessCurrent?.() === false) {
+      throw new Error('Workspace scope changed during impact analysis. Retry with the current scope.');
+    }
+  };
+  checkScope();
   const definition = await serviceClient.symbolDefinition(symbol, {
     bypassCache,
     includePaths,
     excludePaths,
     languageHint: args.language_hint,
   }) as SymbolDefinitionResult;
-  const definitionDiagnostics = getSymbolNavigationDiagnostics(serviceClient);
+  const definitionDiagnostics = definition.metadata ?? getSymbolNavigationDiagnostics(serviceClient);
 
   const references = await serviceClient.symbolReferencesSearch(symbol, topK, {
     bypassCache,
@@ -259,6 +296,7 @@ export async function handleImpactAnalysis(
     excludePaths,
   }) as SearchResult[];
   const referenceDiagnostics = getSymbolNavigationDiagnostics(serviceClient);
+  checkScope();
 
   const relationships = await serviceClient.callRelationships(symbol, {
     direction: 'both',
@@ -269,6 +307,31 @@ export async function handleImpactAnalysis(
     languageHint: args.language_hint,
   }) as CallRelationshipsResult;
   const relationshipDiagnostics = getSymbolNavigationDiagnostics(serviceClient);
+  checkScope();
+
+  // If runtime files fill the primary result window, give real tests one
+  // bounded search of their own. Never replace a caller's include filters
+  // with our broader patterns or discover paths through a separate FS walk.
+  let supplementalTestReferences: SearchResult[] = [];
+  let testLookup: 'not_needed' | 'disabled' | 'narrow_include_preserved' | 'performed' = 'not_needed';
+  if (references.length >= Math.min(50, topK)
+      && !references.some(entry => isTestPath(entry.path))
+      && !relationships.callers.some(entry => isTestPath(entry.file))
+      && !relationships.callees.some(entry => isTestPath(entry.file))) {
+    if (args.expand_tests === false) {
+      testLookup = 'disabled';
+    } else if (includePaths?.length) {
+      testLookup = 'narrow_include_preserved';
+    } else {
+      testLookup = 'performed';
+      const limit = Math.min(topK, 8);
+      const scope = { includePaths: TEST_SEARCH_GLOBS, excludePaths };
+      supplementalTestReferences = (await serviceClient.symbolReferencesSearch(
+        symbol, limit, { ...scope, bypassCache },
+      )).filter(entry => isTestPath(entry.path) && matchesNormalizedPathScope(entry.path, scope)).slice(0, limit);
+    }
+  }
+  checkScope();
 
   const structured = buildImpactAnalysisStructuredContent({
     symbol,
@@ -277,6 +340,7 @@ export async function handleImpactAnalysis(
     references,
     relationships,
     definitionDiagnostics,
+    supplementalTestReferences, testLookup,
     referenceDiagnostics,
     relationshipDiagnostics,
   });
@@ -303,6 +367,10 @@ degraded-mode behavior stays explicit and deterministic.`,
         description: 'Maximum references/callers/callees to include per section (1-100). Defaults to 25.',
         minimum: 1,
         maximum: 100,
+      },
+      expand_tests: {
+        type: 'boolean',
+        description: 'Look for tests beyond a full reference window. Set false to skip the extra lookup; defaults to true.',
       },
       bypass_cache: {
         type: 'boolean',

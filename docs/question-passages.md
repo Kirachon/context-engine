@@ -30,10 +30,42 @@ separates persisted result-cache keys and keeps normal freshness checks.
   refresh, request memo v2 and internal request caching off. Those modes, a
   non-default performance profile or the rollout kill switch disable this route.
   It does not fix cache behavior in those other profiles.
-- At most 12 retained terms, 192 occurrences per candidate and 600 UTF-16 units
+- At most 12 retained terms, 192 literal occurrences per candidate and 600 UTF-16 units
   per preview. The existing candidate limit still applies; evidence after the
   occurrence cap, across distant passages or outside that window can be missed.
   Matching is approximate and may include unrelated substring hits.
+
+## When the question uses a different verb than the code
+
+With **both** the passage flag above and `CE_RETRIEVAL_QUESTION_ACTIONS_V1=true`,
+a question like “Where do we cancel a shipment?” can surface `abortShipment`. Eight small verb families cover removal,
+persistence, cancellation, selection, merging, validation, fetching and retries.
+Leave the action flag unset to keep the original passage rankings and cache
+namespace. The action flag alone does nothing. A verb alone is insufficient:
+a separate subject from the question must also occur nearby in source code. The scorer checks up to 48 action matches per
+candidate, with a 150-UTF-16-unit radius and up to 48 subject matches per window.
+This does not index new files, call an external service or change the separate
+freshness-question route. It matches names and nearby words, not program
+semantics: it can still mistake a log, comment, or opposite operation for the
+implementation. The returned file and lines are the evidence to inspect.
+
+On 12 authored synthetic regression cases (24 files in PHP, Rust, TypeScript,
+Python and Go), the intended file ranked first in 4/12 on base `b235758` and
+12/12 with this change; both had 12/12 in the first three. This fixture tests the
+specific feature, not general search quality. A separate, frozen 12-question
+transfer set showed no top-rank gain: 2/12 first on both builds, with all 12
+in the first three. One inverse-operation control slipped from second to third
+(mean reciprocal rank: 0.583 to 0.569). The default route and original
+passage-only mode remain available without this extra opt-in. To reproduce,
+build the reference and candidate separately, then run the scripts from the
+candidate:
+
+```sh
+node evals/runQuestionActionFixture.mjs /absolute/path/to/built-checkout
+node evals/run-offline-action-transfer.mjs /absolute/path/to/built-checkout/dist/index.js passages
+node evals/run-offline-action-transfer.mjs /absolute/path/to/built-checkout/dist/index.js default
+node evals/run-offline-action-transfer.mjs /absolute/path/to/built-checkout/dist/index.js actions
+```
 
 ## Why not enable it by default?
 

@@ -19,6 +19,8 @@ Runtime and rollout control flags used by operators.
 | `CE_RETRIEVAL_ARTIFACTS_V2` | boolean | `false` | Search owner | Enables versioned retrieval artifact metadata hooks for V2 migration evidence. |
 | `CE_RETRIEVAL_SHADOW_CONTROL_V2` | boolean | `false` | Search owner | Enables V2 shadow/canary control-plane hooks without changing default caller responses. |
 | `CE_RETRIEVAL_TREE_SITTER_V1` | boolean | `false` | Search owner | Enables Tree-sitter-backed parser extraction for supported code files with heuristic fallback. |
+| `CE_RETRIEVAL_QUESTION_PASSAGES_V1` | boolean | `false` | Search owner | Offline local natural-language passage trial; see [eligibility and limits](question-passages.md). |
+| `CE_RETRIEVAL_QUESTION_ACTIONS_V1` | boolean | `false` | Search owner | Additional experimental verb families. Requires the eligible question-passages trial; uses a separate result cache. |
 | `CE_RETRIEVAL_CHUNK_SEARCH_V1` | boolean | `false` | Search owner | Enables the chunk-aware exact search foundation for the next retrieval phase. |
 | `CE_RETRIEVAL_SQLITE_FTS5_V1` | boolean | `false` | Search owner | Enables the SQLite FTS5 lexical backend for keyword fallback when available. |
 | `CE_RETRIEVAL_LANCEDB_V1` | boolean | `false` | Search owner | Enables the LanceDB-backed vector backend for the MVP vector path when dense retrieval is requested. |
@@ -91,3 +93,12 @@ export CE_ROLLOUT_CANARY_PERCENT=10
 - Additive only: new flags must not break existing defaults.
 - Any default change requires update to `docs/CONTRACT_FREEZE.md`.
 - `CE_ROLLOUT_KILL_SWITCH` semantics are frozen for this rollout.
+
+### Unchanged incremental batch trial
+
+`CE_SKIP_UNCHANGED_INCREMENTAL_BATCH=false` (default). The opt-in trial
+requires the verified offline plain-text index, index-state store and
+skip-unchanged flag with EOL normalization disabled. It leaves redundant batch
+artifacts untouched and falls back to ordinary indexing outside that narrow
+scope; the rollout kill switch disables it. See
+[the trial and benchmark](benchmarks/unchanged-incremental-batch.md).

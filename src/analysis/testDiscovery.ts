@@ -1,4 +1,13 @@
-const TEST_PATH_PATTERN = /\/(?:__tests__|tests?)\/|\.(?:test|spec)\./i;
+// Candidates, not proof a test runner will discover or execute the file.
+export const TEST_SEARCH_GLOBS = [
+  '**/{__tests__,test,tests,spec}/**', '**/*.{test,spec}.*',
+  '**/*_test.{go,py}', '**/test_*.py', '**/*_spec.rb',
+  '**/*Test.php', '**/*Test.java', '**/*Tests.cs',
+];
+const TEST_PATH_PATTERN = /(?:^|\/)(?:__tests__|tests?|spec)\/|\.(?:test|spec)\.|_test\.(?:go|py)$|(?:^|\/)test_[^/]+\.py$|_spec\.rb$/i;
+const TEST_CODE_EXTENSION = /\.(?:[cm]?[jt]sx?|py|go|rs|rb|php|java|kt|kts|scala|cs|fs|fsx|swift|dart|sh|bash|bats|ps1|pl|t|r|exs?|erl|clj[cs]?|cpp|cxx|cc|c|h)$/i;
+const TEST_DATA_DIRECTORY = /(?:^|\/)(?:__fixtures__|fixtures|testdata|__snapshots__)(?:\/|$)/i;
+const XUNIT_FILE = /(?:Test\.(?:php|java)|Tests\.cs)$/;
 
 export type TestDiscoveryStrategy =
   | 'symbol_reference'
@@ -15,6 +24,7 @@ export type TestCandidate = {
   strategy: TestDiscoveryStrategy;
   confidence: TestCandidateConfidence;
   reason: string;
+  evidence?: 'source_checked_graph' | 'navigation_match' | 'name_only';
   related_source?: string;
 };
 
@@ -23,6 +33,8 @@ export type RuntimeImpactRole = 'definition' | 'reference' | 'caller' | 'callee'
 export type RuntimeImpactEntry = {
   path: string;
   role: RuntimeImpactRole;
+  roles?: RuntimeImpactRole[];
+  source_checked_roles?: RuntimeImpactRole[];
   symbol?: string;
 };
 
@@ -48,7 +60,7 @@ type SymbolDefinitionResult =
       kind: string;
     };
 
-type ReferenceLike = { path: string };
+type ReferenceLike = { path: string; chunkId?: string };
 type CallerLike = { file: string; callerSymbol?: string };
 type CalleeLike = { file: string; calleeSymbol: string };
 
@@ -63,7 +75,9 @@ export function normalizeAnalysisPath(pathValue: string): string {
 }
 
 export function isTestPath(pathValue: string): boolean {
-  return TEST_PATH_PATTERN.test(normalizeAnalysisPath(pathValue).toLowerCase());
+  const path = normalizeAnalysisPath(pathValue);
+  return TEST_CODE_EXTENSION.test(path) && !TEST_DATA_DIRECTORY.test(path)
+    && (TEST_PATH_PATTERN.test(path) || XUNIT_FILE.test(path));
 }
 
 function basenameWithoutExtension(pathValue: string): string {
@@ -84,31 +98,7 @@ function extensionOf(pathValue: string): string {
   return match?.[1] ?? '.ts';
 }
 
-function sourcePathsFromImpactSurface(params: {
-  definition: SymbolDefinitionResult;
-  references: ReferenceLike[];
-  callers: CallerLike[];
-  callees: CalleeLike[];
-}): string[] {
-  const paths = new Set<string>();
-  if (params.definition.found) {
-    paths.add(params.definition.file);
-  }
-  for (const reference of params.references) {
-    paths.add(reference.path);
-  }
-  for (const caller of params.callers) {
-    paths.add(caller.file);
-  }
-  for (const callee of params.callees) {
-    paths.add(callee.file);
-  }
-  return [...paths]
-    .map(normalizeAnalysisPath)
-    .filter((pathValue) => !isTestPath(pathValue))
-    .sort((left, right) => left.localeCompare(right));
-}
-
+/** Naming ideas for callers that explicitly want hypotheses; these are not files observed in the workspace. */
 export function deriveNamingConventionCandidates(sourcePath: string): TestCandidate[] {
   const normalized = normalizeAnalysisPath(sourcePath);
   if (isTestPath(normalized)) {
@@ -121,17 +111,18 @@ export function deriveNamingConventionCandidates(sourcePath: string): TestCandid
   const candidates: TestCandidate[] = [];
 
   const sameFolderPatterns = [
-    `${directory}/${basename}.test${extension}`,
-    `${directory}/${basename}.spec${extension}`,
-    `${directory}/__tests__/${basename}.test${extension}`,
-    `${directory}/__tests__/${basename}.spec${extension}`,
+    [directory, `${basename}.test${extension}`].filter(Boolean).join('/'),
+    [directory, `${basename}.spec${extension}`].filter(Boolean).join('/'),
+    [directory, '__tests__', `${basename}.test${extension}`].filter(Boolean).join('/'),
+    [directory, '__tests__', `${basename}.spec${extension}`].filter(Boolean).join('/'),
   ];
 
   for (const pathValue of sameFolderPatterns) {
     candidates.push({
       path: pathValue,
       strategy: pathValue.includes('/__tests__/') ? 'same_folder' : 'naming_convention',
-      confidence: 'medium',
+      confidence: 'low',
+      evidence: 'name_only',
       reason: `Naming convention sibling for ${normalized}`,
       related_source: normalized,
     });
@@ -146,7 +137,8 @@ export function deriveNamingConventionCandidates(sourcePath: string): TestCandid
       candidates.push({
         path: `${testsRoot}/${mirrorBase}.test${extension}`,
         strategy: 'mirror_tests_folder',
-        confidence: 'medium',
+        confidence: 'low',
+        evidence: 'name_only',
         reason: `Mirrored ${testsRoot}/ layout for ${normalized}`,
         related_source: normalized,
       });
@@ -154,6 +146,7 @@ export function deriveNamingConventionCandidates(sourcePath: string): TestCandid
         path: `${testsRoot}/${mirrorBase}.spec${extension}`,
         strategy: 'mirror_tests_folder',
         confidence: 'low',
+        evidence: 'name_only',
         reason: `Mirrored ${testsRoot}/ layout for ${normalized}`,
         related_source: normalized,
       });
@@ -186,12 +179,19 @@ function upsertCandidate(
   }
 }
 
+// Only result-owned receipts distinguish a checked graph site from lexical fallback.
+function graphCheckedReference(reference: ReferenceLike): boolean {
+  const marker = `${reference.path}#graph-ref-L`;
+  return reference.chunkId?.startsWith(marker) === true && /^[1-9]\d*$/.test(reference.chunkId.slice(marker.length));
+}
+
 export function discoverTestCandidates(params: {
   symbol: string;
   definition: SymbolDefinitionResult;
   references: ReferenceLike[];
   callers: CallerLike[];
   callees: CalleeLike[];
+  graphCallSites?: boolean;
 }): TestCandidate[] {
   const candidates = new Map<string, TestCandidate>();
 
@@ -199,12 +199,13 @@ export function discoverTestCandidates(params: {
     if (!isTestPath(reference.path)) {
       continue;
     }
+    const graph = graphCheckedReference(reference);
     upsertCandidate(candidates, {
       path: reference.path,
       strategy: 'symbol_reference',
-      confidence: 'high',
-      reason: `Symbol ${params.symbol} referenced in test file`,
-      related_source: params.definition.found ? params.definition.file : undefined,
+      confidence: graph ? 'high' : 'medium',
+      evidence: graph ? 'source_checked_graph' : 'navigation_match',
+      reason: `Symbol name ${params.symbol} occurs in a test-like file`,
     });
   }
 
@@ -215,11 +216,11 @@ export function discoverTestCandidates(params: {
     upsertCandidate(candidates, {
       path: caller.file,
       strategy: 'caller_test_file',
-      confidence: 'high',
+      confidence: params.graphCallSites ? 'high' : 'medium',
+      evidence: params.graphCallSites ? 'source_checked_graph' : 'navigation_match',
       reason: caller.callerSymbol
         ? `Caller ${caller.callerSymbol} is defined in test file`
         : `Direct caller site is in test file`,
-      related_source: params.definition.found ? params.definition.file : undefined,
     });
   }
 
@@ -231,15 +232,9 @@ export function discoverTestCandidates(params: {
       path: callee.file,
       strategy: 'callee_test_file',
       confidence: 'medium',
-      reason: `Callee ${callee.calleeSymbol} resolved inside test file`,
-      related_source: params.definition.found ? params.definition.file : undefined,
+      evidence: params.graphCallSites ? 'source_checked_graph' : 'navigation_match',
+      reason: `Call to ${callee.calleeSymbol} observed in test file (call site, not callee definition)`,
     });
-  }
-
-  for (const sourcePath of sourcePathsFromImpactSurface(params)) {
-    for (const candidate of deriveNamingConventionCandidates(sourcePath)) {
-      upsertCandidate(candidates, candidate);
-    }
   }
 
   return [...candidates.values()].sort((left, right) => {
@@ -253,40 +248,47 @@ export function discoverTestCandidates(params: {
 
 export function buildRuntimeImpact(params: {
   definition: SymbolDefinitionResult;
+  graphDefinition?: boolean;
+  graphCallSites?: boolean;
   references: ReferenceLike[];
   callers: CallerLike[];
   callees: CalleeLike[];
 }): RuntimeImpactEntry[] {
   const entries = new Map<string, RuntimeImpactEntry>();
 
-  const upsert = (pathValue: string, role: RuntimeImpactRole, symbol?: string) => {
+  const upsert = (pathValue: string, role: RuntimeImpactRole, checked: boolean, symbol?: string) => {
     const normalized = normalizeAnalysisPath(pathValue);
     if (isTestPath(normalized)) {
       return;
     }
     const existing = entries.get(normalized);
     if (existing) {
+      if (checked && !existing.source_checked_roles?.includes(role)) (existing.source_checked_roles ??= []).push(role);
+      if (existing.role !== role && !existing.roles?.includes(role)) {
+        (existing.roles ??= [existing.role]).push(role);
+      }
       return;
     }
     entries.set(normalized, {
       path: normalized,
       role,
+      ...(checked ? { source_checked_roles: [role] } : {}),
       ...(symbol ? { symbol } : {}),
     });
   };
 
   if (params.definition.found) {
-    upsert(params.definition.file, 'definition', params.definition.symbol);
+    upsert(params.definition.file, 'definition', !!params.graphDefinition, params.definition.symbol);
   }
 
   for (const reference of params.references) {
-    upsert(reference.path, 'reference');
+    upsert(reference.path, 'reference', graphCheckedReference(reference));
   }
   for (const caller of params.callers) {
-    upsert(caller.file, 'caller', caller.callerSymbol);
+    upsert(caller.file, 'caller', !!params.graphCallSites, caller.callerSymbol);
   }
   for (const callee of params.callees) {
-    upsert(callee.file, 'callee', callee.calleeSymbol);
+    upsert(callee.file, 'callee', !!params.graphCallSites, callee.calleeSymbol);
   }
 
   return [...entries.values()].sort((left, right) => left.path.localeCompare(right.path));
@@ -337,28 +339,20 @@ export function buildImpactRisks(params: {
     });
   }
 
-  const highConfidenceTests = params.testCandidates.filter((candidate) => candidate.confidence === 'high');
-  if (params.runtimeImpact.length > 0 && highConfidenceTests.length === 0) {
+  const sourceCheckedTests = params.testCandidates.filter((candidate) => candidate.evidence === 'source_checked_graph');
+  if (params.runtimeImpact.length > 0 && sourceCheckedTests.length === 0) {
     risks.push({
       code: 'test_coverage_gap',
       severity: params.riskLevel === 'high' ? 'high' : 'medium',
-      message: 'No graph-backed test references were found for the impacted runtime surface.',
+      message: 'No source-checked graph test matches were returned. This is not proof that tests or coverage are absent.',
     });
   }
 
-  const sharedCalleeFiles = new Set(
-    params.runtimeImpact
-      .filter((entry) => entry.role === 'callee')
-      .map((entry) => entry.path)
-  );
-  const callerOverlap = params.runtimeImpact.filter(
-    (entry) => entry.role === 'caller' && sharedCalleeFiles.has(entry.path)
-  );
-  if (callerOverlap.length > 0) {
+  if (params.runtimeImpact.some(entry => entry.roles?.includes('caller') && entry.roles.includes('callee'))) {
     risks.push({
       code: 'shared_runtime_module',
       severity: 'medium',
-      message: 'Callers and callees share runtime modules; edits may affect intertwined behavior.',
+      message: 'The same runtime file appears in both incoming and outgoing call sites; inspect both roles.',
     });
   }
 
@@ -379,31 +373,12 @@ export function buildRecommendedValidation(params: {
   riskLevel: 'low' | 'medium' | 'high';
 }): RecommendedValidation[] {
   const recommendations: RecommendedValidation[] = [];
-  const highConfidencePaths = params.testCandidates
-    .filter((candidate) => candidate.confidence === 'high')
-    .map((candidate) => candidate.path);
-  const mediumConfidencePaths = params.testCandidates
-    .filter((candidate) => candidate.confidence === 'medium')
-    .map((candidate) => candidate.path);
-
-  if (highConfidencePaths.length > 0) {
+  // Never turn repository paths or arbitrary identifiers into shell commands.
+  // Neither a test runner nor a passing test is established by navigation.
+  if (params.testCandidates.length) {
     recommendations.push({
-      kind: 'test_command',
-      command: `npm test -- --runInBand ${highConfidencePaths.join(' ')}`,
-      description: 'Run graph-backed test files that reference the symbol.',
-    });
-  } else if (mediumConfidencePaths.length > 0) {
-    recommendations.push({
-      kind: 'test_command',
-      command: `npm test -- --runInBand ${mediumConfidencePaths.slice(0, 3).join(' ')}`,
-      description: 'Run likely test files inferred from naming conventions and impact paths.',
-    });
-  } else if (params.runtimeImpact.length > 0) {
-    const token = basenameWithoutExtension(params.runtimeImpact[0]?.path ?? params.symbol);
-    recommendations.push({
-      kind: 'test_command',
-      command: `npm test -- --runInBand ${token}`,
-      description: 'Run targeted tests using the primary runtime module basename.',
+      kind: 'smoke_check',
+      description: 'Inspect the listed test candidates and run the applicable tests with the project’s documented runner. Name matches do not prove coverage.',
     });
   }
 
@@ -428,6 +403,9 @@ export function buildImpactAnalysisEnrichment(params: {
   symbol: string;
   definition: SymbolDefinitionResult;
   references: ReferenceLike[];
+  supplementalTestReferences?: ReferenceLike[];
+  graphCallSites?: boolean;
+  graphDefinition?: boolean;
   callers: CallerLike[];
   callees: CalleeLike[];
   riskLevel: 'low' | 'medium' | 'high';
@@ -440,7 +418,9 @@ export function buildImpactAnalysisEnrichment(params: {
   risks: ImpactRisk[];
   recommended_validation: RecommendedValidation[];
 } {
-  const testCandidates = discoverTestCandidates(params);
+  const testCandidates = discoverTestCandidates({
+    ...params, references: [...params.references, ...(params.supplementalTestReferences ?? [])],
+  });
   const runtimeImpact = buildRuntimeImpact(params);
   const risks = buildImpactRisks({
     symbol: params.symbol,

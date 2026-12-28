@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "description": "Frozen, synthetic transfer challenge. Queries target executable code, not nearby UI messages, docs, mirrored examples, or the inverse operation. Filenames give no hint about the answer. Supports before/after evaluation through MCP stdio, without live providers.",
+  "files": {
+    "app/junction.ts": "export function expire(invites: Map<string, number>, now: number) {\n  for (const [id, until] of invites) if (until < now) invites.delete(id);\n}\n",
+    "app/rosette.ts": "export function extend(invites: Map<string, number>, id: string, now: number) {\n  invites.set(id, now + 3600);\n}\n",
+    "app/filament.ts": "export function label(invites: Map<string, number>, now: number) {\n  return [...invites].filter(([, until]) => until < now).map(([id]) => 'expired invite: ' + id);\n}\n",
+    "app/parcel.ts": "export function removeExpiredSessions(sessions: Map<string, number>, now: number) {\n  for (const [id, until] of sessions) if (until < now) sessions.delete(id);\n}\n",
+    "app/shuttle.php": "<?php\nfunction saveResponse($db, $answer) {\n  $stmt = $db->prepare('INSERT INTO survey_answers (value) VALUES (?)');\n  $stmt->execute([$answer]);\n}\n",
+    "app/lattice.php": "<?php\nfunction showResponse($db) {\n  return $db->query('SELECT value FROM survey_answers')->fetchAll();\n}\n",
+    "app/chisel.php": "<?php\nfunction persistAudit($db, $entry) {\n  return $db->prepare('INSERT INTO audit_events (entry) VALUES (?)')->execute([$entry]);\n}\n",
+    "app/spool.php": "<?php\nfunction savedCaption($survey) {\n  return 'Your survey answers were saved.';\n}\n",
+    "core/amber.rs": "pub fn retry_shipment(parcel: &mut Parcel, queue: &mut Queue) {\n    if parcel.state == State::Failed { queue.push_back(parcel.id); }\n}\n",
+    "core/spruce.rs": "pub fn acknowledge_failure(parcel: &mut Parcel) {\n    parcel.state = State::Failed;\n}\n",
+    "core/harbor.rs": "pub fn retry_invoice(invoice: &Invoice, queue: &mut Queue) {\n    if invoice.state == State::Failed { queue.push_back(invoice.id); }\n}\n",
+    "core/ridge.rs": "pub fn describe(parcel: &Parcel) -> String {\n    format!(\"Failed parcel retry count: {}\", parcel.attempts)\n}\n",
+    "jobs/iris.py": "def restore(ticket, archive, inbox):\n    item = archive.pop(ticket)\n    inbox[ticket] = item\n",
+    "jobs/sail.py": "def archive_ticket(ticket, archive, inbox):\n    archive[ticket] = inbox.pop(ticket)\n",
+    "jobs/signal.py": "def restore_invoice(invoice, archive, ledger):\n    ledger[invoice] = archive.pop(invoice)\n",
+    "jobs/salt.py": "def ticket_hint(ticket):\n    return f'You may recover this archived ticket: {ticket}'\n",
+    "docs/operations.md": "How do we remove expired invites? Where are survey answers persisted? How do we retry failed parcels? How do we recover an archived ticket? This is the operator checklist, not runtime code.\n",
+    "tests/operators.test.ts": "it('shows a retry hint for a failed parcel', () => expect(caption).toContain('parcel'));\n",
+    "private/fictional.ts": "export const withheldSentinel = 'OMITTED_COPPER_814'; // fictional canary, not returned by search\n",
+    ".contextignore": "private/\n"
+  },
+  "cases": [
+    ["I1", "paraphrase", "Where do we remove expired invites?", "app/junction.ts", "invites.delete"],
+    ["I2", "paraphrase", "How are outdated invite entries cleaned up?", "app/junction.ts", "invites.delete"],
+    ["I3", "control", "Where does the invite expiration time get extended?", "app/rosette.ts", "invites.set"],
+    ["S1", "paraphrase", "Where are survey answers persisted?", "app/shuttle.php", "INSERT INTO survey_answers"],
+    ["S2", "paraphrase", "How is a survey answer written to storage?", "app/shuttle.php", "INSERT INTO survey_answers"],
+    ["S3", "control", "Where does the app read saved survey answers?", "app/lattice.php", "SELECT value"],
+    ["P1", "paraphrase", "Where are failed parcels put back on the queue?", "core/amber.rs", "queue.push_back(parcel.id)"],
+    ["P2", "paraphrase", "How do we retry a failed parcel?", "core/amber.rs", "queue.push_back(parcel.id)"],
+    ["P3", "control", "Where is a parcel marked as failed?", "core/spruce.rs", "parcel.state = State::Failed"],
+    ["T1", "paraphrase", "How do we recover an archived ticket?", "jobs/iris.py", "inbox[ticket] = item"],
+    ["T2", "paraphrase", "Where do archived tickets return to the inbox?", "jobs/iris.py", "inbox[ticket] = item"],
+    ["T3", "control", "Where is a ticket moved from the inbox into the archive?", "jobs/sail.py", "archive[ticket] = inbox.pop"]
+  ]
+}

@@ -64,6 +64,17 @@ describe('memorySuggestionConflicts', () => {
     expect(conflicts[0]?.relevance_score).toBeGreaterThan(0.6);
   });
 
+  it('does not let matching affirmative records crowd a contradiction out of the witness limit', () => {
+    const content = 'Enable hosted auth by default.';
+    const approved: ApprovedMemoryRecord[] = [
+      ...Array.from({ length: 7 }, () => ({ category: 'decisions' as const, content })),
+      { category: 'decisions', content: 'Do not enable hosted auth by default.' },
+    ];
+    const result = gateDraftPromotion(createDraft(content), approved, { top_n: 1 });
+    expect(result.allowed).toBe(false);
+    expect(result.conflict_matches.map(match => match.approved_index)).toEqual([7]);
+  });
+
   it('blocks promotion on contradiction until an override reason is provided', () => {
     const candidate = createDraft('Enable hosted auth by default for new sessions.');
 

@@ -1713,6 +1713,10 @@ interface SemanticSearchCacheIdentity {
   commitPrefix?: string;
 }
 
+function reactiveCommitNamespace(hash?: string | null): string {
+  return hash ? `reactive-commit-v1:${JSON.stringify(hash.slice(0, 12))}:` : '';
+}
+
 function serializeSemanticSearchCacheIdentity(identity: SemanticSearchCacheIdentity): string {
   const base = [
     `v${identity.keyVersion}`,
@@ -1722,7 +1726,7 @@ function serializeSemanticSearchCacheIdentity(identity: SemanticSearchCacheIdent
     identity.scopeFragment,
     `maxOutputLength=${identity.maxOutputLength}`,
   ].join(':');
-  return identity.commitPrefix ? `${identity.commitPrefix}:${base}` : base;
+  return reactiveCommitNamespace(identity.commitPrefix) + base;
 }
 
 interface PersistentContextCacheFile {
@@ -1743,6 +1747,7 @@ interface ChunkIndexInvalidationNotice {
 
 interface KeywordFallbackSearchInFlightRequest {
   generation: number;
+  commitRevision?: number;
   signal?: AbortSignal;
   shouldCache: boolean;
   promise: Promise<SearchResult[]>;
@@ -1750,6 +1755,7 @@ interface KeywordFallbackSearchInFlightRequest {
 
 interface SemanticSearchInFlightRequest {
   generation: number;
+  commitRevision?: number;
   subscribers?: SearchSubscribers;
   promise: Promise<SearchResult[]>;
 }
@@ -1890,6 +1896,7 @@ export class ContextServiceClient {
     cacheKey: string; scope?: string; request: Promise<string[]>;
   } | null = null;
   private readonly questionPassages: boolean;
+  private readonly questionActions: boolean;
   private readonly freshnessQuestions: boolean;
   private keywordFallbackSearchCacheGeneration = 0;
   private keywordFallbackSearchCache: Map<string, CacheEntry<SearchResult[]>> = new Map();
@@ -1938,6 +1945,7 @@ export class ContextServiceClient {
       && envPerfProfile() === 'default' && !featureEnabled('retrieval_request_memo_v2')
       && !envBool('CE_INTERNAL_REQUEST_CACHE', false) && !featureEnabled('retrieval_hybrid_v1')
       && !envBool('CE_WATCHER_POLICY_REFRESH', false);
+    this.questionActions = this.questionPassages && envBool('CE_RETRIEVAL_QUESTION_ACTIONS_V1', false);
     this.indexStatus = {
       workspace: workspacePath,
       status: 'idle',
@@ -3940,6 +3948,7 @@ export class ContextServiceClient {
     if (this.freshnessQuestions && query && parseFreshnessQuestion(query)) {
       return key + (this.isOfflineMode() ? ':freshness-questions-v1' : ':freshness-questions-online-v1');
     }
+    if (this.questionActions) return key + ':question-passages-actions-v1';
     return this.questionPassages ? key + ':question-passages-v1' : key;
   }
 
@@ -4151,7 +4160,7 @@ export class ContextServiceClient {
   private getKeywordFallbackSearchCacheKey(query: string, topK: number, scope?: PathScopeOptions): string {
     const baseKey = `keyword:${query}:${topK}:${this.getPathScopeCacheFragment(scope)}`;
     if (this.commitCacheEnabled && this.currentCommitHash) {
-      return `${this.currentCommitHash.substring(0, 12)}:${baseKey}`;
+      return reactiveCommitNamespace(this.currentCommitHash) + baseKey;
     }
     return baseKey;
   }
@@ -4225,14 +4234,39 @@ export class ContextServiceClient {
     }
 
     const prefix = commitHash.substring(0, 12);
-    let invalidated = 0;
-
-    for (const key of this.searchCache.keys()) {
-      if (key.startsWith(prefix)) {
-        this.searchCache.delete(key);
-        invalidated++;
-      }
+    const commitKey = reactiveCommitNamespace(prefix);
+    // Commit keys are a namespace, not a substring of a query. Persistent
+    // keys place the namespace first so an unrelated user's query containing
+    // a commit prefix can never be removed. Old reactive disk keys go cold.
+    const drop = <T>(map: Map<string, T>, match: (key: string) => boolean) => {
+      let count = 0;
+      for (const key of map.keys()) if (match(key) && map.delete(key)) count++;
+      return count;
+    };
+    const matches = (key: string) => key.startsWith(commitKey);
+    const matchesKeyword = (key: string) => {
+      if (!key.startsWith('["')) return matches(key);
+      // A freshness-question cache key wraps the commit-aware base key.
+      try {
+        const base: unknown = JSON.parse(key)[0];
+        return typeof base === 'string' && matches(base);
+      } catch { return false; }
+    };
+    if (this.commitCacheEnabled && this.currentCommitHash?.substring(0, 12) === prefix) {
+      this.handlerMemoRevision++;
     }
+    let invalidated = drop(this.searchCache, matches) + drop(this.keywordFallbackSearchCache, matchesKeyword);
+    drop(this.semanticSearchInFlight, key => matches(key) || key.startsWith('bypass:' + commitKey));
+    drop(this.keywordFallbackSearchInFlight, matchesKeyword);
+    // Load before pruning so this also works before the first disk-cache hit.
+    // Persistence retains its ordinary best-effort, debounced write contract.
+    this.loadPersistentCacheIfNeeded();
+    this.loadPersistentContextCacheIfNeeded();
+    const search = drop(this.persistentSearchCache, matches);
+    const context = drop(this.persistentContextCache, matches);
+    if (search) this.schedulePersistentCacheWrite();
+    if (context) this.schedulePersistentContextCacheWrite();
+    invalidated += search + context;
 
     console.error(`[ContextServiceClient] Invalidated ${invalidated} cache entries for commit ${prefix}`);
   }
@@ -4506,10 +4540,54 @@ export class ContextServiceClient {
       return { indexed: 0, skipped, errors: [], duration: Date.now() - startTime };
     }
     let indexed = 0;
+    // Optional no-op optimization for a previously verified local text corpus.
+    // Never infer equivalence from size/mtime, normalized EOLs, metadata
+    // summaries, a cold/partial state, or a restricted/watched scope.
+    const accessCurrent = this.captureLookupAccessScope();
+    const shouldCheckNoop = envBool('CE_SKIP_UNCHANGED_INCREMENTAL_BATCH', false) &&
+      !featureEnabled('rollout_kill_switch') && featureEnabled('skip_unchanged_indexing') &&
+      !featureEnabled('hash_normalize_eol') && this.pollLocalIgnorePatterns() &&
+      !!store && !!snapshot?.revision && !!prior?.generation_fingerprint &&
+      prior.feature_flags_snapshot === this.getCurrentIndexStateFeatureFlagsSnapshot() &&
+      this.indexStatus.status === 'idle' && !this.indexStatus.isStale &&
+      !this.indexStatus.freshnessCheckIncomplete &&
+      this.indexStatus.currentGenerationFingerprint === prior.generation_fingerprint &&
+      this.indexStatus.indexedGenerationFingerprint === prior.generation_fingerprint &&
+      !rootManager?.isEnforcementActive() && !policy &&
+      deletedPaths.length === 0 && skipped === 0 && normalizedPaths.length > 0 &&
+      normalizedPaths.length <= 128;
+    // No-op proof is deliberately stricter than an ordinary incremental
+    // read: full discovery skips links, so neither a link nor a replaced
+    // inode may qualify for retaining an earlier published generation.
+    const sourceIdentity = (relativePath: string): string => {
+      const segments = path.relative(this.workspacePath, path.resolve(this.workspacePath, relativePath)).split(path.sep);
+      let current = this.workspacePath;
+      const identities: string[] = [];
+      const capture = (isFile: boolean) => {
+        const stat = fs.lstatSync(current, { bigint: true });
+        if (stat.isSymbolicLink() || (isFile ? !stat.isFile() : !stat.isDirectory()) || stat.ino === 0n) {
+          throw new Error('Incremental no-op proof requires unchanged regular paths; retry a normal index.');
+        }
+        identities.push([stat.dev, stat.ino, stat.mode, stat.size, stat.mtimeNs, stat.ctimeNs].join(':'));
+      };
+      capture(false);
+      for (const [i, segment] of segments.entries()) {
+        if (!segment || segment === '..') throw new Error('Invalid incremental no-op path.');
+        current = path.join(current, segment);
+        capture(i === segments.length - 1);
+      }
+      return identities.join('|');
+    };
+    const observedIdentities = new Map<string, string>();
+    let identicalTextFiles = 0;
 
     for (const relativePath of normalizedPaths) {
       if (rules) resolveRealPathInsideWorkspace(this.workspacePath, this.validateFilePath(relativePath));
+      if (shouldCheckNoop) observedIdentities.set(relativePath, sourceIdentity(relativePath));
       const readResult = await this.readFileContentsAsync(relativePath);
+      if (shouldCheckNoop && observedIdentities.get(relativePath) !== sourceIdentity(relativePath)) {
+        throw new Error('Source identity changed during the incremental check. Retry indexing.');
+      }
       if (readResult.content === null) {
         // Only unlink events prove deletion. A transient read error must not
         // turn an incomplete batch into the next published snapshot.
@@ -4531,10 +4609,12 @@ export class ContextServiceClient {
       fileOutcomes[readResult.outcome] = (fileOutcomes[readResult.outcome] ?? 0) + 1;
       indexed += 1;
       if (store) {
-        nextFiles[relativePath] = {
-          hash: this.hashContent(contents),
-          indexed_at: indexedAtIso,
-        };
+        const hash = this.hashContent(contents);
+        if (shouldCheckNoop && readResult.outcome === 'full_content' &&
+            !contents.includes('\uFFFD') && prior?.files[relativePath]?.hash === hash) {
+          identicalTextFiles += 1;
+        }
+        nextFiles[relativePath] = { hash, indexed_at: indexedAtIso };
       }
     }
 
@@ -4545,6 +4625,30 @@ export class ContextServiceClient {
       }
     };
     checkScope();
+    if (shouldCheckNoop && store && snapshot && removed === 0 && skipped === 0 &&
+        identicalTextFiles === normalizedPaths.length) {
+      // A concurrent writer may have changed the snapshot while we read.
+      // Recheck both revision and policy; do not publish under stale access.
+      if (store.revision() !== snapshot.revision) {
+        throw new Error('Index changed during the incremental check. Retry indexing.');
+      }
+      if (!accessCurrent()) throw new Error('Workspace access changed during the incremental check. Retry indexing.');
+      for (const [relativePath, identity] of observedIdentities) {
+        if (sourceIdentity(relativePath) !== identity) {
+          throw new Error('Source identity changed during the incremental check. Retry indexing.');
+        }
+      }
+      // Keep the prior timestamp and generation. A no-op is not a fresh
+      // full-corpus verification. Invalidate possibly overlapping answers,
+      // but avoid rewriting the index and rebuilding the dependency graph.
+      this.clearCache();
+      return {
+        indexed: 0, skipped: identicalTextFiles, unchangedSkipped: identicalTextFiles,
+        errors: [], duration: Date.now() - startTime,
+        skipReasons: { unchanged: identicalTextFiles }, skipReasonTotal: identicalTextFiles,
+        fileOutcomes: { unchanged: identicalTextFiles }, fileOutcomeTotal: identicalTextFiles,
+      };
+    }
     if (store && prior && snapshot) {
       store.save({
         version: typeof prior.version === 'number' ? prior.version + 1 : 2,
@@ -5118,7 +5222,9 @@ export class ContextServiceClient {
     }
 
     const indexFingerprint = bypassCache ? null : this.getResultCacheFingerprint(query);
-    const persistentCacheKey = indexFingerprint ? `${indexFingerprint}:${memoryCacheKey}` : null;
+    const commitRevision = this.commitCacheEnabled ? this.handlerMemoRevision : undefined;
+    const diskNamespace = this.commitCacheEnabled ? reactiveCommitNamespace(this.currentCommitHash) : '';
+    const persistentCacheKey = indexFingerprint ? `${diskNamespace}${indexFingerprint}:${memoryCacheKey}` : null;
 
     if (!bypassCache && persistentCacheKey) {
       const persistent = this.getPersistentSearch(persistentCacheKey);
@@ -5146,6 +5252,7 @@ export class ContextServiceClient {
     if (inFlightRequest) {
       if (
         inFlightRequest.generation === this.semanticSearchCacheGeneration &&
+        inFlightRequest.commitRevision === commitRevision &&
         !inFlightRequest.subscribers?.signal.aborted
       ) {
         inFlightRequest.subscribers?.add(options?.signal);
@@ -5176,6 +5283,7 @@ export class ContextServiceClient {
     const providerOptions = subscribers ? { ...options, signal: subscribers.signal } : options;
     const sharedRequest: SemanticSearchInFlightRequest = {
       generation: currentSearchGeneration,
+      commitRevision,
       subscribers,
       promise: Promise.resolve().then(async () => {
         try {
@@ -5188,6 +5296,7 @@ export class ContextServiceClient {
 
           if (
             sharedRequest.generation === this.semanticSearchCacheGeneration &&
+            (commitRevision === undefined || this.handlerMemoRevision === commitRevision) &&
             watchScope === watchedScope(this) && accessCurrent() &&
             !bypassCache &&
             !providerOptions?.signal?.aborted
@@ -6649,6 +6758,8 @@ export class ContextServiceClient {
     const bypassCache = options?.bypassCache === true || liveOnly;
     const normalizedScope = this.normalizePathScopeOptions(options);
     const watchScope = watchedScope(this);
+    const commitRevision = this.commitCacheEnabled ? this.handlerMemoRevision : undefined;
+    const commitCurrent = () => commitRevision === undefined || this.handlerMemoRevision === commitRevision;
     const baseKey = this.getKeywordFallbackSearchCacheKey(query, topK, normalizedScope);
     const questionScope = !normalizedScope && topK <= 10 && this.getQuestionMemoScope(query);
     const cacheKey = questionScope ? JSON.stringify([baseKey, questionScope]) : baseKey;
@@ -6663,6 +6774,7 @@ export class ContextServiceClient {
       if (
         inFlightRequest &&
         inFlightRequest.generation === this.keywordFallbackSearchCacheGeneration &&
+        inFlightRequest.commitRevision === commitRevision &&
         !inFlightRequest.signal?.aborted
       ) {
         inFlightRequest.shouldCache = inFlightRequest.shouldCache || !bypassCache;
@@ -6876,7 +6988,7 @@ export class ContextServiceClient {
       && !this.indexStatus.isStale && this.indexStatus.status === 'idle'
       && this.indexStatus.currentGenerationFingerprint
       && this.indexStatus.currentGenerationFingerprint === this.indexStatus.indexedGenerationFingerprint
-      ? parseFreshnessQuestion(rawQuery) ?? (this.questionPassages ? parseQuestion(rawQuery) : undefined)
+      ? parseFreshnessQuestion(rawQuery) ?? (this.questionPassages ? parseQuestion(rawQuery, this.questionActions) : undefined)
       : undefined;
     const computeKeywordFallbackSearch = async (): Promise<SearchResult[]> => {
       const allFiles = options?.liveSymbolFiles?.filter(file => this.isLookupPathAllowed(file)) ?? await this.getCachedFallbackFiles({ ...options, bypassCache });
@@ -7100,6 +7212,7 @@ export class ContextServiceClient {
     const currentGeneration = this.keywordFallbackSearchCacheGeneration;
     const sharedRequest: KeywordFallbackSearchInFlightRequest = {
       generation: currentGeneration,
+      commitRevision,
       signal: options?.signal,
       shouldCache: !bypassCache,
       promise: Promise.resolve().then(async () => {
@@ -7116,7 +7229,7 @@ export class ContextServiceClient {
           normalizedScope,
         );
         if (
-          sharedRequest.generation === this.keywordFallbackSearchCacheGeneration &&
+          sharedRequest.generation === this.keywordFallbackSearchCacheGeneration && commitCurrent() &&
           watchScope === watchedScope(this) &&
           sharedRequest.shouldCache &&
           options?.signal?.aborted !== true
@@ -7126,7 +7239,7 @@ export class ContextServiceClient {
         return rankedResults;
       }),
     };
-    if (!bypassCache) {
+    if (!bypassCache && commitCurrent()) {
       this.keywordFallbackSearchInFlight.set(cacheKey, sharedRequest);
     }
 
@@ -7695,17 +7808,18 @@ export class ContextServiceClient {
       externalGroundingVersion: externalSources?.length ? EXTERNAL_GROUNDING_PROVIDER_VERSION : undefined,
     };
 
-    const commitPrefix = (this.commitCacheEnabled && this.currentCommitHash)
-      ? `${this.currentCommitHash.substring(0, 12)}:`
-      : '';
     const generation = this.semanticSearchCacheGeneration;
+    const commitRevision = this.commitCacheEnabled ? this.handlerMemoRevision : undefined;
+    const diskNamespace = this.commitCacheEnabled ? reactiveCommitNamespace(this.currentCommitHash) : '';
     const indexFingerprint = bypassCache ? null : this.getResultCacheFingerprint(query);
     const connectorSignals = await this.connectorRegistry.collectSignals(this.workspacePath);
     const connectorFingerprint = indexFingerprint ? buildConnectorFingerprint(connectorSignals) : null;
-    const stillCurrent = () => generation === this.semanticSearchCacheGeneration && watchScope === watchedScope(this) && accessCurrent();
+    const stillCurrent = () => generation === this.semanticSearchCacheGeneration &&
+      (commitRevision === undefined || commitRevision === this.handlerMemoRevision) &&
+      watchScope === watchedScope(this) && accessCurrent();
     const memoryCacheSafe = () => !includeDraftMemories && (!includeMemories || !this.hasApprovedMemoryState());
     const persistentCacheKey = indexFingerprint && stillCurrent() && memoryCacheSafe()
-      ? `${indexFingerprint}:${connectorFingerprint}:${commitPrefix}context-approved-v2:${query}:${JSON.stringify(normalizedCacheOptions)}`
+      ? `${diskNamespace}${indexFingerprint}:${connectorFingerprint}:context-approved-v2:${query}:${JSON.stringify(normalizedCacheOptions)}`
       : null;
 
     if (!bypassCache) {

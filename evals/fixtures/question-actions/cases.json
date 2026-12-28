@@ -1,0 +1,14 @@
+[
+  {"query":"Where do we remove expired tickets?","path":"z01.php","body":"<?php function deleteExpiredTicket($ticket) { return $ticket->delete(); }","decoy":"<?php function listExpiredTicket($ticket) { return $ticket->id; }"},
+  {"query":"How do we save parcel receipts?","path":"z02.rs","body":"fn persist_parcel_receipt(parcel: Parcel) { db.put(parcel.receipt); }","decoy":"fn display_parcel_receipt(parcel: Parcel) { print(parcel.receipt); }"},
+  {"query":"Where can I cancel a shipment?","path":"z03.ts","body":"export function abortShipment(id: string) { return queue.abort(id); }","decoy":"export function countShipment() { return active.length; }"},
+  {"query":"How do we choose orchard varieties?","path":"z04.py","body":"def select_orchard_varieties(items): return min(items, key=score)","decoy":"def list_orchard_varieties(items): return list(items)"},
+  {"query":"Where can I combine dispatch manifests?","path":"z05.go","body":"func mergeDispatchManifest(a, b Manifest) Manifest { return join(a,b) }","decoy":"func inspectDispatchManifest(a Manifest) string { return a.Name }"},
+  {"query":"How do we verify voucher signatures?","path":"z06.php","body":"<?php function validateVoucherSignature($voucher){ return $voucher->hasStamp(); }","decoy":"<?php function displayVoucherSignature($voucher){ return $voucher->label; }"},
+  {"query":"Where can I fetch archived entries?","path":"z07.ts","body":"export function retrieveArchivedEntries(id: string){ return store.byId(id); }","decoy":"export function countArchivedEntries(){ return store.size(); }"},
+  {"query":"How do we retry invoice deliveries?","path":"z08.rs","body":"fn reattempt_invoice_deliveries(queue: &Queue) { queue.resume(); }","decoy":"fn count_invoice_deliveries(queue: &Queue) { queue.len(); }"},
+  {"query":"Where is renderCatalogCard defined?","path":"z09.ts","body":"export function renderCatalogCard(){ return model.name; }","decoy":"export function paintCatalogCard(){ return model.title; }"},
+  {"query":"How are ocean coordinates encoded?","path":"z10.py","body":"def encode_ocean_coordinates(lat, lon): return (lat, lon)","decoy":"def view_forest_map(name): return name"},
+  {"query":"How do we convert packet headers?","path":"z11.rs","body":"fn convert_packet_headers(input: Packet) { input.convert(); }","decoy":"fn paint_envelopes(input: Packet) { input.color(); }"},
+  {"query":"Where do we select region codes?","path":"z12.php","body":"<?php function selectRegionCodes($rows) { return $rows->criteria(); }","decoy":"<?php function drawRegionCodes($rows) { return $rows->labels(); }"}
+]

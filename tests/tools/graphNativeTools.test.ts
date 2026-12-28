@@ -170,6 +170,7 @@ describe('graph-native MCP tools', () => {
           },
           {
             path: 'tests/target.test.ts',
+            chunkId: 'tests/target.test.ts#graph-ref-L3',
             content: 'expect(targetSymbol).toBeDefined();',
             lines: '3-3',
             relevanceScore: 0.6,
@@ -270,8 +271,7 @@ describe('graph-native MCP tools', () => {
     expect(parsed.recommended_validation).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
-          kind: 'test_command',
-          command: 'npm test -- --runInBand tests/target.test.ts',
+          kind: 'smoke_check',
         }),
       ])
     );
@@ -477,6 +477,10 @@ degraded-mode behavior stays explicit and deterministic.",
             "type": "string",
           },
           "type": "array",
+        },
+        "expand_tests": {
+          "description": "Look for tests beyond a full reference window. Set false to skip the extra lookup; defaults to true.",
+          "type": "boolean",
         },
         "include_paths": {
           "description": "Optional workspace-relative glob filters to include matching paths only.",

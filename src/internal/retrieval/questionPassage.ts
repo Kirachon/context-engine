@@ -1,4 +1,5 @@
 import { isEligibleFileName } from '../discovery/eligibleFileTypes.js';
+import { compileAction, actionPassage, type QuestionAction } from './questionActions.js';
 import { tokenizeSearchInput } from './searchHeuristics.js';
 
 const SKIP = new Set([
@@ -22,11 +23,12 @@ interface Question {
   tests: boolean;
   definition: boolean;
   decision?: boolean;
+  action?: QuestionAction;
 }
 
 // Only opt in to ordinary English questions; leave literal names, search
 // syntax, negations, explicit paths and filters on their existing routes.
-export function parseQuestion(query: string): Question | undefined {
+export function parseQuestion(query: string, expandActions = false): Question | undefined {
   if (query.length > 320 || !/^(?:how|what|why|where|which|find|locate|trace|show|identify|explain)\s/i.test(query)
       || /[^A-Za-z0-9_ $.,?-]|(?:^|\s)-|\b(?:NEAR|AND|OR)\b/.test(query)
       || /\b(?:no|not|never|except|without|ignore|avoid|neither|nor|exclude\w*|omit\w*|missing|lack\w*|only)\b/i.test(query)) return;
@@ -47,6 +49,7 @@ export function parseQuestion(query: string): Question | undefined {
   const matches = matcher([...terms.keys()]);
   return {
     terms, matches,
+    action: expandActions && !names.size ? compileAction(words, terms) : undefined,
     tests: /\b(?:tests?|specs?)\b/i.test(query),
     definition: /^(?:find|locate)\b|\b(?:defined|definition|declaration)\b/i.test(query),
   };
@@ -71,7 +74,7 @@ export function parseFreshnessQuestion(query: string): Question | undefined {
   const normalized = query.replace(FRESHNESS, 'freshness');
   if (normalized.includes('-')) return;
   const q = parseQuestion(normalized.replace(/^when\s/i, 'what ')
-    .replace(/\b(?:whether|decide|determine|detect|make|makes|even|was|were|will|would|could|should)\b/gi, ' '));
+    .replace(/\b(?:whether|decide|determine|detect|make|makes|even|was|were|will|would|could|should)\b/gi, ' '), false);
   if (!q || q.definition || q.tests) return;
   q.terms.set('freshness', 3);
   return { ...q, matches: matcher([...new Set([...q.terms.keys(), ...ALIASES])]), decision: true };
@@ -164,6 +167,13 @@ export function questionPassage(q: Question, path: string, content: string) {
       best = score;
       first = hits[left].at;
       last = end;
+    }
+  }
+  if (q.action) {
+    const alternative = actionPassage(q.action, content);
+    if (alternative && alternative.score > best) {
+      ({ first, last } = alternative);
+      best = alternative.score;
     }
   }
   if (!best) return null;
