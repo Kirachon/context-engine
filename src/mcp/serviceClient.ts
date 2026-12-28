@@ -70,6 +70,7 @@ import {
   publishIndexFile,
 } from './indexStateStore.js';
 import { isMemorySuggestionPath, MEMORY_SUGGESTIONS_DIR, MemorySuggestionStore } from './memorySuggestionStore.js';
+import { isPrivatePlanStorePath } from '../security/privatePlanPaths.js';
 import { filterDefaultMemories } from './memoryQuarantine.js';
 import {
   APPROVED_MEMORY_DIR, APPROVED_MEMORY_PATHS, hasApprovedMemoryState, isApprovedMemoryStatePath,
@@ -1355,7 +1356,7 @@ const DEFAULT_EXCLUDED_DIRS = new Set([
   '.webpack',
   '.esbuild',
   '.rollup.cache',
-  MEMORY_SUGGESTIONS_DIR,
+  MEMORY_SUGGESTIONS_DIR, '.context-engine-plans', '.augment-plans',
 
   // === Temporary & Generated ===
   'tmp',
@@ -2747,7 +2748,7 @@ export class ContextServiceClient {
   ): boolean {
     // Normalize path separators
     const normalizedPath = relativePath.replace(/\\/g, '/');
-    if (isMemorySuggestionPath(normalizedPath)) {
+    if (isMemorySuggestionPath(normalizedPath) || isPrivatePlanStorePath(normalizedPath)) {
       return true;
     }
     const fileName = path.basename(normalizedPath);
@@ -7181,12 +7182,18 @@ export class ContextServiceClient {
    */
   async getFile(filePath: string): Promise<string> {
     const fullPath = this.validateFilePath(filePath);
+    if (isPrivatePlanStorePath(path.relative(this.workspacePath, fullPath))) {
+      throw new Error('Private plan storage is not source code. Use the plan tools.');
+    }
 
     if (!fs.existsSync(fullPath)) {
       throw new Error(`File not found: ${filePath}`);
     }
 
     const safeFullPath = resolveRealPathInsideWorkspace(this.workspacePath, fullPath);
+    if (isPrivatePlanStorePath(path.relative(fs.realpathSync(this.workspacePath), safeFullPath))) {
+      throw new Error('Private plan storage is not source code. Use the plan tools.');
+    }
 
     // Check file size
     const stats = fs.statSync(safeFullPath);

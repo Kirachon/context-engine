@@ -381,6 +381,16 @@ export function readRecentReviewFindings(
   }
 }
 
+export function hasCompleteHandoffScope(planState: CompletePlanState): boolean {
+  const scope = planState.plan.scope;
+  return Boolean(scope) && [scope?.included, scope?.excluded, scope?.constraints].every(value =>
+    Array.isArray(value) && value.every(entry => typeof entry === 'string'));
+}
+
+function recordedStrings(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : [];
+}
+
 export function composeSharedHandoffPayload(input: {
   planState: CompletePlanState;
   approvedMemories: HandoffMemoryRecord[];
@@ -407,15 +417,17 @@ export function composeSharedHandoffPayload(input: {
 
   return {
     objective: input.planState.plan.goal,
-    scope_in: [...(input.planState.plan.scope.included ?? [])],
-    scope_out: [...(input.planState.plan.scope.excluded ?? [])],
-    constraints: [...(input.planState.plan.scope.constraints ?? [])],
+    scope_in: recordedStrings(input.planState.plan.scope?.included),
+    scope_out: recordedStrings(input.planState.plan.scope?.excluded),
+    constraints: recordedStrings(input.planState.plan.scope?.constraints),
     current_step: currentStepSummary,
     completed_steps: completedSteps,
     unresolved_risks: (input.planState.plan.risks ?? []).map((risk) => risk.issue),
     linked_files: collectPlanLinkedFiles(input.planState, input.approvedMemories, input.recentReviewFindings),
     approved_memories: input.approvedMemories,
     recent_review_findings: input.recentReviewFindings,
-    next_actions: buildNextActions(input.planState, currentStepSummary),
+    next_actions: !hasCompleteHandoffScope(input.planState) && !['completed', 'failed'].includes(input.planState.execution.status)
+      ? ['Confirm the saved plan scope and constraints before continuing.']
+      : buildNextActions(input.planState, currentStepSummary),
   };
 }

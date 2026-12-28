@@ -21,6 +21,7 @@ build/
 .augment-context-cache.json
 .augment-index-state.json
 .augment-plans/
+.context-engine-plans/
 .context-engine/
 .context-engine-*.json
 .context-engine-*.sqlite

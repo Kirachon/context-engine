@@ -17,6 +17,7 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { Minimatch } from 'minimatch';
+import { isPrivatePlanStorePath } from '../../security/privatePlanPaths.js';
 
 /**
  * Bump whenever the *semantics* of ignore-rule compilation or matching
@@ -51,6 +52,7 @@ export const DEFAULT_EXCLUDED_DIRECTORY_NAMES: readonly string[] = [
   '.angular', '.webpack', '.esbuild', '.rollup.cache',
   // Context Engine own state
   '.context-engine-memory-suggestions', '.context-engine-graph', '.context-engine-lancedb', '.memories',
+  '.context-engine-plans', '.augment-plans',
   // Temporary & generated
   'tmp', 'temp', '.tmp', '.temp', 'logs',
 ];
@@ -335,7 +337,7 @@ export function compileIgnoreRules(
     rules,
     ruleFingerprint,
     isDirectoryNameExcluded(name: string): boolean {
-      return excludedDirectoryNames.has(name);
+      return isPrivatePlanStorePath(name) || excludedDirectoryNames.has(name);
     },
     isHiddenEntryExcluded(name: string): boolean {
       if (!name.startsWith('.')) return false;

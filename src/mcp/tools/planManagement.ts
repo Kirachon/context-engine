@@ -446,6 +446,12 @@ export async function handleDeletePlan(args: Record<string, unknown>): Promise<s
   return JSON.stringify(result, null, 2);
 }
 
+function assertNoApprovalHold(approvals: { status: string }[]): void {
+  if (approvals.some(request => ['pending', 'rejected', 'modification_requested'].includes(request.status))) {
+    throw new Error('This plan is waiting for approval or revision; no step was changed.');
+  }
+}
+
 function assertExpectedRun(args: Record<string, unknown>, runId: string): void {
   if (args.expected_run_id !== undefined) {
     const expected = validateNonEmptyString(args.expected_run_id, 'expected_run_id must be a non-empty string');
@@ -493,10 +499,15 @@ export async function handleStartStep(args: Record<string, unknown>): Promise<st
   const stepNumber = validateRequiredNumber(args.step_number, 'step_number is required');
   return getPersistenceService().mutateRuntime(planId, ({ plan, runtime }) => {
     assertExpectedRun(args, runtime.run_id);
+    assertNoApprovalHold(runtime.approvals);
     const execService = new ExecutionTrackingService();
     try {
       if (runtime.execution) execService.restoreExecutionState(runtime.execution);
       else execService.initializeExecution(plan);
+      // Preserve the bookmark writer's dependency gate: pending is not ready.
+      if (!execService.getExecutionState(planId)?.ready_steps.includes(stepNumber)) return {
+        value: operationFailureResponse('Could not start step', 'Verify plan_id and step_number are valid and ready, then retry.'), commit: false,
+      };
       const result = execService.startStep(planId, stepNumber);
       if (!result) return { value: operationFailureResponse('Could not start step',
         'Verify plan_id and step_number are valid and ready, then retry.'), commit: false };
@@ -514,6 +525,7 @@ export async function handleCompleteStep(args: Record<string, unknown>): Promise
   const stepNumber = validateRequiredNumber(args.step_number, 'step_number is required');
   return getPersistenceService().mutateRuntime(planId, ({ plan, runtime }) => {
     assertExpectedRun(args, runtime.run_id);
+    assertNoApprovalHold(runtime.approvals);
     const execService = new ExecutionTrackingService();
     try {
       if (runtime.execution) execService.restoreExecutionState(runtime.execution);
@@ -538,6 +550,7 @@ export async function handleFailStep(args: Record<string, unknown>): Promise<str
   const error = validateNonEmptyString(args.error, 'error is required');
   return getPersistenceService().mutateRuntime(planId, ({ plan, runtime }) => {
     assertExpectedRun(args, runtime.run_id);
+    assertNoApprovalHold(runtime.approvals);
     const execService = new ExecutionTrackingService();
     try {
       if (runtime.execution) execService.restoreExecutionState(runtime.execution);
