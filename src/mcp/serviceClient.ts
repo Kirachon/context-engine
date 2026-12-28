@@ -85,6 +85,7 @@ import {
 } from '../retrieval/providers/semanticRuntime.js';
 import { describeEmbeddingRuntimeStatus, type EmbeddingRuntimeStatus } from '../internal/retrieval/embeddingRuntime.js';
 import { scoreLexicalCandidates } from '../internal/retrieval/lexical.js';
+import { parseQuestionEvidence, hasQuestionBasename, questionEvidenceOffset } from '../internal/retrieval/questionEvidence.js';
 import { parseFreshnessQuestion, parseQuestion, questionPassage, questionPathScore } from '../internal/retrieval/questionPassage.js';
 import {
   snapshotRetrievalV2FeatureFlags,
@@ -1902,6 +1903,7 @@ export class ContextServiceClient {
   private readonly questionPassages: boolean;
   private readonly questionActions: boolean;
   private readonly freshnessQuestions: boolean;
+  private readonly questionEvidence: boolean;
   private keywordFallbackSearchCacheGeneration = 0;
   private keywordFallbackSearchCache: Map<string, CacheEntry<SearchResult[]>> = new Map();
   private keywordFallbackSearchInFlight: Map<string, KeywordFallbackSearchInFlightRequest> = new Map();
@@ -1949,6 +1951,7 @@ export class ContextServiceClient {
       && envPerfProfile() === 'default' && !featureEnabled('retrieval_request_memo_v2')
       && !envBool('CE_INTERNAL_REQUEST_CACHE', false) && !featureEnabled('retrieval_hybrid_v1')
       && !envBool('CE_WATCHER_POLICY_REFRESH', false);
+    this.questionEvidence = this.freshnessQuestions && !this.questionPassages && envBool('CE_RETRIEVAL_QUESTION_EVIDENCE_V1', true);
     this.questionActions = this.questionPassages && envBool('CE_RETRIEVAL_QUESTION_ACTIONS_V1', false);
     this.indexStatus = {
       workspace: workspacePath,
@@ -3952,6 +3955,7 @@ export class ContextServiceClient {
     if (this.freshnessQuestions && query && parseFreshnessQuestion(query)) {
       return key + (this.isOfflineMode() ? ':freshness-questions-v1' : ':freshness-questions-online-v1');
     }
+    if (this.questionEvidence && query && parseQuestionEvidence(query)) return key + ':question-evidence-v1';
     if (this.questionActions) return key + ':question-passages-actions-v1';
     return this.questionPassages ? key + ':question-passages-v1' : key;
   }
@@ -7004,6 +7008,8 @@ export class ContextServiceClient {
       && this.indexStatus.currentGenerationFingerprint === this.indexStatus.indexedGenerationFingerprint
       ? parseFreshnessQuestion(rawQuery) ?? (this.questionPassages ? parseQuestion(rawQuery, this.questionActions) : undefined)
       : undefined;
+    const evidence = this.questionEvidence && !normalizedScope && !options?.liveSymbolFiles && !question
+      ? parseQuestionEvidence(rawQuery) : undefined;
     const computeKeywordFallbackSearch = async (): Promise<SearchResult[]> => {
       const allFiles = options?.liveSymbolFiles?.filter(file => this.isLookupPathAllowed(file)) ?? await this.getCachedFallbackFiles({ ...options, bypassCache });
       const scopedFiles = this.filterPathsByScope(allFiles, normalizedScope);
@@ -7043,6 +7049,8 @@ export class ContextServiceClient {
             if (question) return { filePath, score: questionPathScore(question, normalizedPath) };
             const lowerPath = filePath.toLowerCase();
             let score = 0;
+            const named = evidence ? hasQuestionBasename(evidence, filePath) : false;
+            if (named) score += 12;
             if (lowerPath.includes(normalizedQuery)) score += 8;
             for (const token of queryTokens) {
               if (lowerPath.includes(token)) score += 2;
@@ -7063,9 +7071,9 @@ export class ContextServiceClient {
                 score -= 3;
               }
             }
-            return { filePath, score };
+            return { filePath, score, named };
           })
-          .filter((candidate): candidate is { filePath: string; score: number } => candidate !== null)
+          .filter(candidate => candidate !== null)
           .sort((a, b) => b.score - a.score || a.filePath.localeCompare(b.filePath));
 
         const scanLimit = Math.min(
@@ -7081,7 +7089,7 @@ export class ContextServiceClient {
         const scoredResults: Array<SearchResult & { __score: number }> = [];
 
         const scoreCandidate = async (
-          candidate: { filePath: string; score: number }
+          candidate: { filePath: string; score: number; named?: boolean }
         ): Promise<(SearchResult & { __score: number }) | null> => {
           try {
             const content = await this.getFallbackSearchFileContent(candidate.filePath, bypassCache, options?.signal);
@@ -7101,6 +7109,9 @@ export class ContextServiceClient {
                 }
               }
             }
+            const anchor = evidence ? questionEvidenceOffset(evidence, candidate.filePath, content) : -1;
+            if (anchor >= 0) matchIndex = anchor;
+            else if (matchIndex < 0 && candidate.named) matchIndex = content.search(/\S/);
             if (matchIndex === -1) return null;
 
             const snippetStart = Math.max(0, matchIndex - 200);
@@ -7110,7 +7121,7 @@ export class ContextServiceClient {
             if (!snippet) return null;
 
             const normalizedPath = candidate.filePath.replace(/\\/g, '/').toLowerCase();
-            let finalScore = candidate.score;
+            let finalScore = candidate.score + (anchor >= 0 || candidate.named ? 12 : 0);
             const hasFactoryIntent = queryTokens.includes('factory');
             const hasProviderIntent = queryTokens.includes('provider');
             const hasTestIntent = queryTokens.includes('test') || queryTokens.includes('tests');
