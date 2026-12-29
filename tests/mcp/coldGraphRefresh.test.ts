@@ -11,7 +11,8 @@ import { ServiceClientGraphAccess } from '../../src/mcp/serviceClientGraphAccess
 import { handleClearIndex, handleReindexWorkspace } from '../../src/mcp/tools/lifecycle.js';
 
 describe('first graph access is an indexed refresh', () => {
-  const tmp = fs.realpathSync(os.tmpdir());
+  // Native realpath expands Windows short (8.3) paths like RUNNER~1.
+  const tmp = fs.realpathSync.native(os.tmpdir());
   const flags = { ...FEATURE_FLAGS };
   const offline = process.env.CONTEXT_ENGINE_OFFLINE_ONLY;
   let root: string;
@@ -24,7 +25,7 @@ describe('first graph access is an indexed refresh', () => {
   beforeEach(async () => {
     process.env.CONTEXT_ENGINE_OFFLINE_ONLY = '1';
     FEATURE_FLAGS.index_state_store = true;
-    root = fs.mkdtempSync(path.join(tmp, 'ce-cold-refresh-'));
+    root = fs.realpathSync.native(fs.mkdtempSync(path.join(tmp, 'ce-cold-refresh-')));
     fs.writeFileSync(at('a.ts'), 'export function before() { return 1; }\n');
     fs.writeFileSync(at('b.ts'), 'export function stable() { return 2; }\n');
     const first = new ContextServiceClient(root);
@@ -40,7 +41,7 @@ describe('first graph access is an indexed refresh', () => {
     Object.assign(FEATURE_FLAGS, flags);
     if (offline === undefined) delete process.env.CONTEXT_ENGINE_OFFLINE_ONLY;
     else process.env.CONTEXT_ENGINE_OFFLINE_ONLY = offline;
-    if (root && path.dirname(fs.realpathSync(root)) === tmp && path.basename(root).startsWith('ce-cold-refresh-')) {
+    if (root && path.dirname(fs.realpathSync.native(root)) === tmp && path.basename(root).startsWith('ce-cold-refresh-')) {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
@@ -54,7 +55,12 @@ describe('first graph access is an indexed refresh', () => {
     expect(artifacts()).toEqual(before);
     expect((await client.getGraphNavigationSnapshot()).snapshot?.graph_status).toBe('ready');
     for (const file of ['a.ts', 'b.ts']) {
-      const reads = read.mock.calls.filter(([name]) => name === at(file));
+      const expected = fs.realpathSync.native(at(file));
+      const reads = read.mock.calls.filter(([name]) => {
+        if (typeof name !== 'string') return false;
+        try { return path.relative(expected, fs.realpathSync.native(name)) === ''; }
+        catch { return false; }
+      });
       // The indexer reads text, canonical graph discovery reads raw bytes.
       expect(reads.filter(([, opts]) => opts === undefined)).toHaveLength(1);
       expect(reads).toHaveLength(2);

@@ -13,7 +13,7 @@ For example, on Windows: `D:\GitProjects\context-engine\dist\index.js` and `D:\G
 
 ### Source read privacy
 
-`.gitignore`, `.contextignore` and `.augment-ignore` choose what to discover and index. They are not confidentiality controls: an explicitly named, ignored generated file can still be read. By default the workspace-root `private/` subtree, credential-like names (including `.env*` environment files, private-key/keystore formats and credentials JSON/YAML), Git internals and private plan storage are not source. This is a name-based guard, not a content scanner for arbitrary files.
+`.gitignore`, `.contextignore` and compatible legacy ignore rules choose what to discover and index. They are not confidentiality controls: an explicitly named, ignored generated file can still be read. By default the workspace-root `private/` subtree, credential-like names (including `.env*` environment files, private-key/keystore formats and credentials JSON/YAML), Git internals and private plan storage are not source. This is a name-based guard, not a content scanner for arbitrary files.
 
 To protect other paths, set `CE_PROTECTED_PATHS` in the server launch environment, e.g. `["staff-only","reports/draft.csv"]`. Entries are literal files or directory prefixes relative to the selected workspace, not Git patterns. Matching is case-insensitive on all platforms; a malformed setting refuses source reads. Restart after changing it. The policy applies to direct file reads, resource reads, and source discovery. Existing copies in a client, previously generated outputs or external indexes are not retroactively erased. Choose a private location for engine state and do not use a workspace writable by untrusted users. Hard links are not an access boundary.
 

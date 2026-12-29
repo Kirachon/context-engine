@@ -1,12 +1,14 @@
 import { createHash } from 'node:crypto';
+import { LEGACY_PROTECTED_ARTIFACT_BASENAMES } from '../mcp/indexStateStore.js';
 
 // These basename patterns are case-insensitive, deny-only and apply at any depth.
 // Keep the git pathspecs and the filesystem checks generated from the same set.
 const names = ['.git', '.ssh', '.aws', '.gnupg', '.env', '.env.*', '*.pem', '*.key', '*.p12',
   '*.jks', '*.keystore', 'id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519', '*.pfx', '.netrc',
   'credentials.json', 'credentials.yaml', 'credentials.yml', '*secrets*.json', '*secrets*.yaml', '*secrets*.yml',
-  '.context-engine-plans', '.augment-plans', '.context-engine-memory-suggestions',
-  '.context-engine-*cache*.json', '.augment-*cache*.json', '.context-engine-*index*', '.augment-*index*',
+  '.context-engine-plans', LEGACY_PROTECTED_ARTIFACT_BASENAMES.planStore, '.context-engine-memory-suggestions',
+  '.context-engine-*cache*.json', LEGACY_PROTECTED_ARTIFACT_BASENAMES.cachePattern,
+  '.context-engine-*index*', LEGACY_PROTECTED_ARTIFACT_BASENAMES.indexPattern,
   '.context-engine-graph', '.context-engine-graph*.json', '.context-engine-lancedb', '.context-engine-discovery-manifest*.json'];
 const fixed = new Set(names.filter(name => !name.includes('*')));
 // Names are fixed internal basename patterns, with only '*' as a wildcard.

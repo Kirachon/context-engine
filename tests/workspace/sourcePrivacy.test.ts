@@ -56,6 +56,12 @@ it('denies credential defaults and refuses malformed policy instead of ignoring 
     write(name);
     await expect(client.getFile(name)).rejects.toThrow(/protected/i);
   }
+  for (const name of ['.augment-search-cache.json', '.augment-context-cache.json', '.augment-dense-index.json', '.augment-plans/example.plan.json']) {
+    write(name);
+    await expect(client.getFile(name)).rejects.toThrow(/protected|Private plan/);
+    expect(evaluateContextResourcePolicy({ workspaceRoot: root, requestedPath: name }).allowed).toBe(false);
+    expect(compileIgnoreRules({ workspacePath: root }).matchesIgnoreRule(name, 'file')).toBe(true);
+  }
   write('README.md');
   for (const value of ['null', '{', '["../other"]', '["/absolute"]', '["*.csv"]', '["D:/"]']) {
     process.env.CE_PROTECTED_PATHS = value;
