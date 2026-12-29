@@ -68,7 +68,7 @@ CE_PERF_PROFILE = "default"
 
 Forward slashes are valid in Windows paths for Node; if you use backslashes in JSON/TOML strings, escape them. Keep existing client configuration entries.
 
-The explicit workspace is the safest initial setup. If you remove it, the process starts in the directory selected by the client and resolves the nearest Git root (or that directory if there is no Git repo). It cannot automatically change its workspace when you open a different editor tab. Restart a client entry after changing the project path.
+The explicit workspace is the safest initial setup. If you remove it, the process starts in the directory selected by the client without discovering a parent repository. It cannot automatically change its workspace when you open a different editor tab. Restart a client entry after changing the project path.
 
 ### Local tools and optional AI-assisted features
 

@@ -16,10 +16,12 @@
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+import { LEGACY_PROTECTED_ARTIFACT_BASENAMES } from '../../mcp/indexStateStore.js';
+import { isProtectedSourcePath, protectedPathFingerprint } from '../../security/protectedPaths.js';
 import { Minimatch } from 'minimatch';
 /** Existing compatibility boundary: these private plan stores are never source. */
 export const PRIVATE_PLAN_STORE_DIRECTORY_NAMES: readonly string[] = Object.freeze([
-  '.context-engine-plans', '.augment-plans',
+  '.context-engine-plans', LEGACY_PROTECTED_ARTIFACT_BASENAMES.planStore,
 ]);
 
 export function isPrivatePlanStorePath(value: string): boolean {
@@ -334,6 +336,7 @@ export function compileIgnoreRules(
 
   const ruleFingerprint = stableHash({
     ruleEngineVersion: IGNORE_RULE_ENGINE_VERSION,
+    protectedSourcePolicy: protectedPathFingerprint(),
     excludedDirectoryNames: [...excludedDirectoryNames].sort(),
     hiddenAllowlist: [...hiddenAllowlist].sort(),
     defaultPatterns: [...DEFAULT_EXCLUDED_FILE_PATTERNS],
@@ -355,6 +358,7 @@ export function compileIgnoreRules(
     },
     matchesIgnoreRule(relativePath: string, kind: IgnoreEntryKind): boolean {
       const normalized = normalizeDiscoveryPath(relativePath);
+      if (isProtectedSourcePath(normalized)) return true;
       const fileName = path.basename(normalized);
       let ignored = false;
       for (const rule of rules) {

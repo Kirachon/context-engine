@@ -5,6 +5,7 @@
  * Automatically retrieves diffs from git and reviews them.
  */
 
+import { captureGitGrant } from '../../workspace/gitBoundary.js';
 import { ContextServiceClient } from '../serviceClient.js';
 import { ReviewResult, ReviewOptions } from '../types/codeReview.js';
 import { internalCodeReviewService } from '../../internal/handlers/codeReview.js';
@@ -140,6 +141,7 @@ export async function handleReviewGitDiff(
   console.error(`[review_git_diff] Starting review for target: ${target}`);
 
   // Get workspace path from service client
+  const assertGrant = captureGitGrant(serviceClient);
   const workspacePath = serviceClient.getWorkspacePath();
   const diffSource = await getReviewDiffSource({
     workspacePath,
@@ -148,6 +150,7 @@ export async function handleReviewGitDiff(
     include_patterns,
   });
 
+  assertGrant();
   // Block no-op scopes so operators do not mistake empty input for a completed review.
   if (!diffSource.diff.trim() || diffSource.changed_files.length === 0) {
     throw buildEmptyReviewDiffScopeError(diffSource, 'review_git_diff');
@@ -167,6 +170,7 @@ export async function handleReviewGitDiff(
     },
   });
 
+  assertGrant();
   // Build the output
   const output: ReviewGitDiffOutput = {
     git_info: {

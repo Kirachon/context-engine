@@ -59,7 +59,7 @@ export class ContextEngineMCPServer {
   constructor(
     workspacePath: string,
     serverName: string = 'context-engine',
-    options?: { enableWatcher?: boolean; watchDebounceMs?: number }
+    options?: { enableWatcher?: boolean; watchDebounceMs?: number; deferWatcherUntilStdioScope?: boolean }
   ) {
     this.workspacePath = workspacePath;
     this.serviceClient = new ContextServiceClient(workspacePath);
@@ -88,7 +88,19 @@ export class ContextEngineMCPServer {
     attachClientCapabilitiesHandlers(this.server, this.clientCapabilitiesManager);
 
     if (this.enableWatcher) {
-      void this.initWatcher(workspacePath, options);
+      const startWatcher = () => {
+        // This watcher seeds and subscribes to the whole workspace. Do not start
+        // it for a narrower scope or one that can be revoked while it is running.
+        if (this.rootsManager.isRootsSupported() &&
+            (this.rootsManager.isListChangedSupported() || !this.rootsManager.isAbsolutePathAllowed(workspacePath))) {
+          this.enableWatcher = false;
+          console.error('[watcher] Workspace-wide watcher not started for scoped/changeable client roots; use index_workspace to refresh.');
+          return;
+        }
+        void this.initWatcher(workspacePath, options);
+      };
+      if (options?.deferWatcherUntilStdioScope) this.whenStdioIndexScopeReady(startWatcher);
+      else startWatcher();
     }
   }
 
@@ -215,6 +227,10 @@ export class ContextEngineMCPServer {
       },
     });
     this.runtimeToolCount = attached.toolCount;
+  }
+
+  whenStdioIndexScopeReady(start: () => void): void {
+    this.rootsManager.whenIndexScopeReady(() => { if (!this.isShuttingDown) start(); });
   }
 
   async run(): Promise<void> {

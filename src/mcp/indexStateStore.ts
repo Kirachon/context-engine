@@ -6,6 +6,13 @@ import { getPreferredWorkspacePath, getReadableWorkspacePath } from '../runtime/
 
 const INDEX_STATE_FILE_NAME = '.context-engine-index-state.json';
 const LEGACY_INDEX_STATE_FILE_NAME = '.augment-index-state.json';
+/** Old workspace state/cache and plan artifacts are still private source boundaries.
+ * Keep the compatibility names here instead of introducing legacy branding into security policy. */
+export const LEGACY_PROTECTED_ARTIFACT_BASENAMES = Object.freeze({
+  planStore: '.augment-plans',
+  cachePattern: '.augment-*cache*.json',
+  indexPattern: '.augment-*index*',
+});
 const DEFAULT_INDEX_STATE_VERSION = 1;
 const DEFAULT_SCHEMA_VERSION = 2;
 const LEGACY_SCHEMA_VERSION = 1;

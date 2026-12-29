@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { assessPathSafety, type PathSafetyReason } from './pathSafety.js';
+import { isProtectedSourcePath } from './protectedPaths.js';
 import { isPrivatePlanStorePath } from '../internal/discovery/ignoreCompiler.js';
 import { isSecretLikePath, sanitizeForPolicyLog, scanContentForSecrets } from './secretScanner.js';
 
@@ -8,6 +9,7 @@ export type ContextSafetyMode = 'strict' | 'balanced' | 'permissive';
 
 export type ContextPolicyReason =
   | PathSafetyReason
+  | 'protected_path'
   | 'private_plan_store'
   | 'secret_like_file'
   | 'large_file'
@@ -129,6 +131,7 @@ function actionForReason(
     case 'outside_root':
     case 'outside_client_root':
     case 'symlink_escape':
+    case 'protected_path':
     case 'private_plan_store':
       return 'block';
     case 'secret_like_file':
@@ -214,18 +217,16 @@ export function evaluateContextResourcePolicy(
       receipts: [createReceipt(input, 'block', 'private_plan_store', 'Private plan storage is not source code. Use the plan tools.', normalizedPath)] };
   }
 
-  if (isSecretLikePath(normalizedPath)) {
+  const realRelative = path.relative(realRoot, resolvedPath);
+  if (isSecretLikePath(normalizedPath) || isSecretLikePath(realRelative)) {
     const reason: ContextPolicyReason = 'secret_like_file';
     const action = actionForReason(reason, mode);
-    receipts.push(
-      createReceipt(
-        input,
-        action,
-        reason,
-        'Filename indicates a secret or credential file.',
-        normalizedPath
-      )
-    );
+    return { allowed: false, action, normalizedPath, resolvedPath,
+      receipts: [createReceipt(input, action, reason, 'Filename indicates a secret or credential file.', normalizedPath)] };
+  }
+  if (isProtectedSourcePath(normalizedPath) || isProtectedSourcePath(realRelative)) {
+    return { allowed: false, action: 'block', normalizedPath, resolvedPath,
+      receipts: [createReceipt(input, 'block', 'protected_path', 'Path is protected by workspace read policy.', normalizedPath)] };
   }
 
   if (isGeneratedFilePath(normalizedPath)) {

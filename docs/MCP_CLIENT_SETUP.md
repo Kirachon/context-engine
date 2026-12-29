@@ -11,7 +11,15 @@ Follow the [source quick start](../README.md). You need:
 
 For example, on Windows: `D:\GitProjects\context-engine\dist\index.js` and `D:\GitProjects\your-project`.
 
-The server chooses a workspace at startup: an explicit `--workspace` first, otherwise the process's working directory or its nearest Git root. It does not infer the editor's current file. For a first connection, use both absolute paths and check the actual workspace before indexing. Reuse an auto-detecting client entry across projects only when the client launches a fresh process in the intended repo.
+### Source read privacy
+
+`.gitignore`, `.contextignore` and compatible legacy ignore rules choose what to discover and index. They are not confidentiality controls: an explicitly named, ignored generated file can still be read. By default the workspace-root `private/` subtree, credential-like names (including `.env*` environment files, private-key/keystore formats and credentials JSON/YAML), Git internals and private plan storage are not source. This is a name-based guard, not a content scanner for arbitrary files.
+
+To protect other paths, set `CE_PROTECTED_PATHS` in the server launch environment, e.g. `["staff-only","reports/draft.csv"]`. Entries are literal files or directory prefixes relative to the selected workspace, not Git patterns. Matching is case-insensitive on all platforms; a malformed setting refuses source reads. Restart after changing it. The policy applies to direct file reads, resource reads, and source discovery. Existing copies in a client, previously generated outputs or external indexes are not retroactively erased. Choose a private location for engine state and do not use a workspace writable by untrusted users. Hard links are not an access boundary.
+
+Repository-wide Git context and reviews require selection of the repository itself and authorization for the whole workspace. A normal subdirectory does not grant access to parent branch names, changes or diffs. A linked Git worktree with a matching backlink is supported; arbitrary Git pointers and submodules without a worktree backlink are not. A legacy bookmark tied to a broader parent branch is not silently reauthorized.
+
+The server chooses a workspace at startup: an explicit `--workspace` first, otherwise the process's exact working directory. A nested folder never implicitly authorizes its parent Git repository. It does not infer the editor's current file. For a first connection, use both absolute paths and check the actual workspace before indexing. Reuse an auto-detecting client entry across projects only when the client launches a fresh process in the intended repo.
 
 ## 2. Start with local retrieval
 
@@ -169,6 +177,12 @@ Merge only the server entry into the existing config; do not overwrite other ser
 6. Use `tool_manifest({})` for the available tool inventory and schemas. Observe the returned freshness, provenance, fallback and error information.
 
 The `context-engine-mcp` command is a convenience launcher for an installed compiled package. An absolute `node /path/to/dist/index.js` command works directly. Neither command has to run from the Context Engine installation directory; the workspace is independent from the location of the compiled server. Use `--help` for supported flags and `--version` for the installed build version. Unknown arguments and invalid ports are rejected before starting; `--workspace=<path>` and `--port=<port>` are also accepted.
+
+### Startup indexing and client roots
+
+Over stdio, both automatic startup indexing and explicit `--index` wait for the MCP handshake. A client without the roots capability uses the configured workspace. When a client negotiates roots, indexing waits for a successful nonempty list of accepted roots. A slow or failed list does not accept the previous scope; a confirmed empty list also does not trigger a startup rebuild. If a roots change interrupts a startup build, the server preserves the previous index and retries after another usable scope is confirmed. Other indexing errors are not automatically retried. If the client never supplies a usable list, correct its workspace selection and reconnect; do not clear the old index.
+
+The current `--watch` watches the whole workspace. On stdio it starts only after negotiation, and only for clients with no roots capability or a fixed scope that includes the whole workspace. For narrower or changeable roots, use `index_workspace` after edits. Explicit offline-only mode still blocks automatic background indexing; manual local indexing and an explicit `--index` remain available. HTTP-only startup does not wait for a stdio handshake.
 
 ## Common failures
 

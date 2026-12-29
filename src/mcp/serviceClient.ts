@@ -15,20 +15,23 @@
  */
 
 import * as crypto from 'crypto';
+import { evidenceQueryTerms, estimateEvidenceTokens, selectEvidenceSlices } from '../context/evidenceSlices.js';
 import * as fs from 'fs';
 import * as path from 'path';
+import { readExactSymbolPathHints } from '../internal/graph/exactPathHints.js';
 import { createRequire } from 'module';
 import { fileURLToPath } from 'url';
 import { Worker } from 'worker_threads';
 import type { WorkerMessage } from '../worker/messages.js';
 import { featureEnabled } from '../config/features.js';
+import { isProtectedSourcePath, protectedPathFingerprint } from '../security/protectedPaths.js';
 import { envBool, envInt, envMs, envPerfProfile } from '../config/env.js';
 import { resetWatchedScope, watchedPolicy, watchedScope } from '../internal/discovery/watchedPolicy.js';
 import { checkPathEligibility } from '../internal/discovery/discoveryManifest.js';
 import { compileIgnoreRules, IgnoreGlobMatcher, isPrivatePlanStorePath, PRIVATE_PLAN_STORE_DIRECTORY_NAMES, type CompiledIgnoreRules } from '../internal/discovery/ignoreCompiler.js';
 import { incCounter, observeDurationMs, setGauge } from '../metrics/metrics.js';
 import { formatRequestLogPrefix } from '../telemetry/requestContext.js';
-import { assertPathInsideWorkspace, resolveRealPathInsideWorkspace } from '../workspace/pathValidation.js';
+import { assertPathInsideWorkspace } from '../workspace/pathValidation.js';
 import type { RootsManager } from './roots/rootsManager.js';
 import type { ClientCapabilitiesManager } from './capabilities/clientCapabilities.js';
 import { evaluateStartupAutoIndex } from './tooling/indexFreshness.js';
@@ -84,6 +87,7 @@ import {
 } from '../retrieval/providers/semanticRuntime.js';
 import { describeEmbeddingRuntimeStatus, type EmbeddingRuntimeStatus } from '../internal/retrieval/embeddingRuntime.js';
 import { scoreLexicalCandidates } from '../internal/retrieval/lexical.js';
+import { parseQuestionEvidence, hasQuestionBasename, questionEvidenceOffset, questionEvidenceAnchor } from '../internal/retrieval/questionEvidence.js';
 import { parseFreshnessQuestion, parseQuestion, questionPassage, questionPathScore } from '../internal/retrieval/questionPassage.js';
 import {
   snapshotRetrievalV2FeatureFlags,
@@ -212,6 +216,12 @@ export interface IndexResult {
   fileOutcomes?: Partial<Record<IndexFileOutcome, number>>;
   /** Deterministic denominator for file outcome ratio calculations. */
   fileOutcomeTotal?: number;
+}
+
+const ROOTS_INTERRUPTED_INDEX = 'Workspace roots refresh is pending or changed; previous index preserved.';
+
+export function indexInterruptedByRoots(result: IndexResult): boolean {
+  return result.errors.length === 1 && result.errors[0] === ROOTS_INTERRUPTED_INDEX;
 }
 
 export interface StartupAutoIndexResult {
@@ -682,7 +692,7 @@ export type PathScopeOptions = PathScopeInput;
 export interface ContextOptions extends PathScopeInput {
   /** Maximum number of files to include (default: 5) */
   maxFiles?: number;
-  /** Maximum tokens for the entire context (default: 8000) */
+  /** Estimated budget for selected source snippets and memories (default: 8000); excludes response metadata */
   tokenBudget?: number;
   /** Include related/dependency files (default: true) */
   includeRelated?: boolean;
@@ -912,9 +922,6 @@ const INDEXABLE_FILES_BY_NAME = new Set([
 /** Default token budget for context */
 const DEFAULT_TOKEN_BUDGET = 8000;
 
-/** Approximate characters per token (conservative estimate) */
-const CHARS_PER_TOKEN = 4;
-
 /** Cache TTL in milliseconds (1 minute) */
 const CACHE_TTL_MS = envMs('CE_SEARCH_CACHE_TTL_MS', 60_000, { min: 0 });
 
@@ -926,7 +933,10 @@ const CACHE_TTL_MS = envMs('CE_SEARCH_CACHE_TTL_MS', 60_000, { min: 0 });
  * A bump here also invalidates the on-disk cache namespace: see
  * `PERSISTENT_SEARCH_CACHE_FILE_VERSION` below.
  */
-const SEMANTIC_SEARCH_CACHE_KEY_VERSION = 2;
+const SEMANTIC_SEARCH_CACHE_KEY_VERSION = 3;
+
+// Keep repaired results and negative cache entries separate from opt-out runs.
+const exactPathHintRescueEnabled = () => envBool('CE_EXACT_PATH_HINT_RESCUE', true) && !envBool('CE_FAST_EXACT_GRAPH_RESCUE', false);
 
 /**
  * Version of the persisted `.context-engine-search-cache.json` payload shape.
@@ -935,7 +945,7 @@ const SEMANTIC_SEARCH_CACHE_KEY_VERSION = 2;
  * wholesale on load rather than being reused under a collision-prone key
  * format.
  */
-const PERSISTENT_SEARCH_CACHE_FILE_VERSION = 2;
+const PERSISTENT_SEARCH_CACHE_FILE_VERSION = 3;
 
 /** Default timeout for AI API calls in milliseconds (2 minutes) */
 const DEFAULT_API_TIMEOUT_MS = 120000;
@@ -1709,6 +1719,7 @@ interface SemanticSearchCacheIdentity {
   scopeFragment: string;
   /** Result truncation / output-length limit; `'default'` when unset. */
   maxOutputLength: number | 'default';
+  exactPathHints: boolean;
   /** Optional commit-scoped namespace prefix (reactive review mode). */
   commitPrefix?: string;
 }
@@ -1725,6 +1736,7 @@ function serializeSemanticSearchCacheIdentity(identity: SemanticSearchCacheIdent
     String(identity.topK),
     identity.scopeFragment,
     `maxOutputLength=${identity.maxOutputLength}`,
+    `exactPathHints=${identity.exactPathHints}`,
   ].join(':');
   return reactiveCommitNamespace(identity.commitPrefix) + base;
 }
@@ -1898,6 +1910,7 @@ export class ContextServiceClient {
   private readonly questionPassages: boolean;
   private readonly questionActions: boolean;
   private readonly freshnessQuestions: boolean;
+  private readonly questionEvidence: boolean;
   private keywordFallbackSearchCacheGeneration = 0;
   private keywordFallbackSearchCache: Map<string, CacheEntry<SearchResult[]>> = new Map();
   private keywordFallbackSearchInFlight: Map<string, KeywordFallbackSearchInFlightRequest> = new Map();
@@ -1945,6 +1958,7 @@ export class ContextServiceClient {
       && envPerfProfile() === 'default' && !featureEnabled('retrieval_request_memo_v2')
       && !envBool('CE_INTERNAL_REQUEST_CACHE', false) && !featureEnabled('retrieval_hybrid_v1')
       && !envBool('CE_WATCHER_POLICY_REFRESH', false);
+    this.questionEvidence = this.freshnessQuestions && !this.questionPassages && envBool('CE_RETRIEVAL_QUESTION_EVIDENCE_V1', true);
     this.questionActions = this.questionPassages && envBool('CE_RETRIEVAL_QUESTION_ACTIONS_V1', false);
     this.indexStatus = {
       workspace: workspacePath,
@@ -2018,7 +2032,8 @@ export class ContextServiceClient {
     const policy = watchedScope(this);
     const rootScope = this.rootsManager?.isEnforcementActive()
       ? `:roots=${JSON.stringify(this.rootsManager.getAllowedRoots())}` : '';
-    return policy ? `${key}:watch=${policy}${rootScope}` : key + rootScope;
+    const suffix = ':privacy=' + protectedPathFingerprint();
+    return (policy ? `${key}:watch=${policy}${rootScope}` : key + rootScope) + suffix;
   }
 
   private pathMatchesScope(filePath: string, scope?: PathScopeOptions): boolean {
@@ -2058,7 +2073,8 @@ export class ContextServiceClient {
     const enforced = manager?.isEnforcementActive();
     const watch = watchedScope(this);
     const patterns = this.lookupPolicyVerified === undefined ? undefined : this.ignorePatterns;
-    return () => manager === this.rootsManager && roots === manager?.getAllowedRoots() &&
+    const privacy = protectedPathFingerprint();
+    return () => privacy === protectedPathFingerprint() && manager === this.rootsManager && roots === manager?.getAllowedRoots() &&
       enforced === manager?.isEnforcementActive() && !manager?.isRefreshPending?.() &&
       watch === watchedScope(this) && (!patterns || patterns === this.ignorePatterns) &&
       this.isLookupPolicyCurrent();
@@ -2077,16 +2093,24 @@ export class ContextServiceClient {
       Boolean(current && current === indexed);
   }
 
-  private isLookupPathAllowed(filePath: string): boolean {
-    if (isApprovedMemoryStatePath(path.relative(this.workspacePath, path.resolve(this.workspacePath, filePath)))) return false;
+  private isLookupPathAllowed(filePath: string, sourceScope?: { root: string; privacy: string }): boolean {
+    const lookupRelative = path.relative(this.workspacePath, path.resolve(this.workspacePath, filePath));
+    if (isProtectedSourcePath(lookupRelative) || isApprovedMemoryStatePath(lookupRelative)) return false;
     if (this.rootsManager?.isRelativePathAllowed(filePath) === false) return false;
-    if (this.lookupPolicyVerified === undefined) return true;
+    if (this.lookupPolicyVerified === undefined) {
+      // An older index may point through an alias which now names a protected file.
+      try {
+        const abs = this.validateFilePath(filePath);
+        if (!fs.existsSync(abs)) return true;
+        this.resolveReadableSourcePath(filePath, sourceScope);
+        return true;
+      } catch { return false; }
+    }
     if (!this.lookupPolicyVerified) return false;
     try {
-      const fullPath = this.validateFilePath(filePath);
-      const relative = path.relative(this.workspacePath, fullPath);
+      const relative = lookupRelative;
       if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return false;
-      const safe = resolveRealPathInsideWorkspace(this.workspacePath, fullPath);
+      const safe = this.resolveReadableSourcePath(filePath, sourceScope);
       if (!fs.statSync(safe).isFile()) return false;
       const segments = relative.split(path.sep);
       let current = '';
@@ -2106,7 +2130,10 @@ export class ContextServiceClient {
   public filterSearchResultsByScope<T extends SearchResult>(results: T[], scope?: PathScopeOptions): T[] {
     const normalizedScope = this.normalizePathScopeOptions(scope);
     if (!this.isLookupPolicyCurrent()) return [];
-    const allowed = results.filter(result => this.isLookupPathAllowed(result.path));
+    let sourceScope: { root: string; privacy: string };
+    try { sourceScope = this.captureSourceReadScope(); } catch { return []; }
+    const allowed = results.filter(result => this.isLookupPathAllowed(result.path, sourceScope));
+    try { this.assertSourceReadScope(sourceScope); } catch { return []; }
     return normalizedScope ? filterEntriesByPathScope(allowed, normalizedScope) : allowed;
   }
 
@@ -2202,6 +2229,7 @@ export class ContextServiceClient {
   private async getFallbackSearchFileContent(filePath: string, bypassCache: boolean, signal?: AbortSignal): Promise<string | null> {
     const workspacePath = path.resolve(this.workspacePath);
     const candidatePath = path.resolve(this.workspacePath, filePath);
+    if (isProtectedSourcePath(path.relative(workspacePath, candidatePath))) return null;
     const scope = watchedScope(this);
     const generation = this.keywordFallbackSearchCacheGeneration;
     const corpus = this.indexStatus.currentGenerationFingerprint;
@@ -2211,7 +2239,7 @@ export class ContextServiceClient {
       const cached = sharedFallbackFileContentCache.get(candidatePath);
       if (cached && cached.workspacePath === workspacePath && cached.corpus === corpus) {
         try {
-          const safeFullPath = resolveRealPathInsideWorkspace(this.workspacePath, candidatePath);
+          const safeFullPath = this.resolveReadableSourcePath(filePath);
           const stats = fs.statSync(safeFullPath);
           if (
             (Date.now() - cached.cachedAt) <= FALLBACK_DISCOVER_FILES_CACHE_TTL_MS
@@ -2235,8 +2263,7 @@ export class ContextServiceClient {
     if (cacheable && !signal?.aborted
         && generation === this.keywordFallbackSearchCacheGeneration && scope === watchedScope(this)) {
       try {
-        const fullPath = this.validateFilePath(filePath);
-        const safeFullPath = resolveRealPathInsideWorkspace(this.workspacePath, fullPath);
+        const safeFullPath = this.resolveReadableSourcePath(filePath);
         const stats = fs.statSync(safeFullPath);
         if (stats.size <= MAX_FILE_SIZE) {
           if (sharedFallbackFileContentCache.size >= MAX_SHARED_FALLBACK_FILE_CONTENT_ENTRIES) {
@@ -2363,6 +2390,11 @@ export class ContextServiceClient {
    */
   getWorkspacePath(): string {
     return this.workspacePath;
+  }
+
+  /** Repository-wide operations are not authorized by a narrower negotiated root. */
+  canAccessWorkspaceGit(): boolean {
+    return !this.rootsManager?.isEnforcementActive() || this.rootsManager.isAbsolutePathAllowed(this.workspacePath);
   }
 
   setRootsManager(rootsManager: RootsManager | null): void {
@@ -2513,7 +2545,9 @@ export class ContextServiceClient {
 
     let indexedState: IndexStateFile;
     let eligibleFiles: string[];
+    let sourceScope: { root: string; privacy: string };
     try {
+      sourceScope = this.captureSourceReadScope();
       const loaded = store.loadWithMetadata({ forUpdate: true });
       if ((!loaded.revision && this.indexStatus.lastIndexed) || loaded.metadata.unsupported_schema_version !== undefined) {
         return markIncomplete();
@@ -2527,13 +2561,14 @@ export class ContextServiceClient {
     const indexedFiles = indexedState.files;
     const currentFiles: Record<string, { hash: string }> = {};
     for (const relativePath of eligibleFiles) {
-      const result = this.readFileContents(relativePath, indexedFiles[relativePath]?.hash);
+      const result = this.readFileContents(relativePath, indexedFiles[relativePath]?.hash, sourceScope);
       if (result.outcome === 'read_error') return markIncomplete();
       if (result.content !== null) {
         currentFiles[relativePath] = { hash: this.hashContent(result.content) };
       }
     }
 
+    try { this.assertSourceReadScope(sourceScope); } catch { return markIncomplete(); }
     if (localPatterns) {
       try {
         this.checkLocalIgnorePatterns(localPatterns);
@@ -2755,7 +2790,7 @@ export class ContextServiceClient {
   ): boolean {
     // Normalize path separators
     const normalizedPath = relativePath.replace(/\\/g, '/');
-    if (isMemorySuggestionPath(normalizedPath) || isPrivatePlanStorePath(normalizedPath)) {
+    if (isProtectedSourcePath(normalizedPath) || isMemorySuggestionPath(normalizedPath) || isPrivatePlanStorePath(normalizedPath)) {
       return true;
     }
     const fileName = path.basename(normalizedPath);
@@ -3010,7 +3045,7 @@ export class ContextServiceClient {
    * Check if a file should be indexed based on extension or name
    */
   private shouldIndexFile(filePath: string): boolean {
-    if (isApprovedMemoryStatePath(filePath)) return false;
+    if (isProtectedSourcePath(filePath) || isApprovedMemoryStatePath(filePath)) return false;
     const fileName = path.basename(filePath);
 
     // Check if file matches by exact name first (Makefile, Dockerfile, etc.)
@@ -3184,9 +3219,9 @@ export class ContextServiceClient {
   }
 
   /** Synchronous status must hash the same representation as the index writer. */
-  private readFileContents(relativePath: string, indexedHash?: string): FileReadResult {
+  private readFileContents(relativePath: string, indexedHash?: string, sourceScope?: { root: string; privacy: string }): FileReadResult {
     try {
-      const fullPath = path.join(this.workspacePath, relativePath);
+      const fullPath = this.resolveReadableSourcePath(relativePath, sourceScope, true);
       const stats = fs.statSync(fullPath);
       if (!stats.isFile()) return { content: null, outcome: 'read_error', skipReason: 'read_error' };
       if (stats.size <= MAX_FILE_SIZE) {
@@ -3214,11 +3249,11 @@ export class ContextServiceClient {
   }
 
   private async readFileContentsAsync(
-    relativePath: string, signal?: AbortSignal
+    relativePath: string, signal?: AbortSignal, sourceScope?: { root: string; privacy: string }
   ): Promise<FileReadResult> {
     try {
       throwIfAborted(signal);
-      const fullPath = path.join(this.workspacePath, relativePath);
+      const fullPath = this.resolveReadableSourcePath(relativePath, sourceScope, true);
       const stats = await fs.promises.stat(fullPath);
       throwIfAborted(signal);
       if (!stats.isFile()) throw new Error(`Indexable path is not a regular file: ${relativePath}`);
@@ -3373,7 +3408,13 @@ export class ContextServiceClient {
   }
 
   async getGraphNavigationSnapshot(): Promise<ServiceClientGraphNavigationSnapshot> {
-    return this.graphAccess.getNavigationSnapshot();
+    const state = await this.graphAccess.getNavigationSnapshot();
+    // Previously persisted graph data must not supply symbol names or neighbors
+    // from a path which the current launch profile no longer permits.
+    if (state.payload?.files.some(file => isProtectedSourcePath(file.path))) {
+      return { payload: null, snapshot: null, fallbackReason: 'graph_unavailable' };
+    }
+    return state;
   }
 
   private buildSymbolNavigationDiagnostics(
@@ -3920,7 +3961,7 @@ export class ContextServiceClient {
         this.indexStatus.status !== 'idle' || this.indexStatus.freshnessCheckIncomplete || this.indexStatus.isStale) {
       return null;
     }
-    return JSON.stringify([this.retrievalProviderId, current, this.semanticSearchCacheGeneration,
+    return JSON.stringify([protectedPathFingerprint(), this.retrievalProviderId, current, this.semanticSearchCacheGeneration,
       this.commitCacheEnabled ? this.currentCommitHash : null, this.handlerMemoRevision]);
   }
 
@@ -3931,7 +3972,7 @@ export class ContextServiceClient {
     if (!this.freshnessQuestions || !parseFreshnessQuestion(query)) return;
     const { currentGenerationFingerprint: current, indexedGenerationFingerprint: indexed } = this.indexStatus;
     return current && current === indexed && !this.indexStatus.isStale && this.indexStatus.status === 'idle'
-      ? `${current}:${this.keywordFallbackSearchCacheGeneration}` : null;
+      ? `${current}:${this.keywordFallbackSearchCacheGeneration}:${protectedPathFingerprint()}` : null;
   }
 
   // The index marker rotates on publication, not on edits. Only reuse disk
@@ -3944,7 +3985,10 @@ export class ContextServiceClient {
     if (checked && (!current || current !== indexed || this.indexStatus.status !== 'idle')) return null;
     const marker = this.getIndexFingerprint();
     if (marker === 'no-state' || marker === 'unknown') return null;
-    const key = checked ? `${marker}:corpus=${current}` : marker;
+    let key = (checked ? `${marker}:corpus=${current}` : marker) + ':privacy=' + protectedPathFingerprint();
+    // Both parsers can accept the same question. Their selection also depends
+    // on the requested limit, so namespace the evidence mode independently.
+    if (this.questionEvidence && query && parseQuestionEvidence(query)) key += ':question-evidence-v2';
     if (this.freshnessQuestions && query && parseFreshnessQuestion(query)) {
       return key + (this.isOfflineMode() ? ':freshness-questions-v1' : ':freshness-questions-online-v1');
     }
@@ -4151,6 +4195,7 @@ export class ContextServiceClient {
       topK,
       scopeFragment: this.getPathScopeCacheFragment(scope),
       maxOutputLength: maxOutputLength ?? 'default',
+      exactPathHints: exactPathHintRescueEnabled(),
       commitPrefix: (this.commitCacheEnabled && this.currentCommitHash)
         ? this.currentCommitHash.substring(0, 12)
         : undefined,
@@ -4158,7 +4203,7 @@ export class ContextServiceClient {
   }
 
   private getKeywordFallbackSearchCacheKey(query: string, topK: number, scope?: PathScopeOptions): string {
-    const baseKey = `keyword:${query}:${topK}:${this.getPathScopeCacheFragment(scope)}`;
+    const baseKey = `keyword:${query}:${topK}:${this.getPathScopeCacheFragment(scope)}:exactPathHints=${exactPathHintRescueEnabled()}`;
     if (this.commitCacheEnabled && this.currentCommitHash) {
       return reactiveCommitNamespace(this.currentCommitHash) + baseKey;
     }
@@ -4325,10 +4370,12 @@ export class ContextServiceClient {
     const startTime = Date.now();
     const rootManager = this.rootsManager;
     const allowedRoots = rootManager?.getAllowedRoots();
+    const sourceScope = this.captureSourceReadScope();
     const checkCancelled = () => {
       throwIfAborted(options?.signal);
+      if (sourceScope.privacy !== protectedPathFingerprint()) throw new Error('Protected paths changed during indexing. Previous index preserved.');
       if (rootManager !== this.rootsManager || allowedRoots !== rootManager?.getAllowedRoots() ||
-          rootManager?.isRefreshPending?.()) throw new Error('Workspace roots refresh is pending or changed; previous index preserved.');
+          rootManager?.isRefreshPending?.()) throw new Error(ROOTS_INTERRUPTED_INDEX);
       if (options?.isCancelled?.()) {
         const error = new Error('Workspace indexing was cancelled.');
         error.name = 'AbortError';
@@ -4371,8 +4418,7 @@ export class ContextServiceClient {
     for (const discoveredPath of filePaths) {
       const relativePath = indexPathKey(discoveredPath);
       checkCancelled();
-      if (rules) resolveRealPathInsideWorkspace(this.workspacePath, this.validateFilePath(relativePath));
-      const readResult = await this.readFileContentsAsync(relativePath, options?.signal);
+      const readResult = await this.readFileContentsAsync(relativePath, options?.signal, sourceScope);
       checkCancelled();
       if (readResult.content === null) {
         if (readResult.outcome === 'read_error') {
@@ -4408,6 +4454,7 @@ export class ContextServiceClient {
     }
 
     checkCancelled();
+    this.assertSourceReadScope(sourceScope);
     if (policy && (scope !== watchedScope(this) || policy.readRules().ruleFingerprint !== rules?.ruleFingerprint)) {
       throw new Error('Watcher scope or rule files changed during discovery');
     }
@@ -4425,10 +4472,11 @@ export class ContextServiceClient {
           this.checkLocalIgnorePatterns(localPatterns);
         }
         checkCancelled();
+        this.assertSourceReadScope(sourceScope);
       } });
     } else {
       // Without a JSON state store, the marker is the primary artifact.
-      this.writeLocalNativeStateMarker(indexedAtIso, checkCancelled, filePaths.length - skipped);
+      this.writeLocalNativeStateMarker(indexedAtIso, () => { checkCancelled(); this.assertSourceReadScope(sourceScope); }, filePaths.length - skipped);
     }
     // No await between the last validation, atomic state replace and the
     // in-process revision swap. Search continues on the prior rules until here.
@@ -4472,6 +4520,7 @@ export class ContextServiceClient {
     const rootManager = this.rootsManager;
     const allowedRoots = rootManager?.getAllowedRoots();
     if (rootManager?.isRefreshPending?.()) throw new Error('Workspace roots refresh is pending; previous index preserved.');
+    const sourceScope = this.captureSourceReadScope();
     const policy = watchedPolicy(this);
     const rules = policy?.rules;
     const scope = watchedScope(this);
@@ -4582,9 +4631,8 @@ export class ContextServiceClient {
     let identicalTextFiles = 0;
 
     for (const relativePath of normalizedPaths) {
-      if (rules) resolveRealPathInsideWorkspace(this.workspacePath, this.validateFilePath(relativePath));
       if (shouldCheckNoop) observedIdentities.set(relativePath, sourceIdentity(relativePath));
-      const readResult = await this.readFileContentsAsync(relativePath);
+      const readResult = await this.readFileContentsAsync(relativePath, undefined, sourceScope);
       if (shouldCheckNoop && observedIdentities.get(relativePath) !== sourceIdentity(relativePath)) {
         throw new Error('Source identity changed during the incremental check. Retry indexing.');
       }
@@ -4619,6 +4667,7 @@ export class ContextServiceClient {
     }
 
     const checkScope = () => {
+      this.assertSourceReadScope(sourceScope);
       if (scope !== watchedScope(this) || rootManager !== this.rootsManager ||
           allowedRoots !== rootManager?.getAllowedRoots() || rootManager?.isRefreshPending?.()) {
         throw new Error('Workspace roots or watcher scope changed during update');
@@ -4744,6 +4793,8 @@ export class ContextServiceClient {
 
   startAutoIndexOnStartupIfNeeded(options?: {
     enabled?: boolean;
+    /** Re-arm only a stdio startup job interrupted by an actual change of scope. */
+    onRootsInterrupted?: () => void;
     log?: (message: string) => void;
   }): StartupAutoIndexResult {
     const enabled = options?.enabled ?? true;
@@ -4757,8 +4808,12 @@ export class ContextServiceClient {
       };
     }
 
-    const decision = evaluateStartupAutoIndex(this.getIndexStatus());
-    if (!decision.shouldAutoIndex) {
+    const status = this.getIndexStatus();
+    const decision = evaluateStartupAutoIndex(status);
+    const canRetryRoots = options?.onRootsInterrupted && this.rootsManager &&
+      !this.rootsManager.isRefreshPending() && this.rootsManager.getIndexingRoots().length > 0 &&
+      status.status === 'error' && status.lastError === ROOTS_INTERRUPTED_INDEX;
+    if (!decision.shouldAutoIndex && !canRetryRoots) {
       return {
         started: false,
         reason: decision.freshness.code,
@@ -4774,11 +4829,14 @@ export class ContextServiceClient {
       };
     }
 
+    const startScope = this.rootsManager?.getAllowedRoots();
     this.startupAutoIndexScheduled = true;
     this.updateIndexStatus({ status: 'indexing', lastError: undefined });
     setImmediate(() => {
       this.startupAutoIndexScheduled = false;
-      void this.runBackgroundIndexingCore().catch((error) => {
+      void this.runBackgroundIndexingCore(() => {
+        if (this.rootsManager?.getAllowedRoots() !== startScope) options?.onRootsInterrupted?.();
+      }).catch((error) => {
         const message = error instanceof Error ? error.message : String(error);
         log(`[startup] Background indexing failed: ${message}`);
       });
@@ -4791,7 +4849,7 @@ export class ContextServiceClient {
     };
   }
 
-  private async runBackgroundIndexingCore(): Promise<void> {
+  private async runBackgroundIndexingCore(onRootsInterrupted?: () => void): Promise<void> {
     if (this.isOfflineMode()) {
       const message = 'Background indexing is disabled while CONTEXT_ENGINE_OFFLINE_ONLY is enabled.';
       console.error(message);
@@ -4800,7 +4858,8 @@ export class ContextServiceClient {
     }
 
     if (this.isLocalNativeRetrievalProvider()) {
-      await this.indexWorkspace();
+      const result = await this.indexWorkspace();
+      if (indexInterruptedByRoots(result)) onRootsInterrupted?.();
       return;
     }
 
@@ -4996,10 +5055,15 @@ export class ContextServiceClient {
    */
   async indexFiles(filePaths: string[]): Promise<IndexResult> {
     const write = async () => {
-      const codePaths = filePaths.filter(file => !isApprovedMemoryStatePath(
-        path.relative(this.workspacePath, path.resolve(this.workspacePath, file))));
+      const codePaths = filePaths.filter(file => {
+        const relative = path.relative(this.workspacePath, path.resolve(this.workspacePath, file));
+        return !isProtectedSourcePath(relative) && !isApprovedMemoryStatePath(relative);
+      });
       const omitted = filePaths.length - codePaths.length;
-      if (!codePaths.length && omitted) return { indexed: 0, skipped: omitted, errors: [], duration: 0 };
+      if (!codePaths.length && omitted) {
+        const excluded = filePaths.some(f => isProtectedSourcePath(path.relative(this.workspacePath, path.resolve(this.workspacePath, f))));
+        return { indexed: 0, skipped: omitted, errors: excluded ? ['No indexable file changes provided'] : [], duration: 0 };
+      }
       const result = await this.retrievalProvider.indexFiles(this.filterPathsByClientRoots(codePaths));
       return omitted ? { ...result, skipped: result.skipped + omitted } : result;
     };
@@ -5059,7 +5123,7 @@ export class ContextServiceClient {
     const deletedPaths: string[] = [];
     const upsertPaths: string[] = [];
     for (const [filePath, changeType] of latestByPath.entries()) {
-      if (changeType === 'unlink') {
+      if (changeType === 'unlink' || isProtectedSourcePath(filePath)) {
         deletedPaths.push(filePath);
       } else {
         upsertPaths.push(filePath);
@@ -6739,6 +6803,70 @@ export class ContextServiceClient {
   }
 
   /**
+   * A bounded exact-name rescue only for an otherwise empty fast/native lookup.
+   * The graph is a path hint, not a source or a proof of correct/unique ranking.
+   */
+  private async rescueExactPathHints(name: string, topK: number, signal?: AbortSignal): Promise<SearchResult[]> {
+    const current = this.indexStatus.currentGenerationFingerprint;
+    const verified = () => this.lookupPolicyVerified === true && this.canUseSavedRetrievalIndexes() &&
+      !this.indexStatus.isStale && Boolean(current) &&
+      current === this.indexStatus.currentGenerationFingerprint && current === this.indexStatus.indexedGenerationFingerprint;
+    if (!exactPathHintRescueEnabled() || !Number.isInteger(topK) || topK < 1 || topK > 50 || !/^[A-Za-z_$][A-Za-z0-9_$]{2,79}$/.test(name) || !/[a-z][A-Z]|_[A-Za-z]|\d/.test(name) ||
+        !verified() || !this.isLocalNativeRetrievalProvider() || this.isLexicalSqliteSearchEnabled() ||
+        this.isChunkAwareExactSearchEnabled()) return [];
+    signal?.throwIfAborted();
+    const accessCurrent = this.captureLookupAccessScope();
+    try {
+      const hintedPaths = await readExactSymbolPathHints(this.workspacePath, name, signal);
+      if (!hintedPaths.length || !accessCurrent() || !verified()) return [];
+      const store = this.getIndexStateStore();
+      if (!store) return [];
+      const loaded = store.loadWithMetadata({ forUpdate: true });
+      const indexed = this.indexStateForActiveProvider(loaded).files;
+      if (!loaded.revision || current !== computeIndexGenerationFingerprint(indexed)) return [];
+      const { rules, allowed } = this.symbolReadScope();
+      const hits: SearchResult[] = [];
+      const escaped = name.replace(/\$/g, '\\$');
+      const exact = new RegExp('(?<![\\p{L}\\p{N}\\p{M}_$])' + escaped + '(?![\\p{L}\\p{N}\\p{M}_$])', 'u');
+      for (const file of hintedPaths) {
+        signal?.throwIfAborted();
+        if (!accessCurrent() || !verified()) return [];
+        try {
+          if (!Object.hasOwn(indexed, file) || !this.isLookupPathAllowed(file) ||
+              file.replace(/\\/g, '/').toLowerCase().startsWith('artifacts/') ||
+              !allowed(file) || !(await checkPathEligibility(this.workspacePath, file, rules)).eligible) continue;
+          const content = await this.getFile(file);
+          if (this.hashContent(content) !== indexed[file].hash || scanContentForSecrets(content).contentHasSecrets) continue;
+          const match = exact.exec(content);
+          if (!match) continue;
+          const start = Math.max(0, match.index - 200);
+          const end = Math.min(content.length, match.index + name.length + 400);
+          // Preserve the matched name and its actual source bounds. Avoid split surrogate pairs.
+          const lo = /[\uDC00-\uDFFF]/.test(content[start]) ? start + 1 : start;
+          const hi = /[\uD800-\uDBFF]/.test(content[end - 1]) ? end - 1 : end;
+          const snippet = content.slice(lo, hi);
+          const startLine = content.slice(0, lo).split('\n').length;
+          hits.push({
+            path: file.replace(/\\/g, '/'), content: snippet,
+            lines: startLine + '-' + (startLine + snippet.split('\n').length - 1),
+            relevanceScore: 0.8, matchType: 'keyword', retrievedAt: new Date().toISOString(),
+          });
+          if (hits.length >= topK) break;
+        } catch {
+          // An inaccessible/unverifiable candidate is not evidence.
+        }
+      }
+      signal?.throwIfAborted();
+      return accessCurrent() && verified() && store === this.getIndexStateStore() && store.revision() === loaded.revision
+        ? this.filterSearchResultsByScope(hits) : [];
+    } catch {
+      signal?.throwIfAborted();
+      return [];
+    }
+  }
+
+
+  /**
    * Fallback retrieval path when semantic formatting changes and no structured snippets can be parsed.
    * This performs a bounded keyword scan across indexable files to preserve tool usability.
    */
@@ -6990,6 +7118,8 @@ export class ContextServiceClient {
       && this.indexStatus.currentGenerationFingerprint === this.indexStatus.indexedGenerationFingerprint
       ? parseFreshnessQuestion(rawQuery) ?? (this.questionPassages ? parseQuestion(rawQuery, this.questionActions) : undefined)
       : undefined;
+    const evidence = this.questionEvidence && !normalizedScope && !options?.liveSymbolFiles && !question
+      ? parseQuestionEvidence(rawQuery) : undefined;
     const computeKeywordFallbackSearch = async (): Promise<SearchResult[]> => {
       const allFiles = options?.liveSymbolFiles?.filter(file => this.isLookupPathAllowed(file)) ?? await this.getCachedFallbackFiles({ ...options, bypassCache });
       const scopedFiles = this.filterPathsByScope(allFiles, normalizedScope);
@@ -7029,6 +7159,8 @@ export class ContextServiceClient {
             if (question) return { filePath, score: questionPathScore(question, normalizedPath) };
             const lowerPath = filePath.toLowerCase();
             let score = 0;
+            const named = evidence ? hasQuestionBasename(evidence, filePath) : false;
+            if (named) score += 12;
             if (lowerPath.includes(normalizedQuery)) score += 8;
             for (const token of queryTokens) {
               if (lowerPath.includes(token)) score += 2;
@@ -7049,9 +7181,9 @@ export class ContextServiceClient {
                 score -= 3;
               }
             }
-            return { filePath, score };
+            return { filePath, score, named };
           })
-          .filter((candidate): candidate is { filePath: string; score: number } => candidate !== null)
+          .filter(candidate => candidate !== null)
           .sort((a, b) => b.score - a.score || a.filePath.localeCompare(b.filePath));
 
         const scanLimit = Math.min(
@@ -7067,7 +7199,7 @@ export class ContextServiceClient {
         const scoredResults: Array<SearchResult & { __score: number }> = [];
 
         const scoreCandidate = async (
-          candidate: { filePath: string; score: number }
+          candidate: { filePath: string; score: number; named?: boolean }
         ): Promise<(SearchResult & { __score: number }) | null> => {
           try {
             const content = await this.getFallbackSearchFileContent(candidate.filePath, bypassCache, options?.signal);
@@ -7087,6 +7219,9 @@ export class ContextServiceClient {
                 }
               }
             }
+            const anchor = evidence ? questionEvidenceOffset(evidence, candidate.filePath, content) : -1;
+            if (anchor >= 0) matchIndex = anchor;
+            else if (matchIndex < 0 && candidate.named) matchIndex = content.search(/\S/);
             if (matchIndex === -1) return null;
 
             const snippetStart = Math.max(0, matchIndex - 200);
@@ -7096,7 +7231,7 @@ export class ContextServiceClient {
             if (!snippet) return null;
 
             const normalizedPath = candidate.filePath.replace(/\\/g, '/').toLowerCase();
-            let finalScore = candidate.score;
+            let finalScore = candidate.score + (anchor >= 0 || candidate.named ? 12 : 0);
             const hasFactoryIntent = queryTokens.includes('factory');
             const hasProviderIntent = queryTokens.includes('provider');
             const hasTestIntent = queryTokens.includes('test') || queryTokens.includes('tests');
@@ -7196,7 +7331,10 @@ export class ContextServiceClient {
       });
 
       if (rankedResults.length === 0) {
-        return [];
+        return !normalizedScope && !liveOnly && !options?.liveSymbolFiles &&
+          !includeArtifacts && !includeDocs && !includeJson &&
+          scopedFiles.length > Math.max(topK * 30, 120)
+          ? this.rescueExactPathHints(cleanedQuery, topK, options?.signal) : [];
       }
 
       const maxScore = Math.max(...rankedResults.map((item) => item.__score));
@@ -7292,23 +7430,47 @@ export class ContextServiceClient {
   /**
    * Get file contents with security checks
    */
-  async getFile(filePath: string): Promise<string> {
+  // Native realpath avoids Node's JavaScript walk of every path component
+  // (particularly expensive on Windows). Capture the root once per operation,
+  // but resolve every actual file and revalidate the root before publication.
+  private captureSourceReadScope(): { root: string; privacy: string } {
+    return { root: fs.realpathSync.native(this.workspacePath), privacy: protectedPathFingerprint() };
+  }
+
+  private assertSourceReadScope(scope: { root: string; privacy: string }): void {
+    if (scope.privacy !== protectedPathFingerprint() || path.relative(scope.root, fs.realpathSync.native(this.workspacePath))) {
+      throw new Error('Workspace identity or protected paths changed during source reads.');
+    }
+  }
+
+  private resolveReadableSourcePath(filePath: string, scope?: { root: string; privacy: string }, regularPath = false): string {
     const fullPath = this.validateFilePath(filePath);
-    if (isPrivatePlanStorePath(path.relative(this.workspacePath, fullPath))) {
-      throw new Error('Private plan storage is not source code. Use the plan tools.');
+    const check = (relative: string) => {
+      if (isPrivatePlanStorePath(relative)) throw new Error('Private plan storage is not source code. Use the plan tools.');
+      if (isProtectedSourcePath(relative)) throw new Error('Path is protected by workspace read policy.');
+    };
+    const relative = path.relative(this.workspacePath, fullPath);
+    check(relative);
+    const root = scope?.root ?? fs.realpathSync.native(this.workspacePath);
+    if (scope && scope.privacy !== protectedPathFingerprint()) throw new Error('Protected paths changed during source reads.');
+    let real: string;
+    try { real = fs.realpathSync.native(fullPath); } catch (error) {
+      if (['ENOENT','ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) throw new Error(`File not found: ${filePath}`);
+      throw error;
     }
+    assertPathInsideWorkspace(root, real);
+    check(path.relative(root, real));
+    // Source discovery never indexes links. A path replaced by a symlink or
+    // junction between the directory walk and read must not become eligible.
+    if (regularPath && path.relative(path.resolve(root, relative), real)) throw new Error('Indexable path is not a regular workspace path.');
+    return real;
+  }
 
-    if (!fs.existsSync(fullPath)) {
-      throw new Error(`File not found: ${filePath}`);
-    }
-
-    const safeFullPath = resolveRealPathInsideWorkspace(this.workspacePath, fullPath);
-    if (isPrivatePlanStorePath(path.relative(fs.realpathSync(this.workspacePath), safeFullPath))) {
-      throw new Error('Private plan storage is not source code. Use the plan tools.');
-    }
-
+  async getFile(filePath: string): Promise<string> {
+    const safeFullPath = this.resolveReadableSourcePath(filePath);
     // Check file size
     const stats = fs.statSync(safeFullPath);
+    if (!stats.isFile()) throw new Error('Requested path is not a regular file.');
     if (stats.size > MAX_FILE_SIZE) {
       throw new Error(`File too large: ${filePath} (${(stats.size / 1024 / 1024).toFixed(2)}MB > ${MAX_FILE_SIZE / 1024 / 1024}MB limit)`);
     }
@@ -7324,7 +7486,7 @@ export class ContextServiceClient {
    * Estimate token count for a string (conservative estimate)
    */
   private estimateTokens(text: string): number {
-    return Math.ceil(text.length / CHARS_PER_TOKEN);
+    return estimateEvidenceTokens(text);
   }
 
   /**
@@ -7436,75 +7598,6 @@ export class ContextServiceClient {
     } catch {
       return [];
     }
-  }
-
-  /**
-   * Smart snippet extraction - get the most relevant parts of content
-   */
-  private extractSmartSnippet(content: string, maxTokens: number): string {
-    const lines = content.split('\n');
-
-    // If content fits, return as-is
-    if (this.estimateTokens(content) <= maxTokens) {
-      return content;
-    }
-
-    // Priority: function/class definitions, then imports, then other
-    const priorityLines: { line: string; index: number; priority: number }[] = [];
-
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      let priority = 0;
-
-      // High priority: function/class definitions
-      if (/^(export\s+)?(async\s+)?function\s+\w+/.test(line.trim())) priority = 10;
-      else if (/^(export\s+)?(abstract\s+)?class\s+\w+/.test(line.trim())) priority = 10;
-      else if (/^(export\s+)?interface\s+\w+/.test(line.trim())) priority = 9;
-      else if (/^(export\s+)?type\s+\w+/.test(line.trim())) priority = 8;
-      // Medium priority: exports and constants
-      else if (/^export\s+(const|let|var)\s+/.test(line.trim())) priority = 7;
-      // Lower priority: imports (useful for context)
-      else if (/^import\s+/.test(line.trim())) priority = 5;
-      // Documentation comments
-      else if (/^\s*\/\*\*/.test(line) || /^\s*\*/.test(line)) priority = 4;
-      // Regular code
-      else if (line.trim().length > 0) priority = 1;
-
-      priorityLines.push({ line, index: i, priority });
-    }
-
-    // Sort by priority (descending) then by original order
-    priorityLines.sort((a, b) => {
-      if (b.priority !== a.priority) return b.priority - a.priority;
-      return a.index - b.index;
-    });
-
-    // Build snippet within token budget
-    const selectedLines: { line: string; index: number }[] = [];
-    let tokenCount = 0;
-
-    for (const { line, index, priority } of priorityLines) {
-      const lineTokens = this.estimateTokens(line + '\n');
-      if (tokenCount + lineTokens > maxTokens) break;
-      selectedLines.push({ line, index });
-      tokenCount += lineTokens;
-    }
-
-    // Sort by original order and join
-    selectedLines.sort((a, b) => a.index - b.index);
-
-    // Add ellipsis indicators for gaps
-    let result = '';
-    let lastIndex = -1;
-    for (const { line, index } of selectedLines) {
-      if (lastIndex !== -1 && index > lastIndex + 1) {
-        result += '\n// ... (lines omitted) ...\n';
-      }
-      result += line + '\n';
-      lastIndex = index;
-    }
-
-    return result.trim();
   }
 
   /** Keep approved memory state out of both source and context-bundle caches. */
@@ -7793,6 +7886,9 @@ export class ContextServiceClient {
 
     const watchScope = watchedScope(this);
     const normalizedCacheOptions = {
+      snippetSelectionVersion: 3,
+      questionEvidenceSelection: this.questionEvidence,
+      exactPathHints: exactPathHintRescueEnabled(),
       watchScope,
       maxFiles,
       tokenBudget,
@@ -7812,7 +7908,7 @@ export class ContextServiceClient {
     const commitRevision = this.commitCacheEnabled ? this.handlerMemoRevision : undefined;
     const diskNamespace = this.commitCacheEnabled ? reactiveCommitNamespace(this.currentCommitHash) : '';
     const indexFingerprint = bypassCache ? null : this.getResultCacheFingerprint(query);
-    const connectorSignals = await this.connectorRegistry.collectSignals(this.workspacePath);
+    const connectorSignals = this.canAccessWorkspaceGit() ? await this.connectorRegistry.collectSignals(this.workspacePath) : [];
     const connectorFingerprint = indexFingerprint ? buildConnectorFingerprint(connectorSignals) : null;
     const stillCurrent = () => generation === this.semanticSearchCacheGeneration &&
       (commitRevision === undefined || commitRevision === this.handlerMemoRevision) &&
@@ -7981,6 +8077,8 @@ export class ContextServiceClient {
 
     // Calculate per-file budget upfront for parallel processing
     const perFileBudget = Math.floor(tokenBudget / maxFiles);
+    const queryTerms = evidenceQueryTerms(query);
+    const evidencePlan = this.questionEvidence && !normalizedScope ? parseQuestionEvidence(query) : undefined;
 
     // =========================================================================
     // PARALLELIZATION: Process all files concurrently using Promise.all
@@ -8002,28 +8100,22 @@ export class ContextServiceClient {
 
       for (const result of results) {
         const snippetBudget = Math.floor(perFileBudget / results.length);
-        const smartContent = this.extractSmartSnippet(result.content, snippetBudget);
-        const tokenCount = this.estimateTokens(smartContent);
+        const anchor = evidencePlan ? questionEvidenceAnchor(evidencePlan, result.path, result.content) : undefined;
+        const slices = selectEvidenceSlices(result.content, result.lines, snippetBudget, queryTerms, anchor);
         if (this.estimateTokens(result.content) > snippetBudget) {
           truncated = true;
           truncationReasons.add('token_budget');
         }
-
-        if (fileTokens + tokenCount > perFileBudget) {
-          truncated = true;
-          truncationReasons.add('token_budget');
-          break;
+        for (const slice of slices) {
+          const tokenCount = this.estimateTokens(slice.text);
+          snippets.push({
+            ...slice,
+            relevance: result.relevanceScore || 0,
+            tokenCount,
+            codeType: this.detectCodeType(slice.text),
+          });
+          fileTokens += tokenCount;
         }
-
-        snippets.push({
-          text: smartContent,
-          lines: result.lines || 'unknown',
-          relevance: result.relevanceScore || 0,
-          tokenCount,
-          codeType: this.detectCodeType(smartContent),
-        });
-
-        fileTokens += tokenCount;
       }
 
       // Skip files with no snippets

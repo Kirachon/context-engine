@@ -18,6 +18,7 @@ import { ExecutionTrackingService, StepExecutor, StepExecutionResult } from '../
 import { PlanPersistenceService } from '../mcp/services/planPersistenceService.js';
 import { CodeReviewService } from '../mcp/services/codeReviewService.js';
 import { EnhancedPlanOutput } from '../mcp/types/planning.js';
+import { captureGitGrant } from '../workspace/gitBoundary.js';
 import { getReviewDiffSource } from '../mcp/tooling/reviewDiffSource.js';
 import {
     PRMetadata,
@@ -743,7 +744,9 @@ export class ReactiveReviewService {
 
                 console.error(`[ReactiveReviewService] Step ${stepNumber} reviewing ${filesToReview.length} files: ${filesToReview.slice(0, 3).join(', ')}${filesToReview.length > 3 ? '...' : ''}`);
 
+                const assertGrant = captureGitGrant(this.contextClient);
                 const diffResult = await this.buildStepDiff(filesToReview, prMetadata);
+                assertGrant();
                 if (!diffResult.diff.trim() || diffResult.changed_files.length === 0) {
                     return {
                         success: false,
@@ -764,6 +767,7 @@ export class ReactiveReviewService {
                     },
                 });
 
+                assertGrant();
                 // Update session metrics
                 const findingsCount = this.sessionFindings.get(sessionId) || 0;
                 this.sessionFindings.set(sessionId, findingsCount + reviewResult.findings.length);
@@ -828,6 +832,7 @@ export class ReactiveReviewService {
         files: string[],
         prMetadata: PRMetadata
     ): Promise<{ diff: string; changed_files: string[]; scope_empty_reason?: string }> {
+        if (this.contextClient.canAccessWorkspaceGit?.() === false) throw new Error('Git review requires authorization for the full selected workspace.');
         const workspacePath = this.contextClient.getWorkspacePath();
         const diffResult = await getReviewDiffSource({
             workspacePath,
@@ -835,6 +840,7 @@ export class ReactiveReviewService {
             base: prMetadata.base_ref,
             include_patterns: files,
         });
+        if (this.contextClient.canAccessWorkspaceGit?.() === false) throw new Error('Workspace scope changed during Git review.');
         return {
             diff: diffResult.diff,
             changed_files: diffResult.changed_files,

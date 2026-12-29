@@ -19,6 +19,7 @@
  */
 
 import { ContextEngineMCPServer } from './mcp/server.js';
+import { indexInterruptedByRoots } from './mcp/serviceClient.js';
 import { MCP_SERVER_VERSION } from './mcp/tools/manifest.js';
 import { ContextEngineHttpServer } from './http/index.js';
 import { envBool } from './config/env.js';
@@ -116,8 +117,8 @@ Context Engine MCP Server
 Usage: context-engine-mcp [options]
 
 Options:
-  --workspace, -w <path>   Workspace directory to index (default: current directory with git-root fallback)
-  --index, -i              Index the workspace before starting server
+  --workspace, -w <path>   Workspace directory to index (default: exact current directory)
+  --index, -i              Index on startup (stdio waits for client scope)
   --watch, -W              Enable filesystem watcher for incremental indexing
   --http                   Enable HTTP server (in addition to stdio)
   --http-only              Enable HTTP server only (no stdio)
@@ -188,7 +189,6 @@ Examples:
     workspaceResolution = await resolveWorkspacePath({
       explicitWorkspace: explicitWorkspacePath,
       cwd: process.cwd(),
-      logWarning: (message) => console.error(message),
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -271,16 +271,29 @@ Examples:
 
     server = new ContextEngineMCPServer(workspacePath, 'context-engine', {
       enableWatcher,
+      deferWatcherUntilStdioScope: !httpOnly,
     });
     const serviceClient = server.getServiceClient();
 
-    const maybeStartAutoIndex = (): void => {
-      if (shouldIndex) {
-        return;
+    const runExplicitIndex = async (): Promise<void> => {
+      console.error('Indexing workspace...');
+      const result = await serviceClient.indexWorkspace();
+      if (result.errors.length === 0) {
+        console.error('Indexing complete!');
+      } else if (!httpOnly && indexInterruptedByRoots(result)) {
+        waitForStdioIndexScope();
+      } else {
+        console.error('[startup] Explicit indexing failed:', result.errors[0]);
       }
-
+    };
+    const waitForStdioIndexScope = (): void => server?.whenStdioIndexScopeReady(() => {
+      if (shouldIndex) void runExplicitIndex().catch(error => console.error('[startup] Explicit indexing failed:', error));
+      else maybeStartAutoIndex();
+    });
+    const maybeStartAutoIndex = (): void => {
       const result = serviceClient.startAutoIndexOnStartupIfNeeded({
         enabled: autoIndexOnStartup,
+        onRootsInterrupted: httpOnly ? undefined : waitForStdioIndexScope,
         log: (message) => console.error(message),
       });
 
@@ -299,13 +312,8 @@ Examples:
       }
     };
 
-    // Index workspace if requested
-    if (shouldIndex) {
-      console.error('Indexing workspace...');
-      await server.indexWorkspace();
-      console.error('Indexing complete!');
-      console.error('');
-    }
+    // HTTP-only has no stdio client to negotiate a scope.
+    if (shouldIndex && httpOnly) await runExplicitIndex();
 
     // Start HTTP server if enabled
     if (enableHttp) {
@@ -336,9 +344,9 @@ Examples:
     if (!httpOnly) {
       console.error('Starting MCP server (stdio)...');
       await server.run();
-      maybeStartAutoIndex();
+      waitForStdioIndexScope();
     } else {
-      maybeStartAutoIndex();
+      if (!shouldIndex) maybeStartAutoIndex();
       console.error('Running in HTTP-only mode. Press Ctrl+C to stop.');
     }
     await waitForShutdown;

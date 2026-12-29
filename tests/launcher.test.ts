@@ -467,7 +467,7 @@ describe('repo-aware launcher startup smoke', () => {
     }
   });
 
-  it('falls back to the nearest git root when launched from a nested subfolder', async () => {
+  it('keeps the selected nested subfolder without discovering the parent repo', async () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ctx-launcher-nested smoke-'));
     const repoRoot = path.join(tempRoot, 'repo root');
     const nested = path.join(repoRoot, 'apps', 'api');
@@ -493,12 +493,12 @@ describe('repo-aware launcher startup smoke', () => {
 
     try {
       await waitForServerReady(child, stderrRef, stdoutRef, [
-        `Workspace: ${path.resolve(repoRoot)}`,
-        'Workspace source: git-root-fallback',
+        `Workspace: ${path.resolve(nested)}`,
+        'Workspace source: cwd',
         'Running in HTTP-only mode. Press Ctrl+C to stop.',
       ]);
-      expect(stderrRef.value).toContain(`Workspace: ${path.resolve(repoRoot)}`);
-      expect(stderrRef.value).not.toContain(`Workspace: ${path.resolve(nested)}`);
+      expect(stderrRef.value).toContain(`Workspace: ${path.resolve(nested)}`);
+      expect(stderrRef.value.split(/\r?\n/)).not.toContain(`Workspace: ${path.resolve(repoRoot)}`);
     } finally {
       await stopChildProcess(child);
       removeTempTree(tempRoot);

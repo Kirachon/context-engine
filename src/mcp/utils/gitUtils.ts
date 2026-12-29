@@ -6,6 +6,8 @@
  */
 
 import { spawn } from 'child_process';
+import { protectedGitExclusions } from '../../security/protectedPaths.js';
+import { workspaceGitEnv } from '../../workspace/gitBoundary.js';
 
 // ============================================================================
 // Types
@@ -255,8 +257,13 @@ export function execGitCommand(
   workspacePath: string
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   return new Promise((resolve) => {
-    const proc = spawn('git', args, {
+    const env = workspaceGitEnv(workspacePath);
+    if (!env) return resolve({ stdout: '', stderr: 'No authorized Git repository at workspace root.', exitCode: 128 });
+    const scoped = ['status', 'diff', 'show'].includes(args[0])
+      ? [...args, ...(args.includes('--') ? [] : ['--']), ...protectedGitExclusions()] : args;
+    const proc = spawn('git', scoped, {
       cwd: workspacePath,
+      env,
       stdio: ['ignore', 'pipe', 'pipe'],
       shell: false,
     });
