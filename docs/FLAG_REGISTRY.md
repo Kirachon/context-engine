@@ -21,6 +21,8 @@ Runtime and rollout control flags used by operators.
 | `CE_RETRIEVAL_TREE_SITTER_V1` | boolean | `false` | Search owner | Enables Tree-sitter-backed parser extraction for supported code files with heuristic fallback. |
 | `CE_RETRIEVAL_QUESTION_PASSAGES_V1` | boolean | `false` | Search owner | Offline local natural-language passage trial; see [eligibility and limits](question-passages.md). |
 | `CE_RETRIEVAL_QUESTION_ACTIONS_V1` | boolean | `false` | Search owner | Additional experimental verb families. Requires the eligible question-passages trial; uses a separate result cache. |
+| `CE_RETRIEVAL_QUESTION_EVIDENCE_V1` | boolean | `true` (eligible fallback only) | Search owner | Bounded source-backed basename and quantity hints; see [operator limits](local-question-evidence.md). |
+| `CE_EXACT_PATH_HINT_RESCUE` | boolean | `true` (eligible empty exact fallback only) | Search owner | Bounded persisted graph path hints verified against current live source. Set false to disable; not the experimental graph rescue. |
 | `CE_RETRIEVAL_CHUNK_SEARCH_V1` | boolean | `false` | Search owner | Enables the chunk-aware exact search foundation for the next retrieval phase. |
 | `CE_RETRIEVAL_SQLITE_FTS5_V1` | boolean | `false` | Search owner | Enables the SQLite FTS5 lexical backend for keyword fallback when available. |
 | `CE_RETRIEVAL_LANCEDB_V1` | boolean | `false` | Search owner | Enables the LanceDB-backed vector backend for the MVP vector path when dense retrieval is requested. |
