@@ -151,4 +151,147 @@ describe('review_memory_suggestions tool', () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  function seed(store: MemorySuggestionStore, draftId: string, sessionId = 'session-undo') {
+    return store.saveDraft(createDraftSuggestionRecord({
+      draft_id: draftId, session_id: sessionId, source_type: 'explicit_user_directives',
+      source_ref: 'fictional/test', category: 'decisions',
+      title: `Fictional ${draftId}`, content: `Always use fictional trays for ${draftId}.`,
+      score_breakdown: { repetition: 1, directive_strength: 1, source_reliability: 1, traceability: 1, stability_penalty: 0 },
+      confidence: 0.95,
+    }));
+  }
+  function review(store: MemorySuggestionStore, id: string, stamp: string) {
+    seed(store, id);
+    const a = store.compareAndSetDraftState({ sessionId: 'session-undo', draftId: id, expectedVersion: 0, nextState: 'batched' });
+    return store.compareAndSetDraftState({ sessionId: 'session-undo', draftId: id, expectedVersion: a.store_version!, nextState: 'reviewed', reviewedAt: stamp });
+  }
+
+  it('undoes only the latest intact pre-promotion batch and repeats without touching older reviews or approved notes', async () => {
+    FEATURE_FLAGS.memory_suggestions_v1 = true;
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ce-undo-latest-'));
+    try {
+      const store = new MemorySuggestionStore(tmp), client = createMockServiceClient(tmp);
+      const a = review(store, 'old', '2026-01-01T00:00:00.000Z');
+      review(store, 'new1', '2026-01-02T00:00:00.000Z');
+      review(store, 'new2', '2026-01-02T00:00:00.000Z');
+      await handleAddMemory({ category: 'decisions', content: 'Fictional approved note remains unchanged.' }, client);
+      const note = path.join(tmp,'.memories','decisions.md'), bytes = fs.readFileSync(note);
+      const action = { action:'undo_last_batch' as const, session_id:'session-undo' };
+      const result = JSON.parse(await handleReviewMemorySuggestions(action,client));
+      expect(result).toMatchObject({ success:true, updated_drafts:[{ state:'batched' },{ state:'batched' }] });
+      for(const id of ['new1','new2']) {
+        expect(store.getDraft('session-undo',id)).toMatchObject({ state:'batched', undone_reviewed_at:'2026-01-02T00:00:00.000Z', store_version:3 });
+        expect(store.getDraft('session-undo',id)?.reviewed_at).toBeUndefined();
+      }
+      const before = store.listDrafts('session-undo');
+      expect(JSON.parse(await handleReviewMemorySuggestions(action,client))).toMatchObject({ success:true,no_op_drafts:[] });
+      expect(store.listDrafts('session-undo')).toEqual(before);
+      expect(store.getDraft('session-undo','old')).toEqual(a);
+      expect(fs.readFileSync(note)).toEqual(bytes);
+    } finally { fs.rmSync(tmp,{recursive:true,force:true}); }
+  });
+
+  it('rolls a genuinely failed pre-promotion write back once, then permits one later explicitly authorized promotion', async()=>{
+    FEATURE_FLAGS.memory_suggestions_v1 = true;
+    const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'ce-undo-write-failure-'));
+    try {
+      const store=new MemorySuggestionStore(tmp),client=createMockServiceClient(tmp);
+      seed(store,'draft');
+      await handleAddMemory({category:'decisions',content:'Existing fictional note remains.'},client);
+      const note=path.join(tmp,'.memories','decisions.md'), before=fs.readFileSync(note);
+      const write=jest.spyOn(client,'appendApprovedMemoryFile').mockImplementationOnce(()=>{throw new Error('fictional disk denied before append');});
+      const approve={action:'approve' as const,session_id:'session-undo',draft_id:'draft'};
+      expect(JSON.parse(await handleReviewMemorySuggestions(approve,client))).toMatchObject({success:false,error:'fictional disk denied before append'});
+      expect(store.getDraft('session-undo','draft')).toMatchObject({state:'reviewed',store_version:2});
+      expect(store.getDraft('session-undo','draft')?.promotion_attempt).toBeUndefined();
+      expect(fs.readFileSync(note)).toEqual(before);
+      const undo={action:'undo_last_batch' as const,session_id:'session-undo'};
+      expect(JSON.parse(await handleReviewMemorySuggestions(undo,client))).toMatchObject({success:true,updated_drafts:[{state:'batched'}]});
+      expect(fs.readFileSync(note)).toEqual(before);
+      expect(JSON.parse(await handleReviewMemorySuggestions(approve,client))).toMatchObject({success:true,updated_drafts:[{state:'promoted'}]});
+      const after=fs.readFileSync(note);
+      expect(after.toString().split('Always use fictional trays for draft.')).toHaveLength(2);
+      expect(JSON.parse(await handleReviewMemorySuggestions(approve,client))).toMatchObject({success:true,no_op_drafts:['draft']});
+      expect(JSON.parse(await handleReviewMemorySuggestions(undo,client))).toMatchObject({success:true,no_op_drafts:[]});
+      expect(fs.readFileSync(note)).toEqual(after);
+      expect(write).toHaveBeenCalledTimes(2);
+    } finally {fs.rmSync(tmp,{recursive:true,force:true});}
+  });
+
+  it('does not undo, edit, or replay an uncertain promotion after the durable note was appended but the receipt could not finish',async()=>{
+    FEATURE_FLAGS.memory_suggestions_v1 = true;
+    const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'ce-undo-uncertain-'));
+    try {
+      const store=new MemorySuggestionStore(tmp),client=createMockServiceClient(tmp);
+      seed(store,'draft');
+      const append=client.appendApprovedMemoryFile.bind(client);
+      jest.spyOn(client,'appendApprovedMemoryFile').mockImplementationOnce((...args)=>{
+        append(...args);
+        throw new Error('fictional interruption after append');
+      });
+      const approve={action:'approve' as const,session_id:'session-undo',draft_id:'draft'};
+      expect(JSON.parse(await handleReviewMemorySuggestions(approve,client))).toMatchObject({success:false});
+      expect(store.getDraft('session-undo','draft')).toMatchObject({state:'reviewed',promotion_attempt:expect.any(String)});
+      const note=path.join(tmp,'.memories','decisions.md'), original=fs.readFileSync(note);
+      const receipt=store.getDraft('session-undo','draft');
+      for(const action of [
+        {action:'undo_last_batch' as const,session_id:'session-undo'},
+        approve,
+        {action:'edit' as const,session_id:'session-undo',draft_id:'draft',content:'New fictional note'},
+        {action:'dismiss' as const,session_id:'session-undo',draft_id:'draft'},
+      ]) {
+        expect(JSON.parse(await handleReviewMemorySuggestions(action,client))).toMatchObject({success:false});
+        expect(store.getDraft('session-undo','draft')).toEqual(receipt);
+        expect(fs.readFileSync(note)).toEqual(original);
+      }
+    } finally {fs.rmSync(tmp,{recursive:true,force:true});}
+  });
+
+  it('refuses undo of a partially promoted approval batch without changing any draft or note', async()=>{
+    FEATURE_FLAGS.memory_suggestions_v1=true;
+    const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'ce-undo-partial-batch-'));
+    try {
+      const store=new MemorySuggestionStore(tmp),client=createMockServiceClient(tmp);
+      seed(store,'first');seed(store,'second');
+      const append=client.appendApprovedMemoryFile.bind(client);
+      jest.spyOn(client,'appendApprovedMemoryFile').mockImplementationOnce(append)
+        .mockImplementationOnce(()=>{throw new Error('fictional second note blocked');});
+      expect(JSON.parse(await handleReviewMemorySuggestions({action:'approve',session_id:'session-undo'},client))).toMatchObject({success:false});
+      const drafts=store.listDrafts('session-undo');
+      expect(drafts.map(draft=>draft.state).sort()).toEqual(['promoted','reviewed']);
+      expect(new Set(drafts.map(draft=>draft.reviewed_at)).size).toBe(1);
+      const note=path.join(tmp,'.memories','decisions.md'),before=fs.readFileSync(note);
+      expect(JSON.parse(await handleReviewMemorySuggestions({action:'undo_last_batch',session_id:'session-undo'},client))).toMatchObject({success:false,error:expect.stringMatching(/durable or uncertain promotion/)});
+      expect(store.listDrafts('session-undo')).toEqual(drafts);
+      expect(fs.readFileSync(note)).toEqual(before);
+    } finally {fs.rmSync(tmp,{recursive:true,force:true});}
+  });
+
+  it('resumes only the same partially undone batch if one draft receipt fails to publish',async()=>{
+    FEATURE_FLAGS.memory_suggestions_v1=true;
+    const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'ce-undo-receipt-failure-'));
+    try {
+      const store=new MemorySuggestionStore(tmp),client=createMockServiceClient(tmp);
+      review(store,'old','2026-01-01T00:00:00.000Z');
+      review(store,'one','2026-01-02T00:00:00.000Z');
+      review(store,'two','2026-01-02T00:00:00.000Z');
+      const save=MemorySuggestionStore.prototype.saveDraft;
+      const spy=jest.spyOn(MemorySuggestionStore.prototype,'saveDraft')
+        .mockImplementationOnce(function(this:MemorySuggestionStore, record){return save.call(this,record);})
+        .mockImplementationOnce(()=>{throw new Error('fictional receipt write failed');});
+      const action={action:'undo_last_batch' as const,session_id:'session-undo'};
+      try {
+        expect(JSON.parse(await handleReviewMemorySuggestions(action,client))).toMatchObject({success:false});
+      } finally {spy.mockRestore();}
+      const intermediate=store.listDrafts('session-undo').filter(draft=>draft.draft_id!=='old');
+      expect(intermediate.map(draft=>draft.state).sort()).toEqual(['batched','reviewed']);
+      expect(JSON.parse(await handleReviewMemorySuggestions(action,client))).toMatchObject({success:true,updated_drafts:[{state:'batched'}]});
+      const after=store.listDrafts('session-undo');
+      expect(after.filter(draft=>draft.draft_id!=='old').every(draft=>draft.state==='batched')).toBe(true);
+      expect(store.getDraft('session-undo','old')?.state).toBe('reviewed');
+      expect(JSON.parse(await handleReviewMemorySuggestions(action,client))).toMatchObject({success:true,no_op_drafts:[]});
+      expect(store.listDrafts('session-undo')).toEqual(after);
+    }finally{fs.rmSync(tmp,{recursive:true,force:true});}
+  });
 });

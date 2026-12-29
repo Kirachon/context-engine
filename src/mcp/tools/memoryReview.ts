@@ -7,7 +7,6 @@ import { gateBulkDraftPromotion } from '../memorySuggestionConflicts.js';
 import { assertPromotionPayloadSafeForPersistence } from '../memorySuggestionSafety.js';
 import {
   createDraftSuggestionRecord,
-  transitionDraftSuggestionState,
   toPromotionPayload,
   type DraftSuggestionMetadata,
   type DraftSuggestionRecord,
@@ -16,7 +15,7 @@ import {
 import { MemorySuggestionStore } from '../memorySuggestionStore.js';
 import { type ApprovedMemoryRecord } from '../memorySuggestionConflicts.js';
 import { splitApprovedMemoryEntries } from '../approvedMemoryFiles.js';
-import { persistMemoryEntry } from './memory.js';
+import { persistMemoryEntrySync } from './memory.js';
 import {
   validateFiniteNumberInRange,
   validateMaxLength,
@@ -278,6 +277,10 @@ function currentVisibleDrafts(workspacePath: string, sessionId?: string, batchCa
   };
 }
 
+function reviewStamp(draft: DraftSuggestionRecord): string | undefined {
+  return draft.reviewed_at ?? draft.undone_reviewed_at ?? (draft.state === 'reviewed' ? draft.updated_at : undefined);
+}
+
 function batchSummaries(workspacePath: string, sessionId?: string, batchCap = MAX_BATCH_CAP): BatchView[] {
   const store = new MemorySuggestionStore(workspacePath);
   const allDrafts = store.listDrafts(sessionId).sort(sortDrafts);
@@ -448,7 +451,7 @@ export async function handleReviewMemorySuggestions(
     );
   }
 
-  try {
+  const execute = (): string => {
     if (action === 'list_batches') {
       return JSON.stringify(
         {
@@ -503,8 +506,11 @@ export async function handleReviewMemorySuggestions(
 
     if (action === 'undo_last_batch') {
       const sessionId = sessionOrDefault(args.session_id);
-      const drafts = store.listDrafts(sessionId).filter((draft) => draft.state === 'reviewed');
-      if (drafts.length === 0) {
+      const drafts = store.listDrafts(sessionId);
+      const latest = drafts.map(reviewStamp).filter((stamp): stamp is string => Boolean(stamp)).sort().at(-1);
+      const batch = latest ? drafts.filter(draft => reviewStamp(draft) === latest) : [];
+      const toUndo = batch.filter(draft => draft.state === 'reviewed');
+      if (toUndo.length === 0) {
         return JSON.stringify(
           {
             success: true,
@@ -518,8 +524,10 @@ export async function handleReviewMemorySuggestions(
         );
       }
 
-      const lastReviewedAt = drafts.map((draft) => draft.reviewed_at ?? draft.updated_at).sort().at(-1);
-      const toUndo = drafts.filter((draft) => (draft.reviewed_at ?? draft.updated_at) === lastReviewedAt);
+      if (batch.some(draft => draft.promotion_attempt || draft.promotion_result ||
+          draft.state === 'promoted' || draft.state === 'promoted_pending_index')) {
+        throw new Error('Cannot undo a batch with a durable or uncertain promotion; approved memory was not changed.');
+      }
       const reverted = toUndo.map((draft) => store.compareAndSetDraftState({
         sessionId,
         draftId: draft.draft_id,
@@ -617,11 +625,7 @@ export async function handleReviewMemorySuggestions(
         updated_at: new Date().toISOString(),
         expires_at: draft.expires_at,
       });
-      const savedRecord = {
-        ...nextRecord,
-        store_version: (draft.store_version ?? 0) + 1,
-      };
-      store.saveDraft(savedRecord);
+      const savedRecord = store.replaceDraft(draft.store_version ?? 0, nextRecord);
 
       return JSON.stringify(
         {
@@ -708,6 +712,10 @@ export async function handleReviewMemorySuggestions(
         }
       }
 
+      // One monotonic stamp identifies this approval batch even across rapid
+      // consecutive calls or a wall-clock adjustment. All its drafts share it.
+      const last = allDrafts.reduce((latest, draft) => Math.max(latest, Date.parse(reviewStamp(draft) ?? '') || 0), 0);
+      const batchReviewedAt = new Date(Math.max(Date.now(), last + 1)).toISOString();
       for (const draft of gate.eligible) {
         let currentDraft = draft;
         if (currentDraft.state === 'drafted' || currentDraft.state === 'snoozed') {
@@ -719,31 +727,38 @@ export async function handleReviewMemorySuggestions(
             updatedAt: new Date().toISOString(),
           });
         }
-        const reviewedDraft = currentDraft.state === 'reviewed'
-          ? currentDraft
-          : store.compareAndSetDraftState({
+        const reviewedDraft = store.compareAndSetDraftState({
               sessionId,
               draftId: currentDraft.draft_id,
               expectedVersion: currentDraft.store_version ?? 0,
               nextState: 'reviewed',
-              reviewedAt: new Date().toISOString(),
+              reviewedAt: batchReviewedAt,
               updatedAt: new Date().toISOString(),
             });
 
         const payload = toPromotionPayload(reviewedDraft);
         assertPromotionPayloadSafeForPersistence(payload);
-        const persistResult = await persistMemoryEntry(payload, serviceClient);
-        // Legacy index_status field represents ready-to-retrieve promotion; the
-        // approved memory lane needs no source-code indexing.
-        const promotionState = persistResult.contextAvailable ? 'promoted' : 'promoted_pending_index';
+        const categoryFile = `${MEMORY_DIR}/${CATEGORY_FILES[reviewedDraft.category]}`;
+        const readCategory = () => serviceClient.readApprovedMemoryFile(categoryFile, { strict: true });
+        const before = readCategory();
         const promoted = store.promoteDraftOnce({
           sessionId,
           draftId: reviewedDraft.draft_id,
           idempotencyKey: `review_memory_suggestions:${reviewedDraft.session_id}:${reviewedDraft.draft_id}:${reviewedDraft.promotion_payload_hash}`,
-          nextState: promotionState,
-          indexStatus: persistResult.contextAvailable ? 'completed' : 'pending',
+          expectedVersion: reviewedDraft.store_version ?? 0,
           updatedAt: new Date().toISOString(),
-          promote: () => persistResult,
+          // The durable append runs inside the same locked, fenced operation
+          // as its receipt. A definite no-write failure can safely be undone.
+          promote: () => persistMemoryEntrySync(payload, serviceClient),
+          noDurableWriteAfterFailure: () => {
+            const after = readCategory();
+            return before === undefined ? after === undefined :
+              before.content === after?.content && before.size === after.size;
+          },
+          promotionStatus: result => ({
+            nextState: result.contextAvailable ? 'promoted' : 'promoted_pending_index',
+            indexStatus: result.contextAvailable ? 'completed' : 'pending',
+          }),
         });
 
         if (!promoted.promoted) {
@@ -781,6 +796,9 @@ export async function handleReviewMemorySuggestions(
     }
 
     throw new Error(`Unsupported action: ${action}`);
+  };
+  try {
+    return action === 'list_batches' ? execute() : store.withReviewLock(execute);
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
     return JSON.stringify({ success: false, action, error: errorMessage }, null, 2);

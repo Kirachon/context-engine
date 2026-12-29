@@ -108,6 +108,17 @@ The review surface must support the following actions:
 - It may reverse the review decisions for the most recent surfaced batch only while no durable
   promotion has happened yet.
 - It must not imply rollback of already promoted durable memories.
+- Undo moves the latest unpromoted reviewed records back to batched, preserving the original
+  suggestion and an undo timestamp. Repeating undo will not roll back an older batch.
+- Review actions serialize on the workspace; draft receipts use version guards and atomic
+  per-record replacement. If a multi-record undo is interrupted by a disk error, it reports
+  failure; retrying resumes only that same latest batch. The files are not a single filesystem transaction.
+- An interrupted promotion is undoable only if the approved-memory category can be verified
+  unchanged. If the durable write may have happened, the draft is fenced against retry, undo,
+  edit, or dismissal until its receipt and approved note are reconciled explicitly. A batch
+  already partly promoted cannot be undone. A process killed while holding a review lock may
+  require operator verification and lock recovery; do not remove another live process's lock.
+- No undo operation writes to, removes, or rewrites the approved-memory category file.
 
 ## Suppression Contract
 

@@ -192,10 +192,11 @@ export function validateAddMemoryArgs(args: AddMemoryArgs): AddMemoryArgs {
   };
 }
 
-export async function persistMemoryEntry(
+/** The local write is synchronous so review can hold the draft's commit lock. */
+export function persistMemoryEntrySync(
   args: AddMemoryArgs,
   serviceClient: ContextServiceClient
-): Promise<PersistMemoryResult> {
+): PersistMemoryResult {
   const validated = validateAddMemoryArgs(args);
   const relativePath = `${MEMORIES_DIR}/${CATEGORY_FILES[validated.category]}`;
   const formattedEntry = formatMemoryEntry(validated.content, validated.title, validated);
@@ -207,6 +208,10 @@ export async function persistMemoryEntry(
   const contextAvailable = serviceClient.readApprovedMemoryFile(relativePath)?.content.includes(formattedEntry) === true;
   return { relativePath, indexed: false, contextAvailable };
 
+}
+
+export async function persistMemoryEntry(args: AddMemoryArgs, serviceClient: ContextServiceClient): Promise<PersistMemoryResult> {
+  return persistMemoryEntrySync(args, serviceClient);
 }
 
 // ============================================================================

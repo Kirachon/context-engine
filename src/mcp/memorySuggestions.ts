@@ -62,6 +62,10 @@ export interface DraftSuggestionRecord {
   updated_at: string;
   expires_at?: string;
   reviewed_at?: string;
+  /** Timestamp of the most recent undone review, retained to make repeat undo a no-op. */
+  undone_reviewed_at?: string;
+  /** A promotion began; durable write outcome is not yet committed/proven absent. */
+  promotion_attempt?: string;
   store_version?: number;
   promotion_result?: DraftSuggestionPromotionResult;
 }
@@ -95,7 +99,7 @@ const VALID_TRANSITIONS: Record<DraftSuggestionState, DraftSuggestionState[]> = 
   detected: ['drafted', 'dismissed', 'expired'],
   drafted: ['batched', 'dismissed', 'snoozed', 'expired'],
   batched: ['reviewed', 'dismissed', 'snoozed', 'expired'],
-  reviewed: ['promoted', 'promoted_pending_index', 'dismissed', 'snoozed', 'expired'],
+  reviewed: ['reviewed', 'batched', 'promoted', 'promoted_pending_index', 'dismissed', 'snoozed', 'expired'],
   promoted: [],
   promoted_pending_index: ['promoted'],
   dismissed: [],
@@ -260,6 +264,9 @@ export function transitionDraftSuggestionState(
   nextState: DraftSuggestionState,
   options: TransitionDraftSuggestionOptions = {}
 ): DraftSuggestionRecord {
+  if (record.promotion_attempt) {
+    throw new Error('Previous promotion outcome is uncertain; review the approved memory before any further draft changes.');
+  }
   if (!canTransitionDraftSuggestion(record.state, nextState)) {
     throw new Error(`Invalid draft suggestion transition: ${record.state} -> ${nextState}`);
   }
@@ -280,6 +287,13 @@ export function transitionDraftSuggestionState(
     reviewed_at: reviewedAt,
     expires_at: normalizeTimestamp(options.expires_at, record.expires_at),
   };
+
+  if (nextState === 'reviewed') delete nextRecord.undone_reviewed_at;
+  if (record.state === 'reviewed' && nextState === 'batched') {
+    if (record.promotion_result) throw new Error('Cannot undo a durable promotion.');
+    nextRecord.undone_reviewed_at = record.reviewed_at ?? record.updated_at;
+    delete nextRecord.reviewed_at;
+  }
 
   if (nextState === 'promoted' || nextState === 'promoted_pending_index') {
     if (!reviewedAt) {

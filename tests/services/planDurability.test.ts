@@ -177,6 +177,10 @@ describe('durable plan state and workspace isolation', () => {
     const progress = parse(await handleViewProgress({ plan_id: 'fictional_plan' }));
     expect(progress.run_id).toBe(run);
     expect(progress.progress.percentage).toBe(50);
+    expect(progress).toMatchObject({ ready_steps: [], approval_hold: true, dependency_ready_steps: [2],
+      progress: { ready_steps: 0, approval_blocked_steps: 1 } });
+    const guarded = parse(await handleViewProgress({ plan_id: 'fictional_plan', expected_run_id: run }));
+    expect(guarded).toMatchObject({ ready_steps: [], dependency_ready_steps: [2], checkpoint: { approval_hold: true } });
     const restored = await readPersistedPlanState('fictional_plan');
     expect(restored.ok).toBe(true);
     if (!restored.ok) throw new Error('Expected recoverable state');
