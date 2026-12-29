@@ -1,3 +1,4 @@
+import { analyzeTypeScriptGraph, supportsTypeScriptGraph } from '../internal/graph/typescriptGraph.js';
 /**
  * Layer 2: Context Service Layer
  *
@@ -85,9 +86,12 @@ import { resolveRetrievalProviderId, shouldRunShadowCompare } from '../retrieval
 import {
   parseFormattedResults as parseFormattedSemanticResults,
 } from '../retrieval/providers/semanticRuntime.js';
-import { describeEmbeddingRuntimeStatus, type EmbeddingRuntimeStatus } from '../internal/retrieval/embeddingRuntime.js';
+import type { EmbeddingRuntimeStatus } from '../internal/retrieval/embeddingRuntime.js';
+import { describeVectorEmbeddingRuntime, getVectorSearchStatus, forgetVectorSearchStatus, type VectorSearchStatus } from '../internal/retrieval/vectorSearchStatus.js';
 import { scoreLexicalCandidates } from '../internal/retrieval/lexical.js';
+import { createDefinitionCatalog, parseDefinitionQuery, selectDefinitionSites, selectSourceDefinition, sourceDefinitionSnippet, isSafeDefinitionExcerpt, type DefinitionCatalog } from '../internal/retrieval/definitionEvidence.js';
 import { parseQuestionEvidence, hasQuestionBasename, questionEvidenceOffset, questionEvidenceAnchor } from '../internal/retrieval/questionEvidence.js';
+import { lowercaseIndexToSourceOffset, sliceKeywordSourceWindow } from '../internal/retrieval/keywordSourceWindow.js';
 import { parseFreshnessQuestion, parseQuestion, questionPassage, questionPathScore } from '../internal/retrieval/questionPassage.js';
 import {
   snapshotRetrievalV2FeatureFlags,
@@ -154,6 +158,8 @@ export interface SearchResult {
   questionPassage?: true;
   /** A named decision body, not just a text window mentioning the topic. */
   decisionPassage?: true;
+  /** Verified source declaration; internal evidence anchor, not a semantic score. */
+  definitionPassage?: { symbol: string; offset: number };
 }
 
 export type { IndexStaleCause };
@@ -166,6 +172,8 @@ export interface IndexStatus {
   isStale: boolean;
   lastError?: string;
   embeddingRuntime?: EmbeddingRuntimeStatus;
+  retrievalProvider?: RetrievalProviderId;
+  vectorSearch?: VectorSearchStatus;
   /**
    * R4 — additive stale causes. Present when corpus/age checks classify the
    * index as stale; omitted/empty when healthy.
@@ -437,6 +445,8 @@ export interface CallRelationshipsCallerEntry {
   snippet: string;
   score: number;
   callerSymbol?: string;
+  column?: number;
+  callerKey?: string;
 }
 
 export interface CallRelationshipsCalleeEntry {
@@ -445,6 +455,7 @@ export interface CallRelationshipsCalleeEntry {
   snippet: string;
   score: number;
   calleeSymbol: string;
+  column?: number;
 }
 
 export interface CallRelationshipsResult {
@@ -460,6 +471,10 @@ export interface CallRelationshipsResult {
     fallbackReason?: SymbolNavigationFallbackReason;
     graphStatus?: GraphStatus | 'unavailable';
     graphDegradedReason?: GraphDegradedReason | null;
+    coverage?: {
+      direct_scope: string; complete: false; possibly_truncated: boolean;
+      distinct_caller_owners: number | null; unresolved_and_external_excluded: boolean;
+    };
   };
 }
 
@@ -540,6 +555,8 @@ export interface FileContext {
   relatedFiles?: string[];
   /** Short reason this file was selected into the context pack. */
   selectionRationale?: string;
+  /** Internal source-verified declaration ordering (not a relevance score). */
+  definitionPriority?: number;
 }
 
 /** A memory entry retrieved from .memories/ directory */
@@ -1911,6 +1928,8 @@ export class ContextServiceClient {
   private readonly questionActions: boolean;
   private readonly freshnessQuestions: boolean;
   private readonly questionEvidence: boolean;
+  private readonly definitionEvidence: boolean;
+  private definitionCatalog?: { key: string; store: object; catalog: DefinitionCatalog };
   private keywordFallbackSearchCacheGeneration = 0;
   private keywordFallbackSearchCache: Map<string, CacheEntry<SearchResult[]>> = new Map();
   private keywordFallbackSearchInFlight: Map<string, KeywordFallbackSearchInFlightRequest> = new Map();
@@ -1958,6 +1977,8 @@ export class ContextServiceClient {
       && envPerfProfile() === 'default' && !featureEnabled('retrieval_request_memo_v2')
       && !envBool('CE_INTERNAL_REQUEST_CACHE', false) && !featureEnabled('retrieval_hybrid_v1')
       && !envBool('CE_WATCHER_POLICY_REFRESH', false);
+    this.definitionEvidence = this.retrievalProviderId === 'local_native' && featureEnabled('index_state_store')
+      && !featureEnabled('rollout_kill_switch') && envBool('CE_RETRIEVAL_DEFINITION_EVIDENCE_V1', true);
     this.questionEvidence = this.freshnessQuestions && !this.questionPassages && envBool('CE_RETRIEVAL_QUESTION_EVIDENCE_V1', true);
     this.questionActions = this.questionPassages && envBool('CE_RETRIEVAL_QUESTION_ACTIONS_V1', false);
     this.indexStatus = {
@@ -2400,6 +2421,7 @@ export class ContextServiceClient {
   setRootsManager(rootsManager: RootsManager | null): void {
     resetWatchedScope(this);
     this.invalidateCorpusResults();
+    if (this.rootsManager !== rootsManager) forgetVectorSearchStatus(this.workspacePath);
     this.rootsManager = rootsManager;
     clearSharedFallbackFileListCache(this.workspacePath);
     this.fallbackDiscoverFilesCache = null;
@@ -3962,7 +3984,7 @@ export class ContextServiceClient {
       return null;
     }
     return JSON.stringify([protectedPathFingerprint(), this.retrievalProviderId, current, this.semanticSearchCacheGeneration,
-      this.commitCacheEnabled ? this.currentCommitHash : null, this.handlerMemoRevision]);
+      this.commitCacheEnabled ? this.currentCommitHash : null, this.handlerMemoRevision, this.definitionEvidence]);
   }
 
   // Reuse the snapshot already checked by MCP. A handler memo outlives the
@@ -3985,7 +4007,8 @@ export class ContextServiceClient {
     if (checked && (!current || current !== indexed || this.indexStatus.status !== 'idle')) return null;
     const marker = this.getIndexFingerprint();
     if (marker === 'no-state' || marker === 'unknown') return null;
-    let key = (checked ? `${marker}:corpus=${current}` : marker) + ':privacy=' + protectedPathFingerprint();
+    let key = (checked ? `${marker}:corpus=${current}` : marker) + ':privacy=' + protectedPathFingerprint()
+      + ':source-snippets-v4:definitions-v2=' + this.definitionEvidence;
     // Both parsers can accept the same question. Their selection also depends
     // on the requested limit, so namespace the evidence mode independently.
     if (this.questionEvidence && query && parseQuestionEvidence(query)) key += ':question-evidence-v2';
@@ -4967,14 +4990,7 @@ export class ContextServiceClient {
     // Refresh age + corpus/generation staleness (R4).
     this.updateIndexStatus({});
     this.refreshCorpusFreshness();
-    const embeddingRuntime = describeEmbeddingRuntimeStatus(featureEnabled('retrieval_lancedb_v1'));
-    const base: IndexStatus =
-      embeddingRuntime && embeddingRuntime.state !== 'uninitialized'
-        ? {
-            ...this.indexStatus,
-            embeddingRuntime,
-          }
-        : { ...this.indexStatus };
+    const base = this.withRetrievalRuntimeStatus(this.indexStatus);
     const composite = this.buildCompositeHealthForStatus(base, options?.session);
     return {
       ...base,
@@ -4988,16 +5004,23 @@ export class ContextServiceClient {
    * Optional session probe is supplied by the HTTP layer only.
    */
   getCompositeHealth(session?: SessionHealthInput): CompositeHealth {
-    const embeddingRuntime = describeEmbeddingRuntimeStatus(featureEnabled('retrieval_lancedb_v1'));
-    return this.buildCompositeHealthForStatus(
-      {
-        ...this.indexStatus,
-        ...(embeddingRuntime && embeddingRuntime.state !== 'uninitialized'
-          ? { embeddingRuntime }
-          : {}),
-      },
-      session
+    return this.buildCompositeHealthForStatus(this.withRetrievalRuntimeStatus(this.indexStatus), session);
+  }
+
+  getVectorSearchScopeKey(): string {
+    return this.getPathScopeCacheFragment();
+  }
+
+  private withRetrievalRuntimeStatus(status: IndexStatus): IndexStatus {
+    const enabled = featureEnabled('retrieval_lancedb_v1');
+    if (!status.lastIndexed || status.isStale || status.status !== 'idle' || this.rootsManager?.isRefreshPending?.()) {
+      forgetVectorSearchStatus(this.workspacePath);
+    }
+    const vectorSearch = getVectorSearchStatus(
+      this.workspacePath, status.indexedGenerationFingerprint ?? null, enabled, this.getVectorSearchScopeKey()
     );
+    const embeddingRuntime = describeVectorEmbeddingRuntime(vectorSearch, enabled);
+    return { ...status, retrievalProvider: this.retrievalProviderId, vectorSearch, embeddingRuntime };
   }
 
   private buildCompositeHealthForStatus(
@@ -5031,6 +5054,8 @@ export class ContextServiceClient {
         loadAttempted: this.lexicalSqliteSearchEngineLoadAttempted,
       },
       vector: {
+        searchState: status.vectorSearch?.state,
+        backend: status.vectorSearch?.backend,
         runtimeState: status.embeddingRuntime?.state ?? null,
         hashFallbackActive: status.embeddingRuntime?.hashFallbackActive,
         loadFailures: status.embeddingRuntime?.loadFailures,
@@ -5152,6 +5177,7 @@ export class ContextServiceClient {
   async clearIndex(): Promise<void> {
     const policy = watchedPolicy(this);
     const clear = async () => {
+      forgetVectorSearchStatus(this.workspacePath);
       try {
         await this.retrievalProvider.clearIndex();
         if (policy) policy.publish(policy.rules);
@@ -5518,6 +5544,147 @@ export class ContextServiceClient {
     } catch {
       options?.signal?.throwIfAborted();
       return results;
+    }
+  }
+
+  /**
+   * Final bounded local definition merge. The graph supplies candidate paths
+   * and declaration coordinates, not source text or an absence guarantee.
+   * Its catalog is keyed by the observed corpus and graph store generation.
+   * Every returned definition is re-read under current source authorization.
+   */
+  async prioritizeDefinitionEvidence(query: string, baseline: SearchResult[], topK: number,
+    options?: { includePaths?: string[]; excludePaths?: string[]; signal?: AbortSignal }): Promise<SearchResult[]> {
+    if (!this.definitionEvidence || !Number.isInteger(topK) || topK < 1 || topK > 100) return baseline;
+    const plan = parseDefinitionQuery(query);
+    if (!plan) return baseline;
+    options?.signal?.throwIfAborted();
+    // Exact-looking queries may match a literal identifier usage, but never
+    // claim that a longer identifier is an exact match for its prefix.
+    const base = 'exact' in plan ? baseline.filter(r => plan.boundary.test(r.content)) : baseline;
+    const accessCurrent = this.captureLookupAccessScope();
+    const generation = this.indexStatus.currentGenerationFingerprint;
+    const verified = () => this.lookupPolicyVerified === true && this.canUseSavedRetrievalIndexes() &&
+      this.getHandlerMemoGeneration() !== null && generation === this.indexStatus.currentGenerationFingerprint && accessCurrent();
+    if (!accessCurrent()) return [];
+    if (!verified()) return base;
+    // Keep the experimental decision/unit passages and explicit references on
+    // their own established route; a declaration name does not prove behavior.
+    if (!('exact' in plan) && (this.questionPassages || parseFreshnessQuestion(query) ||
+      parseQuestionEvidence(query)?.literal || parseQuestionEvidence(query)?.clamp)) return base;
+    try {
+      const store = await this.getGraphStore();
+      if (!store || !verified()) return base;
+      const snapshot = store.getSnapshot();
+      if (snapshot.graph_status !== 'ready' || !snapshot.payload_loaded || snapshot.degraded_reason ||
+          !snapshot.manifest_generation_fingerprint) return base;
+      const key = JSON.stringify([generation, snapshot.manifest_generation_fingerprint, snapshot.source_fingerprint,
+        snapshot.graph_engine_version, snapshot.updated_at, protectedPathFingerprint()]);
+      if (this.definitionCatalog?.store !== store || this.definitionCatalog.key !== key) {
+        const payload = store.getGraph();
+        if (!payload || !verified()) return base;
+        // Never let a protected path's names influence even relative ranking.
+        const catalog = createDefinitionCatalog(payload, file => !isProtectedSourcePath(file) && this.isLookupPathAllowed(file));
+        if (!catalog) return base;
+        this.definitionCatalog = { store, key, catalog };
+      }
+      const catalog = this.definitionCatalog.catalog;
+      const scope = normalizePathScopeInput(options);
+      const allowedPath = (file: string) => matchesNormalizedPathScope(file, scope)
+        && !isProtectedSourcePath(file) && !file.replace(/\\/g, '/').toLowerCase().startsWith('artifacts/');
+      const wanted = Math.min(topK, 'exact' in plan ? 8 : 4);
+      const sites = selectDefinitionSites(catalog, plan, Math.min(16, wanted * 3), allowedPath);
+      const { rules, allowed } = this.symbolReadScope();
+      const hits: SearchResult[] = [];
+      const paths = new Set<string>();
+      const alternates: SearchResult[] = [];
+      const inspected = new Set<string>();
+      const inspect = async (file: string, nominated?: typeof sites[number]):
+        Promise<{ hit: SearchResult; score: number } | undefined> => {
+        options?.signal?.throwIfAborted();
+        if (!verified() || inspected.has(file)) return;
+        inspected.add(file);
+        try {
+          if (!allowedPath(file) || !this.isLookupPathAllowed(file) || !allowed(file) ||
+              !(await checkPathEligibility(this.workspacePath, file, rules)).eligible) return;
+          const content = await this.getFile(file);
+          const hash = this.hashContent(content);
+          if (hash !== (nominated ?? catalog.byPath.get(file)?.[0])?.hash) return;
+          const chosen = selectSourceDefinition(catalog, plan, file, content, nominated);
+          if (!chosen || chosen.site.hash !== hash) return;
+          const snippet = sourceDefinitionSnippet(chosen.site, content);
+          if (!snippet || !isSafeDefinitionExcerpt(content, snippet.content, file)) return;
+          // Compact noun labels may genuinely describe two similarly named
+          // declarations in one file (e.g. singular and batch operations).
+          // Preserve a close, independently verified alternate rather than
+          // inventing a preference from an underspecified label.
+          if (!('exact' in plan) && plan.shortLabel && topK > 1 && alternates.length < 2) {
+            const alternate = selectSourceDefinition(catalog, plan, file, content, nominated, new Set([chosen.site.name]));
+            if (alternate && alternate.site.hash === hash && alternate.score >= chosen.score * 0.82 && alternate.score > 0) {
+              const alternateSnippet = sourceDefinitionSnippet(alternate.site, content);
+              if (alternateSnippet && isSafeDefinitionExcerpt(content, alternateSnippet.content, file)) alternates.push({
+                path: file, content: alternateSnippet.content, lines: alternateSnippet.lines,
+                relevanceScore: 0.85, matchType: 'keyword', retrievedAt: new Date().toISOString(),
+                definitionPassage: { symbol: alternate.site.name, offset: alternateSnippet.symbolOffset },
+              });
+            }
+          }
+          return {
+            score: chosen.score,
+            hit: { path: file, content: snippet.content, lines: snippet.lines,
+              relevanceScore: 'exact' in plan ? 1 : 0.9 - hits.length * 0.04,
+              matchType: 'keyword', retrievedAt: new Date().toISOString(),
+              definitionPassage: { symbol: chosen.site.name, offset: snippet.symbolOffset },
+            },
+          };
+        } catch {
+          options?.signal?.throwIfAborted();
+          // An inaccessible or changed file cannot be definition evidence.
+          return;
+        }
+      };
+      for (const site of sites) {
+        const item = await inspect(site.path, site);
+        if (item) {
+          hits.push(item.hit); paths.add(site.path);
+          if (hits.length >= wanted) break;
+        }
+      }
+      // When identifier/path concepts are insufficient, use a bounded second
+      // local keyword window with only meaningful terms and verify definitions
+      // in its strongest files. No whole-repository reread or external model.
+      if (!('exact' in plan) && !plan.shortLabel && hits.length < wanted && plan.concepts.length >= 3 && verified()) {
+        const originalDiagnostics = this.getLastSearchDiagnostics();
+        try {
+          const secondary = await this.keywordFallbackSearch(plan.concepts.join(' '), 18, {
+            ...options, bypassCache: false,
+          });
+          const extra = [];
+          for (const result of secondary) {
+            if (!catalog.byPath.has(result.path)) continue;
+            const item = await inspect(result.path);
+            if (item && item.score >= 0.65) extra.push(item);
+          }
+          extra.sort((a,b) => b.score - a.score || a.hit.path.localeCompare(b.hit.path));
+          for (const item of extra) {
+            if (hits.length >= wanted) break;
+            item.hit.relevanceScore = 0.9 - hits.length * 0.04;
+            hits.push(item.hit); paths.add(item.hit.path);
+          }
+        } finally {
+          this.setLastSearchDiagnostics(originalDiagnostics);
+        }
+      }
+      options?.signal?.throwIfAborted();
+      const after = store.getSnapshot();
+      if (!verified() || after.manifest_generation_fingerprint !== snapshot.manifest_generation_fingerprint ||
+          after.source_fingerprint !== snapshot.source_fingerprint || after.updated_at !== snapshot.updated_at ||
+          after.graph_status !== 'ready' || after.degraded_reason) return accessCurrent() ? base : [];
+      if (!hits.length) return base;
+      return [...hits, ...alternates, ...base.filter(r => !paths.has(r.path))].slice(0, topK);
+    } catch {
+      options?.signal?.throwIfAborted();
+      return accessCurrent() ? base : [];
     }
   }
 
@@ -6305,24 +6472,45 @@ export class ContextServiceClient {
       return empty;
     }
 
+    const accessCurrent = this.captureLookupAccessScope();
+    const coverage = (callers: CallRelationshipsCallerEntry[], callees: CallRelationshipsCalleeEntry[], syntax: boolean) => ({
+      direct_scope: syntax ? 'bound_named_calls_only' : 'bounded_fallback_candidates',
+      complete: false as const,
+      possibly_truncated: callers.length >= topK || callees.length >= topK,
+      distinct_caller_owners: direction !== 'callees' && callers.every(row => row.callerKey !== undefined)
+        ? new Set(callers.map(row => JSON.stringify([row.file, row.callerKey]))).size : null,
+      unresolved_and_external_excluded: syntax,
+    });
     const graphState = await this.getGraphNavigationSnapshot();
     let fallbackReason: SymbolNavigationFallbackReason = graphState.fallbackReason;
     const graph = graphState.payload;
     if (graph) {
       const scope = normalizePathScopeInput(options);
+      const definitions = graph.symbols.filter(row => row.name === trimmedSymbol && matchesNormalizedPathScope(row.path, scope));
+      const syntaxDefinition = definitions.length === 1 && definitions[0].start_column !== undefined;
       const incoming = direction === 'callees' ? [] : this.selectGraphCallers(graph, trimmedSymbol, topK, scope);
       const outgoing = direction === 'callers' ? [] : this.selectGraphCallees(graph, trimmedSymbol, topK, scope);
-      if (incoming.length || outgoing.length) {
+      // A syntax-backed definition has an explicit empty direct-callee result
+      // rather than switching to an inconsistent raw-text built-in scan.
+      // Incoming absence still uses a bounded live scan; verifying only the
+      // definition cannot prove another file did not acquire a new call.
+      if (incoming.length || outgoing.length || (syntaxDefinition && direction === 'callees')) {
         const edges = [...incoming, ...outgoing].map(entry => entry.edge);
-        const proof = await this.liveCallSnippets(graph, edges, scope);
+        const proof = edges.length ? await this.liveCallSnippets(graph, edges, scope)
+          : syntaxDefinition && await this.liveGraphSnippets(graph, [{path: definitions[0].path,
+              name: definitions[0].name, line: definitions[0].start_line, end: definitions[0].end_line}])
+            ? [] : 'graph_stale';
         if (Array.isArray(proof)) {
-          const callers = incoming.map(({ file, line, score, callerSymbol }, i) => ({
-            file, line, snippet: proof[i].snippet, score, callerSymbol,
+          const callers = incoming.map(({ file, line, score, callerSymbol, edge }, i) => ({
+            file, line, snippet: proof[i].snippet, score, callerSymbol, column: edge.column, callerKey: edge.owner_identity,
           }));
-          const callees = outgoing.map(({ file, line, score, calleeSymbol }, i) => ({
-            file, line, snippet: proof[incoming.length + i].snippet, score, calleeSymbol,
+          const callees = outgoing.map(({ file, line, score, calleeSymbol, edge }, i) => ({
+            file, line, snippet: proof[incoming.length + i].snippet, score, calleeSymbol, column: edge.column,
           }));
-          const metadata = this.buildSymbolNavigationDiagnostics('call_relationships', 'graph', graphState, null);
+          const syntax = (syntaxDefinition || edges.length > 0) && edges.every(edge => edge.syntax === true);
+          const partial = !syntax || definitions.length !== 1 || graph.files.some(row => row.call_analysis === 'partial');
+          const metadata = this.buildSymbolNavigationDiagnostics('call_relationships', 'graph', graphState, partial ? 'graph_partial' : null);
+          if (!accessCurrent()) return empty;
           this.setLastSymbolNavigationDiagnostics(metadata);
           return {
             symbol: trimmedSymbol,
@@ -6337,6 +6525,7 @@ export class ContextServiceClient {
               fallbackReason: metadata.fallback_reason,
               graphStatus: metadata.graph_status,
               graphDegradedReason: metadata.graph_degraded_reason,
+              coverage: coverage(callers, callees, syntax),
             },
           };
         }
@@ -6360,6 +6549,7 @@ export class ContextServiceClient {
     const metadata = this.buildSymbolNavigationDiagnostics(
       'call_relationships', 'heuristic_fallback', graphState, fallbackReason
     );
+    if (!accessCurrent()) return empty;
     this.setLastSymbolNavigationDiagnostics(metadata);
     return {
       symbol: trimmedSymbol,
@@ -6374,6 +6564,7 @@ export class ContextServiceClient {
         fallbackReason: metadata.fallback_reason,
         graphStatus: metadata.graph_status,
         graphDegradedReason: metadata.graph_degraded_reason,
+        coverage: coverage(callers, callees, false),
       },
     };
   }
@@ -6398,15 +6589,16 @@ export class ContextServiceClient {
         const alias = key(item.path, item.local_name);
         if (!aliases.has(alias)) continue;
         // TypeScript projects often spell the eventual .js extension in imports.
-        const module = path.posix.join(path.posix.dirname(item.path), item.source).replace(/\.[jt]sx?$/, '');
+        const module = path.posix.join(path.posix.dirname(item.path), item.source).replace(/\.[cm]?[jt]sx?$/, '');
         imports.set(alias, imports.has(alias) ? null : key(module, item.imported_name));
         importedNames.add(item.imported_name);
       }
     }
     for (const symbol of graph.symbols) {
       if (localIds.has(symbol.id)) local.set(symbol.id, symbol);
-      if (!importedNames.has(symbol.name) || !/\.tsx?$/.test(symbol.path)) continue;
-      const id = key(symbol.path.replace(/\.tsx?$/, ''), symbol.name);
+      if (!importedNames.has(symbol.name) || !supportsTypeScriptGraph(symbol.path)) continue;
+      if (symbol.start_column !== undefined && (!symbol.exported || !symbol.callable)) continue;
+      const id = key(symbol.path.replace(/\.[cm]?[jt]sx?$/, ''), symbol.name);
       named.set(id, named.has(id) ? null : symbol);
     }
     for (const edge of edges) {
@@ -6440,7 +6632,9 @@ export class ContextServiceClient {
     const candidates = payload.call_edges
       .filter((edge) =>
         matchesNormalizedPathScope(edge.path, scope)
-        && (edge.target_symbol_name === trimmedSymbol || (edge.target_symbol_id !== null && symbolIds.has(edge.target_symbol_id)))
+        && ((edge.syntax && edge.target_imported_name !== undefined
+          ? edge.target_imported_name === trimmedSymbol
+          : edge.target_symbol_name === trimmedSymbol) || (edge.target_symbol_id !== null && symbolIds.has(edge.target_symbol_id)))
       )
       .sort((left, right) =>
         right.confidence - left.confidence
@@ -6505,7 +6699,7 @@ export class ContextServiceClient {
         line: edge.line,
         edge,
         score: Math.round(score * 100) / 100,
-        calleeSymbol: edge.target_symbol_name,
+        calleeSymbol: edge.target_imported_name ?? edge.target_symbol_name,
         __score: score,
       };
     }).sort((left, right) =>
@@ -6544,8 +6738,19 @@ export class ContextServiceClient {
         continue;
       }
 
-      const lines = content.split(/\r?\n/);
       const normalizedPath = filePath.replace(/\\/g, '/');
+      if (supportsTypeScriptGraph(filePath)) {
+        const syntax = analyzeTypeScriptGraph(filePath, content);
+        if (!syntax.complete) continue;
+        for (const call of syntax.calls) {
+          if ((call.imported?.imported ?? call.name) !== trimmedSymbol) continue;
+          const score = 50 + (normalizedPath.startsWith('src/') ? 30 : 0);
+          out.push({ file: normalizedPath, line: call.line, column: call.column, callerKey: call.ownerIdentity,
+            callerSymbol: call.ownerName, snippet: buildSymbolReferenceSnippet(content, call.line - 1).snippet, score, __score: score });
+        }
+        continue;
+      }
+      const lines = content.split(/\r?\n/);
       for (let index = 0; index < lines.length; index += 1) {
         const line = lines[index] ?? '';
         if (!callSitePattern.test(line)) continue;
@@ -6598,6 +6803,17 @@ export class ContextServiceClient {
       content = await this.getFile(definition.file);
     } catch {
       return [];
+    }
+    if (supportsTypeScriptGraph(definition.file)) {
+      const syntax = analyzeTypeScriptGraph(definition.file, content);
+      if (!syntax.complete) return [];
+      const row = syntax.symbols.find(item => item.name === trimmedSymbol && item.line === definition.line);
+      if (!row) return [];
+      return syntax.calls.filter(call => call.ownerKey === row.key).slice(0, topK).map(call => ({
+        file: definition.file, line: call.line, column: call.column,
+        calleeSymbol: call.imported?.imported ?? call.name,
+        snippet: buildSymbolReferenceSnippet(content, call.line - 1).snippet, score: 60,
+      }));
     }
     const lines = content.split(/\r?\n/);
     const definitionLineIndex = Math.max(0, definition.line - 1);
@@ -7221,13 +7437,11 @@ export class ContextServiceClient {
             }
             const anchor = evidence ? questionEvidenceOffset(evidence, candidate.filePath, content) : -1;
             if (anchor >= 0) matchIndex = anchor;
-            else if (matchIndex < 0 && candidate.named) matchIndex = content.search(/\S/);
+            else if (matchIndex >= 0) matchIndex = lowercaseIndexToSourceOffset(content, lowerContent, matchIndex);
+            else if (candidate.named) matchIndex = content.search(/\S/);
             if (matchIndex === -1) return null;
 
-            const snippetStart = Math.max(0, matchIndex - 200);
-            const snippetEnd = Math.min(content.length, matchIndex + 400);
-            const leftTrimmed = content.substring(snippetStart, snippetEnd).trimStart();
-            const snippet = leftTrimmed.trimEnd();
+            const snippet = sliceKeywordSourceWindow(content, matchIndex - 200, matchIndex + 400);
             if (!snippet) return null;
 
             const normalizedPath = candidate.filePath.replace(/\\/g, '/').toLowerCase();
@@ -7274,15 +7488,9 @@ export class ContextServiceClient {
               }
             }
 
-            // The window may start on blank lines that are absent from the returned snippet.
-            const visibleStart = snippetEnd - leftTrimmed.length;
-            const startLine = content.slice(0, visibleStart).split('\n').length;
-            const endLine = startLine + Math.max(0, snippet.split('\n').length - 1);
-
             return {
               path: candidate.filePath.replace(/\\/g, '/'),
-              content: snippet,
-              lines: `${startLine}-${Math.max(startLine, endLine)}`,
+              ...snippet,
               relevanceScore: undefined,
               matchType: 'keyword',
               retrievedAt,
@@ -7886,7 +8094,8 @@ export class ContextServiceClient {
 
     const watchScope = watchedScope(this);
     const normalizedCacheOptions = {
-      snippetSelectionVersion: 3,
+      snippetSelectionVersion: 5,
+      definitionEvidenceSelection: this.definitionEvidence,
       questionEvidenceSelection: this.questionEvidence,
       exactPathHints: exactPathHintRescueEnabled(),
       watchScope,
@@ -8042,7 +8251,9 @@ export class ContextServiceClient {
       }
     })();
 
-    const { results: searchResults, routingDiagnostics } = await searchPlanPromise;
+    const { results: rankedSearchResults, routingDiagnostics } = await searchPlanPromise;
+    const searchResults = await this.prioritizeDefinitionEvidence(query, rankedSearchResults, maxFiles * 3,
+      { ...normalizedScope });
 
     // Filter by minimum relevance
     const relevantResults = this.filterSearchResultsByScope(searchResults, normalizedScope).filter(
@@ -8066,8 +8277,15 @@ export class ContextServiceClient {
     }
 
     // Sort files by relevance and take top files
+    const definitionOrder = new Map<string, number>();
+    for (const result of searchResults) if (result.definitionPassage && !definitionOrder.has(result.path))
+      definitionOrder.set(result.path, definitionOrder.size);
     const sortedFiles = Array.from(fileMap.entries())
-      .sort((a, b) => (fileRelevance.get(b[0]) || 0) - (fileRelevance.get(a[0]) || 0))
+      .sort((a, b) => {
+        const d = (definitionOrder.get(a[0]) ?? Number.MAX_SAFE_INTEGER) -
+          (definitionOrder.get(b[0]) ?? Number.MAX_SAFE_INTEGER);
+        return d || (fileRelevance.get(b[0]) || 0) - (fileRelevance.get(a[0]) || 0);
+      })
       .slice(0, maxFiles);
 
     // Track token usage
@@ -8100,7 +8318,10 @@ export class ContextServiceClient {
 
       for (const result of results) {
         const snippetBudget = Math.floor(perFileBudget / results.length);
-        const anchor = evidencePlan ? questionEvidenceAnchor(evidencePlan, result.path, result.content) : undefined;
+        const definition = result.definitionPassage;
+        const anchor = definition && result.content.slice(definition.offset, definition.offset + definition.symbol.length) === definition.symbol
+          ? { start: definition.offset, length: definition.symbol.length }
+          : evidencePlan ? questionEvidenceAnchor(evidencePlan, result.path, result.content) : undefined;
         const slices = selectEvidenceSlices(result.content, result.lines, snippetBudget, queryTerms, anchor);
         if (this.estimateTokens(result.content) > snippetBudget) {
           truncated = true;
@@ -8145,6 +8366,7 @@ export class ContextServiceClient {
         extension: path.extname(filePath),
         summary,
         relevance: fileRelevance.get(filePath) || 0,
+        definitionPriority: definitionOrder.get(filePath),
         tokenCount: fileTokens,
         snippets,
         relatedFiles: scopedRelatedFiles?.length ? scopedRelatedFiles : undefined,

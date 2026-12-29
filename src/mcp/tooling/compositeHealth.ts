@@ -69,6 +69,8 @@ export interface LexicalHealthInput {
 }
 
 export interface VectorHealthInput {
+  searchState?: 'disabled' | 'not_requested' | 'ready' | 'empty' | 'failed';
+  backend?: 'hash' | 'transformer' | 'other' | null;
   runtimeState?: 'uninitialized' | 'healthy' | 'degraded' | null;
   hashFallbackActive?: boolean;
   loadFailures?: number;
@@ -143,6 +145,10 @@ export function assessLexicalComponent(input: LexicalHealthInput): HealthCompone
 }
 
 export function assessVectorComponent(input: VectorHealthInput): HealthComponentReport {
+  if (input.searchState === 'disabled') return component('unavailable', false, 'feature_disabled');
+  if (input.searchState === 'not_requested') return component('unknown', true, 'not_requested');
+  if (input.searchState === 'failed') return component('degraded', true, 'vector_search_failed');
+  if (input.searchState === 'empty') return component('unavailable', true, 'no_vector_documents');
   const state = input.runtimeState ?? null;
   if (state === null || state === 'uninitialized') {
     return component('unknown', true, 'runtime_uninitialized');
@@ -155,7 +161,8 @@ export function assessVectorComponent(input: VectorHealthInput): HealthComponent
     return component('degraded', true, 'hash_fallback_active');
   }
   if (state === 'healthy') {
-    return component('ready', true);
+    return component('ready', true, input.backend === 'hash' ? 'hash_token_vectors'
+      : input.backend === 'transformer' ? 'transformer_vectors' : undefined);
   }
   return component('unknown', true, 'runtime_unrecognized');
 }

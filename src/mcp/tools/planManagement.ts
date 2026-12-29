@@ -447,8 +447,12 @@ export async function handleDeletePlan(args: Record<string, unknown>): Promise<s
   return JSON.stringify(result, null, 2);
 }
 
+function hasApprovalHold(approvals: { status: string }[]): boolean {
+  return approvals.some(request => ['pending', 'rejected', 'modification_requested'].includes(request.status));
+}
+
 function assertNoApprovalHold(approvals: { status: string }[]): void {
-  if (approvals.some(request => ['pending', 'rejected', 'modification_requested'].includes(request.status))) {
+  if (hasApprovalHold(approvals)) {
     throw new Error('This plan is waiting for approval or revision; no step was changed.');
   }
 }
@@ -584,13 +588,22 @@ export async function handleViewProgress(args: Record<string, unknown>): Promise
   try {
     const state = saved.runtime.execution;
     execService.restoreExecutionState(state);
+    const progress = execService.getProgress(planId);
+    const dependencyReady = state.ready_steps || [];
+    const approvalHold = hasApprovalHold(saved.runtime.approvals);
+    // The persisted ready list describes dependencies only. Expose actually
+    // executable work using the same approval gate as the mutation handlers.
     return JSON.stringify({
-      success: true, progress: execService.getProgress(planId),
-      ready_steps: state.ready_steps || [], current_steps: state.current_steps || [],
+      success: true,
+      progress: approvalHold && progress ? {
+        ...progress, ready_steps: 0, approval_blocked_steps: dependencyReady.length,
+      } : progress,
+      ready_steps: approvalHold ? [] : dependencyReady, current_steps: state.current_steps || [],
+      ...(approvalHold ? { approval_hold: true, dependency_ready_steps: dependencyReady } : {}),
       run_id: saved.runtime.run_id,
       ...(guarded ? { checkpoint: {
         source: 'recorded_progress', plan_status: state.status,
-        approval_hold: saved.runtime.approvals.some(request => request.status !== 'approved'),
+        approval_hold: approvalHold,
         review_before_editing: true,
       } } : {}),
     }, null, 2);

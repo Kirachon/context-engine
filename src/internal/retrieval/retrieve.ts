@@ -989,6 +989,13 @@ function resolveDenseProvider(
     return createWorkspaceLanceDbVectorRetriever({
       workspacePath,
       embeddingRuntime,
+      observationScope: serviceClient.getVectorSearchScopeKey?.(),
+      isScopeCurrent: serviceClient.captureLookupAccessScope?.(),
+      canReadPath: typeof serviceClient.filterSearchResultsByScope === 'function'
+        ? (relativePath) => serviceClient.filterSearchResultsByScope(
+            [{ path: relativePath, content: '' }], { includePaths: settings.includePaths, excludePaths: settings.excludePaths }
+          ).length === 1
+        : undefined,
     });
   }
 
@@ -1309,7 +1316,7 @@ export async function retrieve(
                   () => runAbortAwareFanoutOperation(
                     flow,
                     `variant:${variant.index}:dense`,
-                    () => denseProvider.search(variant.query, settings.perQueryTopK, { signal: flow.signal }),
+                    () => denseProvider.search(variant.query, settings.perQueryTopK, { signal: flow.signal, originalQuery: query }),
                     settings.timeoutMs,
                     [] as SearchResult[],
                     (error) => {

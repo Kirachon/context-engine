@@ -1,3 +1,4 @@
+import { sliceCodePointBounded } from '../../internal/retrieval/keywordSourceWindow.js';
 /**
  * Structured content builders and text formatters for search tools.
  */
@@ -452,7 +453,7 @@ export function buildSemanticSearchStructuredContent(params: {
         ...(result.relevanceScore !== undefined ? { relevance_score: result.relevanceScore } : {}),
         trace: buildResultTraceEnvelope(result as unknown as ResultTraceCandidate),
         content: result.content,
-        preview: result.content.length > 300 ? `${result.content.substring(0, 300)}...` : result.content,
+        preview: result.content.length > 300 ? `${sliceCodePointBounded(result.content, 0, 300)}...` : result.content,
       })),
     };
   });
@@ -693,7 +694,7 @@ function formatSimpleSearchResults(params: {
       output += `\n\n`;
       output += `Trace: ${formatResultTrace(result as unknown as ResultTraceCandidate)}\n\n`;
       output += '```\n';
-      output += result.content.length > 300 ? `${result.content.substring(0, 300)}...` : result.content;
+      output += result.content.length > 300 ? `${sliceCodePointBounded(result.content, 0, 300)}...` : result.content;
       output += '\n```\n\n';
     }
   }

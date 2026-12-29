@@ -7,7 +7,7 @@ exports[`CI artifacts: scripts/ci/review-diff.ts (deterministic, LLM-off) produc
 - Classification: **feature**
 - CI gate: **PASS**
 
-Classified as feature. Risk 4/5. 1 files changed (+1/-1). 2 deterministic findings.
+Classified as feature. Risk 4/5. 1 files changed (+1/-1). 2 findings. Structural preflight and limited literal checks; behavior not verified.
 
 ## Findings
 
@@ -123,7 +123,7 @@ exports[`CI artifacts: scripts/ci/review-diff.ts (deterministic, LLM-off) produc
   "risk_score": 4,
   "classification": "feature",
   "hotspots": [],
-  "summary": "Classified as feature. Risk 4/5. 1 files changed (+1/-1). 2 deterministic findings.",
+  "summary": "Classified as feature. Risk 4/5. 1 files changed (+1/-1). 2 findings. Structural preflight and limited literal checks; behavior not verified.",
   "findings": [
     {
       "id": "PRE001",
@@ -276,7 +276,7 @@ exports[`CI artifacts: scripts/ci/review-diff.ts (deterministic, LLM-off) produc
       }
     ]
   },
-  "markdown": "## Code Review Summary\\n\\n- Risk: **4/5**\\n- Classification: **feature**\\n- CI gate: **PASS**\\n\\nClassified as feature. Risk 4/5. 1 files changed (+1/-1). 2 deterministic findings.\\n\\n## Findings\\n\\n- **HIGH** \`PRE002\` (architecture) at \`src/a.ts:1\`: Possible public API surface change detected\\n- **MEDIUM** \`PRE001\` (reliability) at \`src/a.ts:1\`: No tests appear to be touched by this change"
+  "markdown": "## Code Review Summary\\n\\n- Risk: **4/5**\\n- Classification: **feature**\\n- CI gate: **PASS**\\n\\nClassified as feature. Risk 4/5. 1 files changed (+1/-1). 2 findings. Structural preflight and limited literal checks; behavior not verified.\\n\\n## Findings\\n\\n- **HIGH** \`PRE002\` (architecture) at \`src/a.ts:1\`: Possible public API surface change detected\\n- **MEDIUM** \`PRE001\` (reliability) at \`src/a.ts:1\`: No tests appear to be touched by this change"
 }"
 `;
 
@@ -287,7 +287,7 @@ exports[`CI artifacts: scripts/ci/review-diff.ts (deterministic, LLM-off) produc
 - Classification: **feature**
 - CI gate: **PASS**
 
-Classified as feature. Risk 4/5. 1 files changed (+1/-1). 2 deterministic findings.
+Classified as feature. Risk 4/5. 1 files changed (+1/-1). 2 findings. Structural preflight and limited literal checks; behavior not verified.
 
 ## Findings
 
@@ -403,7 +403,7 @@ exports[`CI artifacts: scripts/ci/review-diff.ts (deterministic, LLM-off) produc
   "risk_score": 4,
   "classification": "feature",
   "hotspots": [],
-  "summary": "Classified as feature. Risk 4/5. 1 files changed (+1/-1). 2 deterministic findings.",
+  "summary": "Classified as feature. Risk 4/5. 1 files changed (+1/-1). 2 findings. Structural preflight and limited literal checks; behavior not verified.",
   "findings": [
     {
       "id": "PRE001",
@@ -556,7 +556,7 @@ exports[`CI artifacts: scripts/ci/review-diff.ts (deterministic, LLM-off) produc
       }
     ]
   },
-  "markdown": "## Code Review Summary\\n\\n- Risk: **4/5**\\n- Classification: **feature**\\n- CI gate: **PASS**\\n\\nClassified as feature. Risk 4/5. 1 files changed (+1/-1). 2 deterministic findings.\\n\\n## Findings\\n\\n- **HIGH** \`PRE002\` (architecture) at \`src/a.ts:1\`: Possible public API surface change detected\\n- **MEDIUM** \`PRE001\` (reliability) at \`src/a.ts:1\`: No tests appear to be touched by this change"
+  "markdown": "## Code Review Summary\\n\\n- Risk: **4/5**\\n- Classification: **feature**\\n- CI gate: **PASS**\\n\\nClassified as feature. Risk 4/5. 1 files changed (+1/-1). 2 findings. Structural preflight and limited literal checks; behavior not verified.\\n\\n## Findings\\n\\n- **HIGH** \`PRE002\` (architecture) at \`src/a.ts:1\`: Possible public API surface change detected\\n- **MEDIUM** \`PRE001\` (reliability) at \`src/a.ts:1\`: No tests appear to be touched by this change"
 }"
 `;
 
@@ -567,7 +567,7 @@ exports[`CI artifacts: scripts/ci/review-diff.ts (deterministic, LLM-off) produc
 - Classification: **feature**
 - CI gate: **FAIL**
 
-Classified as feature. Risk 2/5. 1 files changed (+1/-0). 2 deterministic findings.
+Classified as feature. Risk 2/5. 1 files changed (+1/-0). 2 findings. Structural preflight and limited literal checks; behavior not verified.
 
 ## Findings
 
@@ -687,7 +687,7 @@ exports[`CI artifacts: scripts/ci/review-diff.ts (deterministic, LLM-off) produc
   "risk_score": 2,
   "classification": "feature",
   "hotspots": [],
-  "summary": "Classified as feature. Risk 2/5. 1 files changed (+1/-0). 2 deterministic findings.",
+  "summary": "Classified as feature. Risk 2/5. 1 files changed (+1/-0). 2 findings. Structural preflight and limited literal checks; behavior not verified.",
   "findings": [
     {
       "id": "SEC001",
@@ -842,6 +842,6 @@ exports[`CI artifacts: scripts/ci/review-diff.ts (deterministic, LLM-off) produc
       }
     ]
   },
-  "markdown": "## Code Review Summary\\n\\n- Risk: **2/5**\\n- Classification: **feature**\\n- CI gate: **FAIL**\\n\\nClassified as feature. Risk 2/5. 1 files changed (+1/-0). 2 deterministic findings.\\n\\n## Findings\\n\\n- **CRITICAL** \`SEC001\` (security) at \`src/a.ts:1\`: No eval() usage in source code\\n- **MEDIUM** \`PRE001\` (reliability) at \`src/a.ts:1\`: No tests appear to be touched by this change\\n\\n## CI Gate Reasons\\n\\n- CRITICAL SEC001: No eval() usage in source code"
+  "markdown": "## Code Review Summary\\n\\n- Risk: **2/5**\\n- Classification: **feature**\\n- CI gate: **FAIL**\\n\\nClassified as feature. Risk 2/5. 1 files changed (+1/-0). 2 findings. Structural preflight and limited literal checks; behavior not verified.\\n\\n## Findings\\n\\n- **CRITICAL** \`SEC001\` (security) at \`src/a.ts:1\`: No eval() usage in source code\\n- **MEDIUM** \`PRE001\` (reliability) at \`src/a.ts:1\`: No tests appear to be touched by this change\\n\\n## CI Gate Reasons\\n\\n- CRITICAL SEC001: No eval() usage in source code"
 }"
 `;

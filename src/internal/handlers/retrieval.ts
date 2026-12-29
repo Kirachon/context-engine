@@ -23,7 +23,7 @@ import type {
 import { getInternalCache } from './performance.js';
 import { handlerMemoScope } from './handlerMemoScope.js';
 
-const RETRIEVE_CACHE_KEY_VERSION = 'v2';
+const RETRIEVE_CACHE_KEY_VERSION = 'v4';
 
 /**
  * Build an EmbeddingRuntimeStatus for quality-warning evaluation.
@@ -305,6 +305,13 @@ export async function internalRetrieveCode(
       }
     }
 
+    if (typeof serviceClient.prioritizeDefinitionEvidence === 'function') {
+      results = await serviceClient.prioritizeDefinitionEvidence(query, results, normalizedOptions?.topK ?? 10, {
+        includePaths: normalizedOptions?.includePaths,
+        excludePaths: normalizedOptions?.excludePaths,
+        signal: options?.signal,
+      });
+    }
     if (serviceClient.isLookupPolicyCurrent?.() === false || accessCurrent?.() === false) results = [];
     const signals = summarizeSignals(results as Array<{ matchType?: string; retrievalSource?: string }>);
     const rankingDiagnostics = buildRankingDiagnostics(results as Array<{

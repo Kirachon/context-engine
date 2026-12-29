@@ -469,53 +469,75 @@ describe('retrieve internal pipeline', () => {
   });
 
   it('caps rerank timeout to the remaining rerank budget headroom', async () => {
-    const serviceClient = {
-      semanticSearch: jest.fn(async () => [
-        { path: 'src/a.ts', content: 'a', relevanceScore: 0.9, lines: '1-2' },
-        { path: 'src/b.ts', content: 'b', relevanceScore: 0.8, lines: '1-2' },
-      ]),
-      localKeywordSearch: jest.fn(async () => []),
-    } as any;
-    const reranker = {
-      id: 'slow-budgeted-reranker',
-      rerank: jest.fn(async (_query: string, candidates: any[]) => {
-        await new Promise((resolve) => setTimeout(resolve, 20));
-        return [candidates[1], candidates[0]];
-      }),
-    };
-    const flow = createRetrievalFlowContext('budget headroom query');
-    flow.startedAtMs = Date.now() - 45;
+    jest.useFakeTimers({ now: 100_000 });
+    try {
+      const serviceClient = {
+        semanticSearch: jest.fn(async () => [
+          { path: 'src/a.ts', content: 'a', relevanceScore: 0.9, lines: '1-2' },
+          { path: 'src/b.ts', content: 'b', relevanceScore: 0.8, lines: '1-2' },
+        ]),
+        localKeywordSearch: jest.fn(async () => []),
+      } as any;
+      const reranker = {
+        id: 'slow-budgeted-reranker',
+        rerank: jest.fn(async (_query: string, candidates: any[]) => {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          return [candidates[1], candidates[0]];
+        }),
+      };
+      const flow = createRetrievalFlowContext('budget headroom query');
+      flow.startedAtMs = Date.now() - 45;
 
-    const results = await retrieve('budget headroom query', serviceClient, {
-      enableExpansion: false,
-      enableLexical: false,
-      enableFusion: false,
-      enableRerank: true,
-      reranker,
-      rerankBudgetMs: 50,
-      rerankTimeoutMs: 100,
-      topK: 5,
-      flow,
-    });
+      let settled = false;
+      const resultPromise = retrieve('budget headroom query', serviceClient, {
+        enableExpansion: false,
+        enableLexical: false,
+        enableFusion: false,
+        enableRerank: true,
+        reranker,
+        rerankBudgetMs: 50,
+        rerankTimeoutMs: 100,
+        topK: 5,
+        flow,
+      }).then((result) => {
+        settled = true;
+        return result;
+      });
 
-    expect(reranker.rerank).toHaveBeenCalledTimes(1);
-    expect(results.map((item) => item.path)).toEqual(['src/a.ts', 'src/b.ts']);
-    expect(flow.metadata).toMatchObject({
-      effectiveRerankTimeoutMs: expect.any(Number),
-      rerankBudgetTimeoutCapped: true,
-    });
-    expect(Number(flow.metadata.effectiveRerankTimeoutMs)).toBeLessThan(100);
-    expect(flow.metadata.budgetGuardrails).toEqual(expect.arrayContaining([
-      expect.objectContaining({
-        stage: 'rerank',
-        reason: 'timeout_cap',
-        budgetMs: 50,
-      }),
-    ]));
-    expect(flow.stages).toEqual(expect.arrayContaining([
-      'budget_guardrail:rerank:timeout_cap',
-      'rerank:fail_open',
-    ]));
+      // Flush async setup without spending any of the five milliseconds left.
+      // Under real-clock coverage instrumentation setup alone can exhaust the
+      // budget, exercising the separately tested skip path rather than this cap.
+      await jest.advanceTimersByTimeAsync(0);
+      expect(reranker.rerank).toHaveBeenCalledTimes(1);
+      expect(flow.metadata.effectiveRerankTimeoutMs).toBe(5);
+      await jest.advanceTimersByTimeAsync(4);
+      expect(settled).toBe(false);
+      await jest.advanceTimersByTimeAsync(1);
+      const results = await resultPromise;
+      expect(results.map((item) => item.path)).toEqual(['src/a.ts', 'src/b.ts']);
+      expect(flow.metadata).toMatchObject({
+        effectiveRerankTimeoutMs: 5,
+        rerankBudgetElapsedMs: 45,
+        rerankBudgetRemainingMs: 5,
+        rerankBudgetTimeoutCapped: true,
+      });
+      expect(Number(flow.metadata.effectiveRerankTimeoutMs)).toBeLessThan(100);
+      expect(flow.metadata.budgetGuardrails).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          stage: 'rerank',
+          reason: 'timeout_cap',
+          budgetMs: 50,
+        }),
+      ]));
+      expect(flow.stages).toEqual(expect.arrayContaining([
+        'budget_guardrail:rerank:timeout_cap',
+        'rerank:fail_open',
+      ]));
+      // Drain the deliberately late provider without leaking fake timers.
+      await jest.advanceTimersByTimeAsync(15);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('fails open when reranker throws', async () => {
@@ -787,7 +809,7 @@ describe('retrieve internal pipeline', () => {
     expect(runA.map((item) => item.path)).toEqual(runB.map((item) => item.path));
   });
 
-  it('memoizes with stable v2 cache keys across option ordering', async () => {
+  it('memoizes with stable v4 cache keys across option ordering', async () => {
     const backing = new Map<string, unknown>();
     const cache = {
       get: jest.fn((key: string) => backing.get(key)),
@@ -822,12 +844,71 @@ describe('retrieve internal pipeline', () => {
     expect(second.flow?.stages).toContain('cache_hit');
     expect(second.flow?.metadata).toMatchObject({
       cacheHit: true,
-      cacheKeyVersion: 'v2',
+      cacheKeyVersion: 'v4',
     });
     expect(serviceClient.semanticSearch).toHaveBeenCalledTimes(1);
-    expect(cache.set).toHaveBeenCalled();
+    expect(cache.set).toHaveBeenCalledTimes(1);
     const firstSetKey = String((cache.set as jest.Mock).mock.calls[0]?.[0] ?? '');
-    expect(firstSetKey).toContain('retrieve:v2:');
+    expect(JSON.parse(firstSetKey)[2]).toMatch(/^retrieve:v4:/);
+    expect(cache.get.mock.calls.map(([key]) => key)).toEqual([firstSetKey, firstSetKey]);
+  });
+
+  it('rejects legacy v2 and v3 cached false hits for an absent exact identifier', async () => {
+    const backing = new Map<string, unknown>();
+    const cache = {
+      get: jest.fn((key: string) => backing.get(key)),
+      set: jest.fn((key: string, value: unknown) => backing.set(key, value)),
+    };
+    setInternalCache(cache as any);
+    const query = 'phantomMemoIdentifier777';
+    const serviceClient = {
+      semanticSearch: jest.fn(async () => []),
+      localKeywordSearch: jest.fn(async () => []),
+    } as any;
+    const options = { topK: 3, enableExpansion: false, enableLexical: false, enableFusion: false };
+    const prime = await internalRetrieveCode(query, serviceClient, options);
+    expect(prime.results).toEqual([]);
+    expect(cache.set).toHaveBeenCalledTimes(1);
+    const v4Key = String(cache.set.mock.calls[0][0]);
+    const v4KeyParts = JSON.parse(v4Key) as [unknown, unknown, string];
+    expect(v4KeyParts[2]).toMatch(/^retrieve:v4:/);
+    const v4Value = backing.get(v4Key) as Record<string, unknown>;
+    backing.delete(v4Key);
+    const legacyEntries = (['v2', 'v3'] as const).map(version => {
+      const legacyKeyParts = [...v4KeyParts] as [unknown, unknown, string];
+      legacyKeyParts[2] = legacyKeyParts[2].replace(/^retrieve:v4:/, 'retrieve:' + version + ':');
+      const legacyKey = JSON.stringify(legacyKeyParts);
+      const staleValue = {
+        ...v4Value,
+        results: [{ path: 'src/legacy-' + version + '-neighbour.ts', content: 'unrelated old hash neighbour', relevanceScore: 0.99 }],
+      };
+      backing.set(legacyKey, staleValue);
+      return { legacyKey, staleValue };
+    });
+    expect(new Set(legacyEntries.map(entry => entry.legacyKey)).size).toBe(2);
+    expect(backing.has(v4Key)).toBe(false);
+    cache.get.mockClear();
+    cache.set.mockClear();
+    serviceClient.semanticSearch.mockClear();
+
+    // Both old results are still present but must never be looked up under v4.
+    const fresh = await internalRetrieveCode(query, serviceClient, {
+      enableFusion: false, enableLexical: false, enableExpansion: false, topK: 3,
+    });
+    expect(cache.get.mock.calls.map(([key]) => key)).toEqual([v4Key]);
+    expect(fresh.results).toEqual([]);
+    expect(fresh.flow?.metadata).toMatchObject({ cacheHit: false });
+    expect(serviceClient.semanticSearch).toHaveBeenCalledTimes(1);
+    expect(cache.set).toHaveBeenCalledTimes(1);
+    expect(cache.set.mock.calls[0][0]).toBe(v4Key);
+    for (const entry of legacyEntries) expect(backing.get(entry.legacyKey)).toBe(entry.staleValue);
+
+    const cached = await internalRetrieveCode(query, serviceClient, options);
+    expect(cached.results).toEqual([]);
+    expect(cached.flow?.metadata).toMatchObject({ cacheHit: true, cacheKeyVersion: 'v4' });
+    expect(serviceClient.semanticSearch).toHaveBeenCalledTimes(1);
+    expect(cache.get.mock.calls.map(([key]) => key)).toEqual([v4Key, v4Key]);
+    for (const entry of legacyEntries) expect(backing.get(entry.legacyKey)).toBe(entry.staleValue);
   });
 
   it('skips internal memoization when bypassCache=true for request safety', async () => {

@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { randomUUID } from 'node:crypto';
 import {
   type DraftSuggestionRecord,
   type DraftSuggestionState,
@@ -84,13 +85,7 @@ function sleepMs(delayMs: number): void {
   }
 }
 
-function withDraftLock<T>(
-  workspacePath: string,
-  sessionId: string,
-  draftId: string,
-  operation: () => T
-): T {
-  const lockPath = getDraftLockFilePath(workspacePath, sessionId, draftId);
+function withFileLock<T>(lockPath: string, operation: () => T): T {
   ensureDraftParentDir(lockPath);
 
   const startedAt = Date.now();
@@ -106,10 +101,14 @@ function withDraftLock<T>(
     }
 
     if (Date.now() - startedAt > 2_000) {
-      throw new Error(`Timed out waiting for draft lock: ${sessionId}/${draftId}`);
+      throw new Error('Timed out waiting for draft review lock.');
     }
     sleepMs(10);
   }
+}
+
+function withDraftLock<T>(workspacePath: string, sessionId: string, draftId: string, operation: () => T): T {
+  return withFileLock(getDraftLockFilePath(workspacePath, sessionId, draftId), operation);
 }
 
 function normalizeStoredRecord(record: DraftSuggestionRecord): DraftSuggestionRecord {
@@ -135,8 +134,40 @@ export class MemorySuggestionStore {
     assertDraftSuggestionSafeForPersistence(record);
     const filePath = getDraftFilePath(this.workspacePath, record.session_id, record.draft_id);
     ensureDraftParentDir(filePath);
-    fs.writeFileSync(filePath, `${JSON.stringify(normalizeStoredRecord(record), null, 2)}\n`, 'utf-8');
+    // A failed write never replaces or truncates the last valid draft receipt.
+    const temporary = `${filePath}.${randomUUID()}.tmp`;
+    try {
+      fs.writeFileSync(temporary, `${JSON.stringify(normalizeStoredRecord(record), null, 2)}\n`, {
+        encoding: 'utf-8', flag: 'wx', mode: 0o600,
+      });
+      fs.renameSync(temporary, filePath);
+    } finally {
+      fs.rmSync(temporary, { force: true });
+    }
     return filePath;
+  }
+
+  /** Serializes review actions, including batch selection, across MCP processes.
+   * Callbacks are synchronous; the lock is never held across asynchronous provider calls. */
+  withReviewLock<T>(operation: () => T): T {
+    return withFileLock(path.join(this.getStorePath(), '.review-action.lock'), operation);
+  }
+
+  replaceDraft(expectedVersion: number, record: DraftSuggestionRecord): DraftSuggestionRecord {
+    return withDraftLock(this.workspacePath, record.session_id, record.draft_id, () => {
+      const current = this.getDraft(record.session_id, record.draft_id);
+      if (!current || (current.store_version ?? 0) !== expectedVersion) {
+        throw new DraftSuggestionVersionConflictError('Draft version changed before edit.');
+      }
+      if (current.promotion_attempt || current.promotion_result ||
+          ['promoted', 'promoted_pending_index', 'dismissed', 'expired'].includes(current.state)) {
+        throw new Error('Cannot edit a terminal draft or a draft with an uncertain promotion.');
+      }
+      const next = { ...record, store_version: expectedVersion + 1,
+        undone_reviewed_at: current.undone_reviewed_at, reviewed_at: current.reviewed_at };
+      this.saveDraft(next);
+      return next;
+    });
   }
 
   getDraft(sessionId: string, draftId: string): DraftSuggestionRecord | null {
@@ -218,6 +249,10 @@ export class MemorySuggestionStore {
     draftId: string;
     idempotencyKey: string;
     promote: (draft: DraftSuggestionRecord) => T;
+    expectedVersion?: number;
+    /** Only clear an interrupted-attempt fence when the durable lane is verified unchanged. */
+    noDurableWriteAfterFailure?: () => boolean;
+    promotionStatus?: (result: T) => { nextState: 'promoted' | 'promoted_pending_index'; indexStatus: 'completed' | 'pending' };
     nextState?: 'promoted' | 'promoted_pending_index';
     indexStatus?: 'completed' | 'pending';
     updatedAt?: string;
@@ -265,14 +300,33 @@ export class MemorySuggestionStore {
         );
       }
 
-      const result = promote(current);
-      const transitioned = transitionDraftSuggestionState(current, nextState, {
+      if (current.promotion_attempt) {
+        throw new Error('Previous promotion outcome is uncertain; review the approved memory before retrying.');
+      }
+      if (args.expectedVersion !== undefined && (current.store_version ?? 0) !== args.expectedVersion) {
+        throw new DraftSuggestionVersionConflictError('Draft version changed before promotion.');
+      }
+
+      // A crash between the durable append and receipt publication must not
+      // enable a duplicate append or a misleading undo. Fence that interval.
+      this.saveDraft({ ...current, promotion_attempt: idempotencyKey });
+      let result: T;
+      try {
+        result = promote(current);
+      } catch (error) {
+        let unchanged = false;
+        try { unchanged = args.noDurableWriteAfterFailure?.() === true; } catch { /* keep fence */ }
+        if (unchanged) this.saveDraft(current);
+        throw error;
+      }
+      const disposition = args.promotionStatus?.(result) ?? { nextState, indexStatus };
+      const transitioned = transitionDraftSuggestionState(current, disposition.nextState, {
         updated_at: updatedAt,
         reviewed_at: current.reviewed_at ?? updatedAt,
         promotion_result: {
           promoted_at: updatedAt ?? new Date().toISOString(),
-          state: nextState,
-          index_status: indexStatus,
+          state: disposition.nextState,
+          index_status: disposition.indexStatus,
         },
       });
 
@@ -301,6 +355,7 @@ export class MemorySuggestionStore {
     const drafts = this.listDrafts();
 
     for (const draft of drafts) {
+      if (draft.promotion_attempt) continue; // Never discard an uncertain durable receipt.
       const expiresAt = draft.expires_at ? Date.parse(draft.expires_at) : Date.parse(draft.updated_at) + this.ttlMs;
       if (Number.isNaN(expiresAt) || expiresAt > cutoff) {
         continue;

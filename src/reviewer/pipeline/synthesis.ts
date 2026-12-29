@@ -6,6 +6,7 @@ import { evaluateFailurePolicy, postProcessFindings } from '../post/normalize.js
 import type { ReviewDiffContext } from '../context/diffContext.js';
 import type { EnterpriseFinding, EnterpriseReviewResult } from '../types.js';
 import type { ReviewAnalyzerResults, ReviewDiffStaticAnalysisMetadata } from './analyzerOrchestrator.js';
+import type { LiteralArithmeticResult } from '../checks/literalArithmetic.js';
 import type { ReviewDiffInput } from '../reviewDiff.js';
 
 const TOOL_VERSION = '1.9.1';
@@ -106,10 +107,11 @@ export function buildReviewDiffResult(args: {
   input: ReviewDiffInput;
   analyzerResults: ReviewAnalyzerResults;
   deterministicFindings: EnterpriseFinding[];
+  literalArithmetic: LiteralArithmeticResult;
   durationMs: number;
   preflightMs: number;
 }): EnterpriseReviewResult {
-  const { context, input, analyzerResults, deterministicFindings, durationMs, preflightMs } = args;
+  const { context, input, analyzerResults, deterministicFindings, literalArithmetic, durationMs, preflightMs } = args;
 
   const confidenceThreshold = input.options?.confidence_threshold ?? 0.55;
   const categories = input.options?.categories;
@@ -149,6 +151,7 @@ export function buildReviewDiffResult(args: {
       linesRemoved: context.parsedDiff.lines_removed,
       hotspots: context.preflight.hotspots,
       findingsCount: limitedFindings.length,
+      preflightOnly: analyzerResults.llmPasses === 0 && analyzerResults.staticAnalyzersExecuted === 0,
     }),
     findings: limitedFindings,
     should_fail: shouldFail,
@@ -158,7 +161,7 @@ export function buildReviewDiffResult(args: {
       lines_added: context.parsedDiff.lines_added,
       lines_removed: context.parsedDiff.lines_removed,
       duration_ms: durationMs,
-      deterministic_checks_executed: context.preflight.deterministic_checks_executed,
+      deterministic_checks_executed: context.preflight.deterministic_checks_executed + (literalArithmetic.executed ? 1 : 0),
       invariants_executed: analyzerResults.invariantsExecuted,
       static_analyzers_executed: analyzerResults.staticAnalyzersExecuted,
       llm_passes_executed: analyzerResults.llmPasses,
@@ -177,7 +180,7 @@ export function buildReviewDiffResult(args: {
     metadata: {
       reviewed_at: new Date().toISOString(),
       tool_version: TOOL_VERSION,
-      warnings: analyzerResults.warnings,
+      warnings: [...analyzerResults.warnings, ...literalArithmetic.warnings],
       llm_model: analyzerResults.llmModel,
     },
   };
@@ -203,7 +206,8 @@ function buildSummary(args: {
   linesRemoved: number;
   hotspots: string[];
   findingsCount: number;
+  preflightOnly: boolean;
 }): string {
   const hotspotsText = args.hotspots.length > 0 ? ` Hotspots: ${args.hotspots.join(', ')}.` : '';
-  return `Classified as ${args.classification}. Risk ${args.riskScore}/5. ${args.filesChanged} files changed (+${args.linesAdded}/-${args.linesRemoved}). ${args.findingsCount} deterministic findings.${hotspotsText}`.trim();
+  return `Classified as ${args.classification}. Risk ${args.riskScore}/5. ${args.filesChanged} files changed (+${args.linesAdded}/-${args.linesRemoved}). ${args.findingsCount} findings.${args.preflightOnly ? ' Structural preflight and limited literal checks; behavior not verified.' : ''}${hotspotsText}`.trim();
 }

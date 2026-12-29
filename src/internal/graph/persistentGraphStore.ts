@@ -1,3 +1,4 @@
+import { analyzeTypeScriptGraphs, supportsTypeScriptGraph, type SyntaxAnalysis } from './typescriptGraph.js';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -30,12 +31,14 @@ export const GRAPH_PAYLOAD_FILE_NAME = 'graph.json';
 // treated as schema drift (graph_rebuild_required) rather than silently
 // read as if the field were merely absent.
 export const GRAPH_ARTIFACT_SCHEMA_VERSION = 2;
-export const GRAPH_ENGINE_VERSION = 'heuristic-symbol-graph-v1';
+export const GRAPH_ENGINE_VERSION = 'syntax-bound-symbol-graph-v2';
 export const GRAPH_ARTIFACT_LAYOUT_VERSION = 1;
 
 export type SupportedGraphLanguage =
   | 'typescript'
   | 'tsx'
+  | 'javascript'
+  | 'jsx'
   | 'python'
   | 'go'
   | 'rust'
@@ -73,6 +76,7 @@ export interface GraphFileRecord {
   path: string;
   hash: string;
   language: SupportedGraphLanguage;
+  call_analysis?: 'syntax' | 'partial' | 'heuristic';
 }
 
 export interface GraphSymbolRecord {
@@ -85,6 +89,9 @@ export interface GraphSymbolRecord {
   start_line: number;
   end_line: number;
   parser_source: string;
+  start_column?: number;
+  exported?: boolean;
+  callable?: boolean;
 }
 
 export interface GraphDefinitionRecord {
@@ -135,6 +142,10 @@ export interface GraphCallEdgeRecord {
   target_symbol_id: string | null;
   target_symbol_name: string;
   confidence: number;
+  column?: number;
+  owner_identity?: string;
+  target_imported_name?: string;
+  syntax?: boolean;
 }
 
 export interface GraphPayloadFile {
@@ -252,6 +263,8 @@ interface GraphSourceFile {
 const SUPPORTED_GRAPH_LANGUAGES: SupportedGraphLanguage[] = [
   'typescript',
   'tsx',
+  'javascript',
+  'jsx',
   'python',
   'go',
   'rust',
@@ -308,13 +321,14 @@ function buildGraphFileId(relativePath: string): string {
   return `file:${normalizePath(relativePath)}`;
 }
 
-function buildGraphSymbolId(symbol: Pick<GraphSymbolRecord, 'path' | 'name' | 'kind' | 'start_line' | 'end_line'>): string {
+function buildGraphSymbolId(symbol: Pick<GraphSymbolRecord, 'path' | 'name' | 'kind' | 'start_line' | 'end_line' | 'start_column'>): string {
   return `symbol:${stableHash({
     path: normalizePath(symbol.path),
     name: symbol.name,
     kind: symbol.kind,
     start_line: symbol.start_line,
     end_line: symbol.end_line,
+    start_column: symbol.start_column,
   })}`;
 }
 
@@ -764,6 +778,55 @@ function buildReferencesAndCalls(
   return { references, call_edges: callEdges };
 }
 
+function buildSyntaxRecords(
+  relativePath: string, language: SupportedGraphLanguage, syntax: SyntaxAnalysis,
+  chunkSymbols: GraphSymbolRecord[]
+): { symbols: GraphSymbolRecord[]; imports: GraphImportRecord[]; references: GraphReferenceRecord[]; call_edges: GraphCallEdgeRecord[] } {
+  const represented = new Map(chunkSymbols.map(row => [row.name + ':' + row.start_line, row]));
+  const byKey = new Map<number, GraphSymbolRecord>();
+  for (const declaration of syntax.symbols) {
+    const old = represented.get(declaration.name + ':' + declaration.line);
+    // Avoid materializing every local temporary variable; preserve declarations
+    // already indexed, and add exact function/arrow/method ownership.
+    if (declaration.kind === 'const' && !declaration.callable && !old && !declaration.exported) continue;
+    const row: GraphSymbolRecord = {
+      id: '', file_id: buildGraphFileId(relativePath), path: relativePath,
+      language, name: declaration.name, kind: declaration.kind, start_line: declaration.line,
+      end_line: declaration.endLine, start_column: declaration.column,
+      parser_source: 'typescript-ast', exported: declaration.exported, callable: declaration.callable,
+    };
+    // Preserve the opt-in tree-sitter proof marker only when both real syntax
+    // parsers agree; other syntax records never claim tree-sitter provenance.
+    if (old?.parser_source === TREE_SITTER_CHUNK_PARSER_ID &&
+        old.end_line === row.end_line && old.kind === row.kind) row.parser_source = old.parser_source;
+    row.id = buildGraphSymbolId(row); byKey.set(declaration.key, row);
+  }
+  const symbols = [...byKey.values()].sort((a,b) => a.start_line-b.start_line || (a.start_column ?? 0)-(b.start_column ?? 0));
+  const imports = syntax.imports.map(row => ({
+    id: buildGraphEdgeId('import', {relativePath, ...row}), path: relativePath, language,
+    line: row.line, source: row.source, imported_name: row.imported, local_name: row.local,
+  }));
+  const references = syntax.references.flatMap(row => {
+    const target = row.localKey === undefined ? undefined : byKey.get(row.localKey);
+    if (!target && !row.imported) return [];
+    return [{ id: buildGraphEdgeId('ref', {relativePath, line:row.line, column:row.column, name:row.name}),
+      path: relativePath, language, line: row.line, symbol_name: row.name,
+      symbol_id: target?.id ?? null, source_symbol_id: row.ownerKey === undefined ? null : byKey.get(row.ownerKey)?.id ?? null,
+      confidence: target ? 1 : 0.7 }];
+  });
+  const call_edges = syntax.complete ? syntax.calls.flatMap(row => {
+    const target = row.localKey === undefined ? undefined : byKey.get(row.localKey);
+    if (!target && !row.imported) return [];
+    return [{ id: buildGraphEdgeId('call', {relativePath, line:row.line, column:row.column, name:row.name}),
+      path: relativePath, language, line: row.line, column:row.column, syntax: true,
+      owner_identity: row.ownerIdentity,
+      target_symbol_id: target?.id ?? null, target_symbol_name: row.name, target_imported_name: row.imported?.imported,
+      source_symbol_id: row.ownerKey === undefined ? null : byKey.get(row.ownerKey)?.id ?? null,
+      confidence: target ? 1 : 0.7 }];
+  }) : [];
+  return { symbols, imports, references, call_edges };
+}
+
 function buildDefinitions(symbols: GraphSymbolRecord[]): GraphDefinitionRecord[] {
   return symbols.map((symbol) => ({
     id: buildGraphEdgeId('def', {
@@ -1203,10 +1266,18 @@ export function createWorkspacePersistentGraphStore(
     const previous = !refreshOptions?.forceRebuild && snapshot.graph_status === 'ready'
       && JSON.stringify(snapshot.feature_flags_snapshot) === JSON.stringify(featureFlagsSnapshot)
       ? payloadCache : null;
+    const previousFilesByPath = new Map(previous?.files.map(row => [row.path, row]) ?? []);
     const nextParsedFiles: typeof parsedFiles = new Map();
     const reused = new Set<string>();
 
-    for (const sourceFile of sourceFiles) {
+    // Bound the compiler program and source buffers by documents and bytes.
+    // Unchanged files never enter this batch; each verified changed document
+    // is parsed once and discarded immediately after its graph rows are made.
+    const pendingSyntax = new Map<string, { content: string; syntax: SyntaxAnalysis }>();
+    const MAX_SYNTAX_BATCH_FILES = 24;
+    const MAX_SYNTAX_BATCH_BYTES = 2 * 1024 * 1024;
+    for (let sourceIndex=0; sourceIndex<sourceFiles.length; sourceIndex++) {
+      const sourceFile = sourceFiles[sourceIndex];
       if (!sourceFile.language) {
         unsupportedFiles += 1;
         continue;
@@ -1216,12 +1287,13 @@ export function createWorkspacePersistentGraphStore(
       if (!rawHash) {
         return applyDegradedRefresh('degraded', 'graph_partial', workspaceFingerprint, featureFlagsSnapshot);
       }
-      files.push({
+      const graphFile: GraphFileRecord = {
         id: buildGraphFileId(sourceFile.path),
         path: sourceFile.path,
         hash: sourceFile.hash,
         language: sourceFile.language,
-      });
+      };
+      files.push(graphFile);
       nextParsedFiles.set(sourceFile.path, { rawHash, symbolOffset: symbols.length });
 
       // Graph v1 resolves symbols and imports within one file. Definitions
@@ -1230,6 +1302,7 @@ export function createWorkspacePersistentGraphStore(
       const prior = parsedFiles.get(sourceFile.path);
       if (previous && prior?.rawHash === rawHash) {
         reused.add(sourceFile.path);
+        graphFile.call_analysis = previousFilesByPath.get(sourceFile.path)?.call_analysis;
         for (let i = prior.symbolOffset; previous.symbols[i]?.path === sourceFile.path; i++) {
           symbols.push(previous.symbols[i]);
           definitions.push(previous.definitions[i]);
@@ -1239,8 +1312,28 @@ export function createWorkspacePersistentGraphStore(
 
       let content: string;
       let chunks: ChunkRecord[];
+      let syntax: SyntaxAnalysis | undefined;
       try {
-        content = readVerifiedSource(workspacePath, sourceFile.path, rawHash);
+        if (supportsTypeScriptGraph(sourceFile.path)) {
+          if (!pendingSyntax.has(sourceFile.path)) {
+            const batch: Array<{file: string; content: string}> = [];
+            let bytes=0;
+            for (let j=sourceIndex; j<sourceFiles.length && batch.length<MAX_SYNTAX_BATCH_FILES && bytes<MAX_SYNTAX_BATCH_BYTES; j++) {
+              const item=sourceFiles[j];
+              if (!item.language || !supportsTypeScriptGraph(item.path)) continue;
+              const hash=collected.rawHashes.get(item.path);
+              if (!hash) throw new Error('Missing verified source hash');
+              if (previous && parsedFiles.get(item.path)?.rawHash === hash) continue;
+              const text=readVerifiedSource(workspacePath,item.path,hash);
+              batch.push({file:item.path,content:text}); bytes+=Buffer.byteLength(text,'utf8');
+            }
+            const analysed=analyzeTypeScriptGraphs(batch);
+            for (const item of batch) pendingSyntax.set(item.file,{content:item.content,syntax:analysed.get(item.file)!});
+          }
+          const ready=pendingSyntax.get(sourceFile.path);
+          if (!ready) throw new Error('Missing verified syntax batch result');
+          ({content,syntax}=ready); pendingSyntax.delete(sourceFile.path);
+        } else content = readVerifiedSource(workspacePath, sourceFile.path, rawHash);
         chunks = chunkParser.parse(content, { path: sourceFile.path });
       } catch {
         // A partial replacement must not erase the last good artifacts or
@@ -1248,9 +1341,12 @@ export function createWorkspacePersistentGraphStore(
         return applyDegradedRefresh('degraded', 'graph_partial', workspaceFingerprint, featureFlagsSnapshot);
       }
 
-      const fileSymbols = buildSymbolsFromChunks(sourceFile.path, sourceFile.language, chunks);
-      const fileImports = getImportRecords(sourceFile.path, sourceFile.language, content);
-      const fileReferencesAndCalls = buildReferencesAndCalls(
+      const chunkSymbols = buildSymbolsFromChunks(sourceFile.path, sourceFile.language, chunks);
+      const syntaxRecords = syntax ? buildSyntaxRecords(sourceFile.path, sourceFile.language, syntax, chunkSymbols) : undefined;
+      graphFile.call_analysis = syntax ? syntax.complete ? 'syntax' : 'partial' : 'heuristic';
+      const fileSymbols = syntaxRecords?.symbols ?? chunkSymbols;
+      const fileImports = syntaxRecords?.imports ?? getImportRecords(sourceFile.path, sourceFile.language, content);
+      const fileReferencesAndCalls = syntaxRecords ?? buildReferencesAndCalls(
         sourceFile.path, sourceFile.language, content, fileSymbols, fileImports
       );
       symbols.push(...fileSymbols);

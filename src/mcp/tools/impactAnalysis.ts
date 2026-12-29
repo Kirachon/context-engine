@@ -55,6 +55,7 @@ type CallRelationshipsResult = {
     graphStatus?: string;
     fallbackReason?: string | null;
     graphDegradedReason?: string | null;
+    coverage?: { direct_scope: string; complete: false; possibly_truncated: boolean; distinct_caller_owners: number | null; unresolved_and_external_excluded: boolean };
   };
   callers: Array<{ file: string; line: number; snippet: string; score: number; callerSymbol?: string }>;
   callees: Array<{ file: string; line: number; snippet: string; score: number; calleeSymbol: string }>;
@@ -247,6 +248,13 @@ export function buildImpactAnalysisStructuredContent(params: {
         call_relationships: params.relationshipDiagnostics,
       },
       test_reference_lookup: params.testLookup ?? 'not_needed',
+      risk_may_underestimate_due_to_omissions: true,
+      risk_may_overestimate_due_to_ambiguous_references: true,
+      risk_score_scope: 'observed_evidence_not_a_complete_change_risk_estimate',
+      direct_caller_count_means: 'observed_call_sites_not_distinct_owners',
+      distinct_direct_caller_owners: relationshipReceipt?.coverage?.distinct_caller_owners ?? null,
+      call_coverage: relationshipReceipt?.coverage ?? { complete: false, direct_scope: 'unknown' },
+      coverage_limitations: 'Direct bound calls only; dynamic dispatch, unresolved imports, external and built-in calls, scope and top-k may omit impact. Risk is based only on returned evidence.',
       diagnostics_attribution: 'aggregate_navigation_receipts_are_best_effort_on_shared_clients;_candidate_evidence_uses_result_owned_receipts',
       test_candidates_are: 'observed_name_or_call_matches_not_proof_of_test_coverage',
       symbol_identity: 'name_based_matches_may_refer_to_different_same_named_declarations',

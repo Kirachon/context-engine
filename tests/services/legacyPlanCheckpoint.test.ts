@@ -160,7 +160,10 @@ describe('previous local bookmark checkpoint compatibility', () => {
     const request=await parse(handleRequestApproval({plan_id:id,step_numbers:[2]}));
     const before=read();await expect(handleStartStep({plan_id:id,step_number:2})).rejects.toThrow(/approval/i);
     expect(read()).toBe(before);
+    expect(await parse(handleViewProgress({plan_id:id}))).toMatchObject({ready_steps:[],dependency_ready_steps:[2],approval_hold:true});
+    expect(read()).toBe(before);
     expect((await parse(handleRespondApproval({request_id:request.request.id,action:'approve'}))).success).toBe(true);
+    expect(await parse(handleViewProgress({plan_id:id}))).toMatchObject({ready_steps:[2],progress:{ready_steps:1}});
     expect((await parse(handleStartStep({plan_id:id,step_number:2}))).success).toBe(true);
   });
 });

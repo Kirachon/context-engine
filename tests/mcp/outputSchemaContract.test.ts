@@ -130,6 +130,8 @@ describe('output schema contract utilities', () => {
       lastIndexed: '2025-01-11T00:00:00.000Z',
       fileCount: 42,
       isStale: false,
+      retrievalProvider: 'local_native',
+      vectorSearch: { state: 'ready', backend: 'hash', successfulSearches: 3 },
       embeddingRuntime: {
         state: 'degraded',
         configured: {
