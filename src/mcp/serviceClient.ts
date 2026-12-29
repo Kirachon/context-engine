@@ -31,7 +31,7 @@ import { checkPathEligibility } from '../internal/discovery/discoveryManifest.js
 import { compileIgnoreRules, IgnoreGlobMatcher, isPrivatePlanStorePath, PRIVATE_PLAN_STORE_DIRECTORY_NAMES, type CompiledIgnoreRules } from '../internal/discovery/ignoreCompiler.js';
 import { incCounter, observeDurationMs, setGauge } from '../metrics/metrics.js';
 import { formatRequestLogPrefix } from '../telemetry/requestContext.js';
-import { assertPathInsideWorkspace, resolveRealPathInsideWorkspace } from '../workspace/pathValidation.js';
+import { assertPathInsideWorkspace } from '../workspace/pathValidation.js';
 import type { RootsManager } from './roots/rootsManager.js';
 import type { ClientCapabilitiesManager } from './capabilities/clientCapabilities.js';
 import { evaluateStartupAutoIndex } from './tooling/indexFreshness.js';
@@ -2093,7 +2093,7 @@ export class ContextServiceClient {
       Boolean(current && current === indexed);
   }
 
-  private isLookupPathAllowed(filePath: string): boolean {
+  private isLookupPathAllowed(filePath: string, sourceScope?: { root: string; privacy: string }): boolean {
     const lookupRelative = path.relative(this.workspacePath, path.resolve(this.workspacePath, filePath));
     if (isProtectedSourcePath(lookupRelative) || isApprovedMemoryStatePath(lookupRelative)) return false;
     if (this.rootsManager?.isRelativePathAllowed(filePath) === false) return false;
@@ -2101,16 +2101,16 @@ export class ContextServiceClient {
       // An older index may point through an alias which now names a protected file.
       try {
         const abs = this.validateFilePath(filePath);
-        return !fs.existsSync(abs) || !isProtectedSourcePath(path.relative(fs.realpathSync.native(this.workspacePath),
-          resolveRealPathInsideWorkspace(this.workspacePath, abs)));
+        if (!fs.existsSync(abs)) return true;
+        this.resolveReadableSourcePath(filePath, sourceScope);
+        return true;
       } catch { return false; }
     }
     if (!this.lookupPolicyVerified) return false;
     try {
-      const fullPath = this.validateFilePath(filePath);
-      const relative = path.relative(this.workspacePath, fullPath);
+      const relative = lookupRelative;
       if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return false;
-      const safe = this.resolveReadableSourcePath(filePath);
+      const safe = this.resolveReadableSourcePath(filePath, sourceScope);
       if (!fs.statSync(safe).isFile()) return false;
       const segments = relative.split(path.sep);
       let current = '';
@@ -2130,7 +2130,10 @@ export class ContextServiceClient {
   public filterSearchResultsByScope<T extends SearchResult>(results: T[], scope?: PathScopeOptions): T[] {
     const normalizedScope = this.normalizePathScopeOptions(scope);
     if (!this.isLookupPolicyCurrent()) return [];
-    const allowed = results.filter(result => this.isLookupPathAllowed(result.path));
+    let sourceScope: { root: string; privacy: string };
+    try { sourceScope = this.captureSourceReadScope(); } catch { return []; }
+    const allowed = results.filter(result => this.isLookupPathAllowed(result.path, sourceScope));
+    try { this.assertSourceReadScope(sourceScope); } catch { return []; }
     return normalizedScope ? filterEntriesByPathScope(allowed, normalizedScope) : allowed;
   }
 
@@ -2236,8 +2239,7 @@ export class ContextServiceClient {
       const cached = sharedFallbackFileContentCache.get(candidatePath);
       if (cached && cached.workspacePath === workspacePath && cached.corpus === corpus) {
         try {
-          const safeFullPath = resolveRealPathInsideWorkspace(this.workspacePath, candidatePath);
-          if (isProtectedSourcePath(path.relative(fs.realpathSync(this.workspacePath), safeFullPath))) return null;
+          const safeFullPath = this.resolveReadableSourcePath(filePath);
           const stats = fs.statSync(safeFullPath);
           if (
             (Date.now() - cached.cachedAt) <= FALLBACK_DISCOVER_FILES_CACHE_TTL_MS
@@ -2261,8 +2263,7 @@ export class ContextServiceClient {
     if (cacheable && !signal?.aborted
         && generation === this.keywordFallbackSearchCacheGeneration && scope === watchedScope(this)) {
       try {
-        const fullPath = this.validateFilePath(filePath);
-        const safeFullPath = resolveRealPathInsideWorkspace(this.workspacePath, fullPath);
+        const safeFullPath = this.resolveReadableSourcePath(filePath);
         const stats = fs.statSync(safeFullPath);
         if (stats.size <= MAX_FILE_SIZE) {
           if (sharedFallbackFileContentCache.size >= MAX_SHARED_FALLBACK_FILE_CONTENT_ENTRIES) {
@@ -2544,7 +2545,9 @@ export class ContextServiceClient {
 
     let indexedState: IndexStateFile;
     let eligibleFiles: string[];
+    let sourceScope: { root: string; privacy: string };
     try {
+      sourceScope = this.captureSourceReadScope();
       const loaded = store.loadWithMetadata({ forUpdate: true });
       if ((!loaded.revision && this.indexStatus.lastIndexed) || loaded.metadata.unsupported_schema_version !== undefined) {
         return markIncomplete();
@@ -2558,13 +2561,14 @@ export class ContextServiceClient {
     const indexedFiles = indexedState.files;
     const currentFiles: Record<string, { hash: string }> = {};
     for (const relativePath of eligibleFiles) {
-      const result = this.readFileContents(relativePath, indexedFiles[relativePath]?.hash);
+      const result = this.readFileContents(relativePath, indexedFiles[relativePath]?.hash, sourceScope);
       if (result.outcome === 'read_error') return markIncomplete();
       if (result.content !== null) {
         currentFiles[relativePath] = { hash: this.hashContent(result.content) };
       }
     }
 
+    try { this.assertSourceReadScope(sourceScope); } catch { return markIncomplete(); }
     if (localPatterns) {
       try {
         this.checkLocalIgnorePatterns(localPatterns);
@@ -3215,9 +3219,9 @@ export class ContextServiceClient {
   }
 
   /** Synchronous status must hash the same representation as the index writer. */
-  private readFileContents(relativePath: string, indexedHash?: string): FileReadResult {
+  private readFileContents(relativePath: string, indexedHash?: string, sourceScope?: { root: string; privacy: string }): FileReadResult {
     try {
-      const fullPath = this.resolveReadableSourcePath(relativePath);
+      const fullPath = this.resolveReadableSourcePath(relativePath, sourceScope, true);
       const stats = fs.statSync(fullPath);
       if (!stats.isFile()) return { content: null, outcome: 'read_error', skipReason: 'read_error' };
       if (stats.size <= MAX_FILE_SIZE) {
@@ -3245,11 +3249,11 @@ export class ContextServiceClient {
   }
 
   private async readFileContentsAsync(
-    relativePath: string, signal?: AbortSignal
+    relativePath: string, signal?: AbortSignal, sourceScope?: { root: string; privacy: string }
   ): Promise<FileReadResult> {
     try {
       throwIfAborted(signal);
-      const fullPath = this.resolveReadableSourcePath(relativePath);
+      const fullPath = this.resolveReadableSourcePath(relativePath, sourceScope, true);
       const stats = await fs.promises.stat(fullPath);
       throwIfAborted(signal);
       if (!stats.isFile()) throw new Error(`Indexable path is not a regular file: ${relativePath}`);
@@ -4366,8 +4370,10 @@ export class ContextServiceClient {
     const startTime = Date.now();
     const rootManager = this.rootsManager;
     const allowedRoots = rootManager?.getAllowedRoots();
+    const sourceScope = this.captureSourceReadScope();
     const checkCancelled = () => {
       throwIfAborted(options?.signal);
+      if (sourceScope.privacy !== protectedPathFingerprint()) throw new Error('Protected paths changed during indexing. Previous index preserved.');
       if (rootManager !== this.rootsManager || allowedRoots !== rootManager?.getAllowedRoots() ||
           rootManager?.isRefreshPending?.()) throw new Error(ROOTS_INTERRUPTED_INDEX);
       if (options?.isCancelled?.()) {
@@ -4412,8 +4418,7 @@ export class ContextServiceClient {
     for (const discoveredPath of filePaths) {
       const relativePath = indexPathKey(discoveredPath);
       checkCancelled();
-      if (rules) resolveRealPathInsideWorkspace(this.workspacePath, this.validateFilePath(relativePath));
-      const readResult = await this.readFileContentsAsync(relativePath, options?.signal);
+      const readResult = await this.readFileContentsAsync(relativePath, options?.signal, sourceScope);
       checkCancelled();
       if (readResult.content === null) {
         if (readResult.outcome === 'read_error') {
@@ -4449,6 +4454,7 @@ export class ContextServiceClient {
     }
 
     checkCancelled();
+    this.assertSourceReadScope(sourceScope);
     if (policy && (scope !== watchedScope(this) || policy.readRules().ruleFingerprint !== rules?.ruleFingerprint)) {
       throw new Error('Watcher scope or rule files changed during discovery');
     }
@@ -4466,10 +4472,11 @@ export class ContextServiceClient {
           this.checkLocalIgnorePatterns(localPatterns);
         }
         checkCancelled();
+        this.assertSourceReadScope(sourceScope);
       } });
     } else {
       // Without a JSON state store, the marker is the primary artifact.
-      this.writeLocalNativeStateMarker(indexedAtIso, checkCancelled, filePaths.length - skipped);
+      this.writeLocalNativeStateMarker(indexedAtIso, () => { checkCancelled(); this.assertSourceReadScope(sourceScope); }, filePaths.length - skipped);
     }
     // No await between the last validation, atomic state replace and the
     // in-process revision swap. Search continues on the prior rules until here.
@@ -4513,6 +4520,7 @@ export class ContextServiceClient {
     const rootManager = this.rootsManager;
     const allowedRoots = rootManager?.getAllowedRoots();
     if (rootManager?.isRefreshPending?.()) throw new Error('Workspace roots refresh is pending; previous index preserved.');
+    const sourceScope = this.captureSourceReadScope();
     const policy = watchedPolicy(this);
     const rules = policy?.rules;
     const scope = watchedScope(this);
@@ -4623,9 +4631,8 @@ export class ContextServiceClient {
     let identicalTextFiles = 0;
 
     for (const relativePath of normalizedPaths) {
-      if (rules) resolveRealPathInsideWorkspace(this.workspacePath, this.validateFilePath(relativePath));
       if (shouldCheckNoop) observedIdentities.set(relativePath, sourceIdentity(relativePath));
-      const readResult = await this.readFileContentsAsync(relativePath);
+      const readResult = await this.readFileContentsAsync(relativePath, undefined, sourceScope);
       if (shouldCheckNoop && observedIdentities.get(relativePath) !== sourceIdentity(relativePath)) {
         throw new Error('Source identity changed during the incremental check. Retry indexing.');
       }
@@ -4660,6 +4667,7 @@ export class ContextServiceClient {
     }
 
     const checkScope = () => {
+      this.assertSourceReadScope(sourceScope);
       if (scope !== watchedScope(this) || rootManager !== this.rootsManager ||
           allowedRoots !== rootManager?.getAllowedRoots() || rootManager?.isRefreshPending?.()) {
         throw new Error('Workspace roots or watcher scope changed during update');
@@ -7422,16 +7430,39 @@ export class ContextServiceClient {
   /**
    * Get file contents with security checks
    */
-  private resolveReadableSourcePath(filePath: string): string {
+  // Native realpath avoids Node's JavaScript walk of every path component
+  // (particularly expensive on Windows). Capture the root once per operation,
+  // but resolve every actual file and revalidate the root before publication.
+  private captureSourceReadScope(): { root: string; privacy: string } {
+    return { root: fs.realpathSync.native(this.workspacePath), privacy: protectedPathFingerprint() };
+  }
+
+  private assertSourceReadScope(scope: { root: string; privacy: string }): void {
+    if (scope.privacy !== protectedPathFingerprint() || path.relative(scope.root, fs.realpathSync.native(this.workspacePath))) {
+      throw new Error('Workspace identity or protected paths changed during source reads.');
+    }
+  }
+
+  private resolveReadableSourcePath(filePath: string, scope?: { root: string; privacy: string }, regularPath = false): string {
     const fullPath = this.validateFilePath(filePath);
     const check = (relative: string) => {
       if (isPrivatePlanStorePath(relative)) throw new Error('Private plan storage is not source code. Use the plan tools.');
       if (isProtectedSourcePath(relative)) throw new Error('Path is protected by workspace read policy.');
     };
-    check(path.relative(this.workspacePath, fullPath));
-    if (!fs.existsSync(fullPath)) throw new Error(`File not found: ${filePath}`);
-    const real = resolveRealPathInsideWorkspace(this.workspacePath, fullPath);
-    check(path.relative(fs.realpathSync(this.workspacePath), real));
+    const relative = path.relative(this.workspacePath, fullPath);
+    check(relative);
+    const root = scope?.root ?? fs.realpathSync.native(this.workspacePath);
+    if (scope && scope.privacy !== protectedPathFingerprint()) throw new Error('Protected paths changed during source reads.');
+    let real: string;
+    try { real = fs.realpathSync.native(fullPath); } catch (error) {
+      if (['ENOENT','ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) throw new Error(`File not found: ${filePath}`);
+      throw error;
+    }
+    assertPathInsideWorkspace(root, real);
+    check(path.relative(root, real));
+    // Source discovery never indexes links. A path replaced by a symlink or
+    // junction between the directory walk and read must not become eligible.
+    if (regularPath && path.relative(path.resolve(root, relative), real)) throw new Error('Indexable path is not a regular workspace path.');
     return real;
   }
 

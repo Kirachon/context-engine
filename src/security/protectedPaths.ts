@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { Minimatch } from 'minimatch';
 
 // These basename patterns are case-insensitive, deny-only and apply at any depth.
 // Keep the git pathspecs and the filesystem checks generated from the same set.
@@ -10,7 +9,11 @@ const names = ['.git', '.ssh', '.aws', '.gnupg', '.env', '.env.*', '*.pem', '*.k
   '.context-engine-*cache*.json', '.augment-*cache*.json', '.context-engine-*index*', '.augment-*index*',
   '.context-engine-graph', '.context-engine-graph*.json', '.context-engine-lancedb', '.context-engine-discovery-manifest*.json'];
 const fixed = new Set(names.filter(name => !name.includes('*')));
-const compiled = names.filter(name => name.includes('*')).map(name => new Minimatch(name, { dot: true, nocase: true }));
+// Names are fixed internal basename patterns, with only '*' as a wildcard.
+// Compile these into one anchored regex; all candidates are already lowercased.
+const escaped = (value: string) => value.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
+const wildcards = new RegExp('^(?:' + names.filter(name => name.includes('*'))
+  .map(name => name.split('*').map(escaped).join('[\\s\\S]*')).join('|') + ')$');
 const canon = (s: string): string => s.replace(/\\/g, '/').toLowerCase().split('/').map(n => n.replace(/[. ]+$/, '')).join('/');
 const invalid = () => new Error('Invalid CE_PROTECTED_PATHS: expected a JSON array of literal workspace-relative paths. Source reads are blocked.');
 let last: { raw?: string; paths: string[]; fingerprint: string } | undefined;
@@ -36,7 +39,7 @@ export function isProtectedSourcePath(relative: string): boolean {
   const { paths } = policy();
   const normalized = canon(relative);
   return normalized.includes(':') || paths.some(p => normalized === p || normalized.startsWith(p + '/')) ||
-    normalized.split('/').some(n => fixed.has(n) || compiled.some(m => m.match(n)));
+    normalized.split('/').some(n => fixed.has(n) || wildcards.test(n));
 }
 
 /** Caller uses these for trusted Git status/show/diff commands only. */

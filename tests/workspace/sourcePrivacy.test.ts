@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { legacyCheckpointScope } from '../../src/mcp/services/legacyPlanCheckpoint.js';
 import { handleReviewGitDiff } from '../../src/mcp/tools/gitReview.js';
 import { internalContextBundle } from '../../src/internal/handlers/context.js';
+import { FEATURE_FLAGS } from '../../src/config/features.js';
 import { ContextServiceClient } from '../../src/mcp/serviceClient.js';
 import { RootsManager } from '../../src/mcp/roots/rootsManager.js';
 import { getGitStatus, getStagedDiff } from '../../src/mcp/utils/gitUtils.js';
@@ -123,13 +124,16 @@ it('drops a Git review whose caller grant was replaced while the review was runn
 it('rechecks an earlier local index, cache and graph after a stricter launch profile', async () => {
   const names = ['CONTEXT_ENGINE_OFFLINE_ONLY','CE_RETRIEVAL_PROVIDER'] as const;
   const saved = names.map(k=>process.env[k]);
+  const oldFlag = FEATURE_FLAGS.index_state_store;
   try {
+    FEATURE_FLAGS.index_state_store = true;
     process.env.CONTEXT_ENGINE_OFFLINE_ONLY='1'; process.env.CE_RETRIEVAL_PROVIDER='local_native';
     write('notes/term.ts','export function fictionalLarchInvoice() { return 777; }');
     write('general.ts','export const ordinaryFixture = 42;');
     const old = new ContextServiceClient(root);
     await old.indexWorkspace();
-    old.getIndexStatus();
+    expect(old.getIndexStatus().isStale).toBe(false);
+    expect((await old.getGraphNavigationSnapshot()).payload?.files.map(f=>f.path) ?? []).toContain('notes/term.ts');
     expect(JSON.stringify(await internalContextBundle('fictionalLarchInvoice',old,{includeMemories:false}))).toContain('notes/term.ts');
     process.env.CE_PROTECTED_PATHS='["notes"]';
     for (const client of [old,new ContextServiceClient(root)]) {
@@ -143,7 +147,42 @@ it('rechecks an earlier local index, cache and graph after a stricter launch pro
     write('.context-engine/context-packs/fixture.json');
     await expect(old.getFile('.context-engine/context-packs/fixture.json')).rejects.toThrow(/protected/);
   } finally {
+    FEATURE_FLAGS.index_state_store = oldFlag;
     names.forEach((k,i)=>{ if(saved[i]===undefined) delete process.env[k]; else process.env[k]=saved[i]; });
+  }
+});
+
+it('preserves the old index when a discovered directory becomes an alias or the protected profile changes mid-read', async () => {
+  const oldStore = FEATURE_FLAGS.index_state_store;
+  FEATURE_FLAGS.index_state_store = true;
+  try {
+    write('dir/read.ts','export const originalRegular = 1;');
+    write('other/read.ts','export const independentRegular = 2;');
+    const client = new ContextServiceClient(root);
+    expect((await client.indexWorkspace()).errors).toEqual([]);
+    const file = path.join(root,'.context-engine-index-state.json');
+    const old = fs.readFileSync(file,'utf8');
+    const subject = client as any;
+    const read = subject.readFileContentsAsync.bind(client);
+    const spy = jest.spyOn(subject,'readFileContentsAsync');
+    spy.mockImplementationOnce(async (...args: unknown[]) => {
+      fs.renameSync(path.join(root,'dir'),path.join(root,'parked'));
+      fs.symlinkSync(path.join(root,'other'),path.join(root,'dir'),'junction');
+      return read(...args);
+    });
+    expect((await client.indexWorkspace({force:true})).errors).not.toHaveLength(0);
+    expect(fs.readFileSync(file,'utf8')).toBe(old);
+    fs.unlinkSync(path.join(root,'dir'));
+    fs.renameSync(path.join(root,'parked'),path.join(root,'dir'));
+    spy.mockImplementationOnce(async (...args: unknown[]) => {
+      const result = await read(...args);
+      process.env.CE_PROTECTED_PATHS = '["dir"]';
+      return result;
+    });
+    expect((await client.indexWorkspace({force:true})).errors.join(' ')).toMatch(/protected/i);
+    expect(fs.readFileSync(file,'utf8')).toBe(old);
+  } finally {
+    FEATURE_FLAGS.index_state_store = oldStore;
   }
 });
 
