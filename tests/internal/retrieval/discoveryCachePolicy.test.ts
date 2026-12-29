@@ -46,18 +46,20 @@ describe('retrieval discovery cache policy identity', () => {
   });
 
   it('keeps directory exclusions and hidden-entry allowlists independent', async () => {
-    for (const folder of ['private', '.visible']) {
+    for (const folder of ['ordinary-subtree', '.visible', 'private']) {
       fs.mkdirSync(path.join(workspacePath, folder));
       fs.writeFileSync(path.join(workspacePath, folder, 'file.ts'), 'export {};');
     }
     const manifests = await Promise.all([
-      resolve({}), resolve({ additionalExcludedDirectoryNames: ['private'] }),
+      resolve({}), resolve({ additionalExcludedDirectoryNames: ['ordinary-subtree'] }),
       resolve({ additionalHiddenAllowlist: ['.visible'] }),
+      resolve({ additionalPatterns: ['!private/', '!private/**'] }),
     ]);
     const paths = manifests.map((m) => m.files.map((f) => f.path).sort());
     expect(paths).toEqual([
-      ['private/file.ts', 'target.ts'], ['target.ts'],
-      ['.visible/file.ts', 'private/file.ts', 'target.ts'],
+      ['ordinary-subtree/file.ts', 'target.ts'], ['target.ts'],
+      ['.visible/file.ts', 'ordinary-subtree/file.ts', 'target.ts'],
+      ['ordinary-subtree/file.ts', 'target.ts'],
     ]);
   });
 });
