@@ -55,6 +55,7 @@ type CallRelationshipsResult = {
     graphStatus?: string;
     fallbackReason?: string | null;
     graphDegradedReason?: string | null;
+    targetResolution?: {state:'selected'|'ambiguous'|'not_found';candidates:Array<{file:string;line:number;column?:number}>;bounded:boolean};
     coverage?: { direct_scope: string; complete: false; possibly_truncated: boolean; distinct_caller_owners: number | null; unresolved_and_external_excluded: boolean };
   };
   callers: Array<{ file: string; line: number; snippet: string; score: number; callerSymbol?: string }>;
@@ -316,6 +317,17 @@ export async function handleImpactAnalysis(
   }) as CallRelationshipsResult;
   const relationshipDiagnostics = getSymbolNavigationDiagnostics(serviceClient);
   checkScope();
+  const resolution = relationships.metadata?.targetResolution;
+  const noEvidence = !definition.found && !references.length && !relationships.callers.length && !relationships.callees.length;
+  // Preserve the v1 success schema: every successful assessment has a
+  // numeric score. An ambiguous or unverified target is a tool error, not
+  // a low-risk assessment or a successful payload with incompatible fields.
+  if (resolution?.state === 'ambiguous') {
+    throw new Error('Ambiguous symbol: impact risk not assessed. Narrow include_paths to one declaration, or inspect call_relationships for candidate locations.');
+  }
+  if (resolution?.state === 'not_found' || noEvidence) {
+    throw new Error('No verified symbol target in the allowed candidate scope; impact risk not assessed. Verify the symbol or inspect call_relationships.');
+  }
 
   // If runtime files fill the primary result window, give real tests one
   // bounded search of their own. Never replace a caller's include filters

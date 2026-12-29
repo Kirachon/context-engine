@@ -1,3 +1,4 @@
+import { edgeMatchesGraphTarget, matchesDeclaration, ownerLabel, selectLiveCalls, summarizeLiveCalls, type CallDeclaration, type NamedCallFile } from '../internal/graph/callTarget.js';
 import { analyzeTypeScriptGraph, supportsTypeScriptGraph } from '../internal/graph/typescriptGraph.js';
 /**
  * Layer 2: Context Service Layer
@@ -86,9 +87,12 @@ import { resolveRetrievalProviderId, shouldRunShadowCompare } from '../retrieval
 import {
   parseFormattedResults as parseFormattedSemanticResults,
 } from '../retrieval/providers/semanticRuntime.js';
+import type { SqliteOperationState } from '../internal/retrieval/sqliteLexicalIndex.js';
 import type { EmbeddingRuntimeStatus } from '../internal/retrieval/embeddingRuntime.js';
 import { describeVectorEmbeddingRuntime, getVectorSearchStatus, forgetVectorSearchStatus, type VectorSearchStatus } from '../internal/retrieval/vectorSearchStatus.js';
 import { scoreLexicalCandidates } from '../internal/retrieval/lexical.js';
+import { definitionGraphProof } from '../internal/retrieval/definitionGraphProof.js';
+import { createBehaviorCatalog, nominateBehaviorFiles, rankBehaviorBodies, type BehaviorCatalog } from '../internal/retrieval/behaviorEvidence.js';
 import { createDefinitionCatalog, parseDefinitionQuery, selectDefinitionSites, selectSourceDefinition, sourceDefinitionSnippet, isSafeDefinitionExcerpt, type DefinitionCatalog } from '../internal/retrieval/definitionEvidence.js';
 import { parseQuestionEvidence, hasQuestionBasename, questionEvidenceOffset, questionEvidenceAnchor } from '../internal/retrieval/questionEvidence.js';
 import { lowercaseIndexToSourceOffset, sliceKeywordSourceWindow } from '../internal/retrieval/keywordSourceWindow.js';
@@ -467,6 +471,7 @@ export interface CallRelationshipsResult {
     direction: CallRelationshipDirection;
     totalCallers: number;
     totalCallees: number;
+    targetResolution?: { state: 'selected' | 'ambiguous' | 'not_found'; candidates: CallDeclaration[]; bounded: boolean };
     resolutionBackend?: SymbolNavigationBackend;
     fallbackReason?: SymbolNavigationFallbackReason;
     graphStatus?: GraphStatus | 'unavailable';
@@ -767,6 +772,7 @@ export type SymbolNavigationFallbackReason =
   | 'graph_symbol_not_found'
   | 'graph_definition_not_found'
   | 'graph_reference_not_found'
+  | 'ambiguous_call_target'
   | 'graph_call_edge_not_found'
   | 'graph_scope_filtered'
   | null;
@@ -810,6 +816,7 @@ type ChunkSearchOptions = {
 };
 
 type LexicalSearchEngine = {
+  getOperationState?: () => SqliteOperationState;
   refresh?: () => Promise<void> | void;
   applyWorkspaceChanges?: (changes: WorkspaceFileChange[]) => Promise<void> | void;
   search: (query: string, topK: number, options?: LexicalSearchOptions) => Promise<SearchResult[]>;
@@ -1929,7 +1936,7 @@ export class ContextServiceClient {
   private readonly freshnessQuestions: boolean;
   private readonly questionEvidence: boolean;
   private readonly definitionEvidence: boolean;
-  private definitionCatalog?: { key: string; store: object; catalog: DefinitionCatalog };
+  private definitionCatalog?: { key: string; store: object; catalog: DefinitionCatalog; behaviors?: BehaviorCatalog | null };
   private keywordFallbackSearchCacheGeneration = 0;
   private keywordFallbackSearchCache: Map<string, CacheEntry<SearchResult[]>> = new Map();
   private keywordFallbackSearchInFlight: Map<string, KeywordFallbackSearchInFlightRequest> = new Map();
@@ -1938,6 +1945,23 @@ export class ContextServiceClient {
     this.workspacePath = workspacePath;
     this.graphAccess = new ServiceClientGraphAccess({
       workspacePath,
+      upgradeReadPolicy: inputs => {
+        const rules = watchedPolicy(this)?.rules;
+        const patterns = [...DEFAULT_EXCLUDED_PATTERNS];
+        for (const value of inputs.values()) if (value !== null) patterns.push(...this.parseIgnoreFile(value));
+        return (file, directory) => {
+          const name = path.basename(file);
+          return !(name.startsWith('.') && !INDEXABLE_FILES_BY_NAME.has(name)) &&
+            !(directory && DEFAULT_EXCLUDED_DIRS.has(name)) &&
+            !this.shouldIgnorePath(file, directory, rules, patterns) &&
+            (directory || this.shouldIndexFile(file));
+        };
+      },
+      captureUpgradeScope: () => {
+        const scope = this.captureLookupAccessScope();
+        const allowed = this.canAccessWorkspaceGit();
+        return () => allowed && scope();
+      },
       debugSearch: process.env.CE_DEBUG_SEARCH === 'true',
       logWarning: (message) => console.warn(message),
     });
@@ -2491,11 +2515,14 @@ export class ContextServiceClient {
 
   private discoverWorkspaceFilesSync(localPatterns?: string[]): string[] {
     const rules = watchedPolicy(this)?.rules;
-    if (!rules && !localPatterns) this.loadIgnorePatterns();
+    if (!rules && !localPatterns) {
+      if (!this.canAccessWorkspaceGit()) localPatterns = this.readIgnorePatterns(true);
+      else this.loadIgnorePatterns();
+    }
     const indexingRoots = this.rootsManager?.getIndexingRoots() ?? [this.workspacePath];
     const discovered = new Set<string>();
     for (const indexingRoot of indexingRoots) {
-      if (rules && !this.isWatchedRootAllowed(indexingRoot, rules)) continue;
+      if (!this.isDiscoveryRootAllowed(indexingRoot, rules, localPatterns)) continue;
       for (const filePath of this.discoverFilesSync(indexingRoot, this.workspacePath, rules, localPatterns)) {
         discovered.add(filePath);
       }
@@ -2822,35 +2849,7 @@ export class ContextServiceClient {
         rules.matchesIgnoreRule(normalizedPath, directory ? 'directory' : 'file');
     }
 
-    for (const rawPattern of patterns) {
-      let pattern = rawPattern;
-
-      // Skip negation patterns (gitignore !pattern)
-      if (pattern.startsWith('!')) continue;
-
-      // Handle root-anchored patterns (starting with /)
-      const isRootAnchored = pattern.startsWith('/');
-      if (isRootAnchored) {
-        pattern = pattern.slice(1);
-      }
-
-      // Handle directory-only patterns (ending with /)
-      const isDirOnly = pattern.endsWith('/');
-      if (isDirOnly) {
-        pattern = pattern.slice(0, -1);
-      }
-
-      // For simple patterns without wildcards or slashes, match against filename
-      if (!pattern.includes('/') && !pattern.includes('*') && !pattern.includes('?')) {
-        if (fileName === pattern || normalizedPath === pattern) {
-          return true;
-        }
-        continue;
-      }
-
-      if (this.ignoreGlobMatchers.matches(normalizedPath, fileName, pattern, isRootAnchored)) return true;
-    }
-    return false;
+    return this.ignoreGlobMatchers.matchesLegacy(normalizedPath, fileName, patterns);
   }
 
   // ==========================================================================
@@ -3154,14 +3153,15 @@ export class ContextServiceClient {
 
   // A subroot skips the normal walk of its ancestors. Check those segments
   // explicitly so a narrowed root cannot re-enable an ignored directory.
-  private isWatchedRootAllowed(root: string, rules: CompiledIgnoreRules): boolean {
+  private isDiscoveryRootAllowed(root: string, rules?: CompiledIgnoreRules, localPatterns?: string[]): boolean {
     const relative = path.relative(this.workspacePath, root);
     if (!relative) return true;
     if (relative.startsWith('..') || path.isAbsolute(relative)) return false;
     let dir = '';
     for (const segment of relative.split(path.sep)) {
       dir = path.join(dir, segment);
-      if (segment.startsWith('.') || this.shouldIgnorePath(dir, true, rules)) return false;
+      if (segment.startsWith('.') || DEFAULT_EXCLUDED_DIRS.has(segment) ||
+          this.shouldIgnorePath(dir, true, rules, localPatterns)) return false;
       const stat = fs.lstatSync(path.join(this.workspacePath, dir));
       if (!stat.isDirectory()) return false;
     }
@@ -3171,11 +3171,18 @@ export class ContextServiceClient {
   private async discoverWorkspaceFiles(
     rules = watchedPolicy(this)?.rules, requireComplete = false, localPatterns?: string[]
   ): Promise<string[]> {
+    // A subroot skip must use the exact same legacy snapshot as the walk.
+    // Local caller-managed caches may predate a new ignore control, so for
+    // narrowed roots without a watched rule set read a strict snapshot first.
+    if (!rules && !localPatterns) {
+      if (!this.canAccessWorkspaceGit()) localPatterns = this.readIgnorePatterns(true);
+      else this.loadIgnorePatterns();
+    }
     const indexingRoots = this.rootsManager?.getIndexingRoots() ?? [this.workspacePath];
     const discovered = new Set<string>();
 
     for (const indexingRoot of indexingRoots) {
-      if (rules && !this.isWatchedRootAllowed(indexingRoot, rules)) continue;
+      if (!this.isDiscoveryRootAllowed(indexingRoot, rules, localPatterns)) continue;
       const files = await this.discoverFiles(indexingRoot, this.workspacePath, rules, requireComplete, localPatterns);
       for (const filePath of files) {
         discovered.add(filePath);
@@ -3416,21 +3423,47 @@ export class ContextServiceClient {
   }
 
   private clearGraphStoreCache(): void {
+    this.definitionCatalog = undefined;
     this.graphAccess.clearCache();
   }
 
+  private canAccessWorkspaceGraph(): boolean {
+    return !this.rootsManager?.isRefreshPending() && this.canAccessWorkspaceGit();
+  }
+
   private getGraphStore() {
+    if (!this.canAccessWorkspaceGraph()) {
+      this.clearGraphStoreCache();
+      return Promise.resolve(null);
+    }
     return this.graphAccess.getStore();
   }
 
   private async refreshGraphStore(
     options?: { indexedFiles?: Record<string, { hash: string; indexed_at?: string }> }
   ): Promise<void> {
+    // The canonical graph manifest and artifact describe the entire workspace.
+    // A narrower local index is not authority to read, hydrate or publish that
+    // graph. Preserve the prior disk artifact for a future full-scope rebuild.
+    if (!this.canAccessWorkspaceGraph()) {
+      this.clearGraphStoreCache();
+      return;
+    }
     await this.graphAccess.refresh(options);
   }
 
   async getGraphNavigationSnapshot(): Promise<ServiceClientGraphNavigationSnapshot> {
+    // An artifact covers the full workspace. For a pending/narrow root use
+    // the scoped live path instead; never start workspace-wide hydration.
+    const denied = { payload: null, snapshot: null, fallbackReason: 'graph_unavailable' as const };
+    if (!this.canAccessWorkspaceGraph()) {
+      this.clearGraphStoreCache();
+      return denied;
+    }
+    const current = this.captureLookupAccessScope();
+    if (!current()) return denied;
     const state = await this.graphAccess.getNavigationSnapshot();
+    if (!current() || state.isCurrent?.() === false) return denied;
     // Previously persisted graph data must not supply symbol names or neighbors
     // from a path which the current launch profile no longer permits.
     if (state.payload?.files.some(file => isProtectedSourcePath(file.path))) {
@@ -3442,9 +3475,14 @@ export class ContextServiceClient {
   private buildSymbolNavigationDiagnostics(
     tool: SymbolNavigationDiagnostics['tool'],
     backend: SymbolNavigationBackend,
-    graphState: { snapshot: GraphStoreSnapshot | null; fallbackReason: GraphDegradedReason | 'graph_missing' | null },
+    graphState: { snapshot: GraphStoreSnapshot | null; fallbackReason: GraphDegradedReason | 'graph_missing' | null;
+      isCurrent?: () => boolean },
     fallbackReason: SymbolNavigationFallbackReason
   ): SymbolNavigationDiagnostics {
+    if (graphState.isCurrent?.() === false) {
+      return {tool, backend: 'heuristic_fallback', graph_status:'rebuild_required',
+        graph_degraded_reason:'graph_rebuild_required', fallback_reason:'graph_rebuild_required'};
+    }
     return {
       tool,
       backend,
@@ -3475,6 +3513,30 @@ export class ContextServiceClient {
       });
     };
     return { rules, allowed };
+  }
+
+  /** A denied workspace-wide graph is not permission to use caller-managed
+   * ignore caches. Restricted roots require live strict rule validation, even
+   * when no graph hit was attempted. Retain that rule snapshot through the
+   * fallback source reads so a mid-request policy change cannot publish old
+   * evidence. Full-workspace routes keep their existing cache contract. */
+  private captureRestrictedSymbolScope(): () => boolean {
+    const manager = this.rootsManager;
+    const roots = manager?.getAllowedRoots();
+    const enforced = manager?.isEnforcementActive();
+    if (this.canAccessWorkspaceGit() && !manager?.isRefreshPending()) {
+      return () => manager === this.rootsManager && roots === manager?.getAllowedRoots() &&
+        enforced === manager?.isEnforcementActive() && !manager?.isRefreshPending();
+    }
+    try {
+      const accessCurrent = this.captureLookupAccessScope();
+      const fingerprint = this.symbolReadScope().rules.ruleFingerprint;
+      return () => {
+        try {
+          return accessCurrent() && this.symbolReadScope().rules.ruleFingerprint === fingerprint;
+        } catch { return false; }
+      };
+    } catch { return () => false; }
   }
 
   // A ready graph is a snapshot, not a lease on its sources. Validate just
@@ -3516,15 +3578,23 @@ export class ContextServiceClient {
     symbol: string, topK: number, options: (PathScopeInput & { bypassCache?: boolean }) | undefined, stale: boolean
   ): Promise<SearchResult[]> {
     // A prior empty result cannot establish that a new name is absent.
-    if (!stale) return this.localKeywordSearch(symbol, topK, { ...options, bypassCache: true });
+    // Restricted roots deliberately receive no shared graph, so their fallback
+    // must verify current ignore rules just like a rejected graph hit. A warm
+    // legacy file list can otherwise revive an ignored subroot.
+    if (!stale && this.canAccessWorkspaceGit() && !this.rootsManager?.isRefreshPending()) {
+      return this.localKeywordSearch(symbol, topK, { ...options, bypassCache: true });
+    }
     // Reuse the bounded, scope-first file scan, but never consult a stale
     // result, file list, chunk or SQLite index for a rejected graph hit.
     try {
       const roots = this.rootsManager?.getAllowedRoots();
+      const scopeCurrent = this.captureRestrictedSymbolScope();
+      if (!scopeCurrent()) return [];
       const { rules, allowed } = this.symbolReadScope();
       const liveSymbolFiles = (await this.discoverWorkspaceFiles(rules)).filter(allowed);
-      const hits = await this.keywordFallbackSearch(symbol, topK, { ...options, bypassCache: true, liveSymbolFiles });
-      return roots === this.rootsManager?.getAllowedRoots() ? hits : [];
+      if (!scopeCurrent()) return [];
+      const hits = await this.keywordFallbackSearch(symbol, topK, { ...options, bypassCache: true, liveSymbolFiles, liveSymbolScopeCurrent: scopeCurrent });
+      return scopeCurrent() && roots === this.rootsManager?.getAllowedRoots() ? hits : [];
     } catch {
       return [];
     }
@@ -4008,7 +4078,7 @@ export class ContextServiceClient {
     const marker = this.getIndexFingerprint();
     if (marker === 'no-state' || marker === 'unknown') return null;
     let key = (checked ? `${marker}:corpus=${current}` : marker) + ':privacy=' + protectedPathFingerprint()
-      + ':source-snippets-v4:definitions-v2=' + this.definitionEvidence;
+      + ':source-snippets-v4:definitions-v4=' + this.definitionEvidence;
     // Both parsers can accept the same question. Their selection also depends
     // on the requested limit, so namespace the evidence mode independently.
     if (this.questionEvidence && query && parseQuestionEvidence(query)) key += ':question-evidence-v2';
@@ -4411,7 +4481,8 @@ export class ContextServiceClient {
     const rules = refreshRules ? policy?.readRules() : policy?.rules;
     // Stage a single immutable rule set; an interrupted walk must not
     // partially replace the accepted scope or mix old and new rules.
-    const localPatterns = this.pollLocalIgnorePatterns() ? this.readIgnorePatterns(true) : undefined;
+    const localPatterns = (this.pollLocalIgnorePatterns() || (!rules && !this.canAccessWorkspaceGit()))
+      ? this.readIgnorePatterns(true) : undefined;
     const roots = localPatterns ? this.rootsManager?.getAllowedRoots() : undefined;
     if (!rules && !localPatterns) this.loadIgnorePatterns();
     const store = this.getIndexStateStore();
@@ -4547,7 +4618,16 @@ export class ContextServiceClient {
     const policy = watchedPolicy(this);
     const rules = policy?.rules;
     const scope = watchedScope(this);
-    if (!rules && filePaths.length) this.loadIgnorePatterns();
+    const localPatterns = !rules && !this.canAccessWorkspaceGit() ? this.readIgnorePatterns(true) : undefined;
+    if (!rules && !localPatterns && filePaths.length) this.loadIgnorePatterns();
+    const checkScope = () => {
+      this.assertSourceReadScope(sourceScope);
+      if (scope !== watchedScope(this) || rootManager !== this.rootsManager ||
+          allowedRoots !== rootManager?.getAllowedRoots() || rootManager?.isRefreshPending?.()) {
+        throw new Error('Workspace roots or watcher scope changed during update');
+      }
+      if (localPatterns) this.checkLocalIgnorePatterns(localPatterns);
+    };
     const uniquePaths = new Set(filePaths.map(rawPath => indexPathKey(
       path.isAbsolute(rawPath) ? path.relative(this.workspacePath, rawPath) : rawPath
     )));
@@ -4563,10 +4643,9 @@ export class ContextServiceClient {
         fileOutcomes.invalid_path = (fileOutcomes.invalid_path ?? 0) + 1;
         continue;
       }
-      const ignored = rules
-        ? !this.isWatchedRootAllowed(path.dirname(path.join(this.workspacePath, relativePath)), rules) ||
-          !(await checkPathEligibility(this.workspacePath, relativePath, rules)).eligible
-        : this.shouldIgnorePath(relativePath);
+      const ignored = !this.isDiscoveryRootAllowed(path.dirname(path.join(this.workspacePath, relativePath)), rules, localPatterns) ||
+        (rules ? !(await checkPathEligibility(this.workspacePath, relativePath, rules)).eligible
+          : this.shouldIgnorePath(relativePath, false, undefined, localPatterns));
       if (ignored || !this.shouldIndexFile(relativePath)) {
         skipped += 1;
         skipReasons.ignored_or_unsupported = (skipReasons.ignored_or_unsupported ?? 0) + 1;
@@ -4654,6 +4733,7 @@ export class ContextServiceClient {
     let identicalTextFiles = 0;
 
     for (const relativePath of normalizedPaths) {
+      if (localPatterns) checkScope();
       if (shouldCheckNoop) observedIdentities.set(relativePath, sourceIdentity(relativePath));
       const readResult = await this.readFileContentsAsync(relativePath, undefined, sourceScope);
       if (shouldCheckNoop && observedIdentities.get(relativePath) !== sourceIdentity(relativePath)) {
@@ -4689,13 +4769,6 @@ export class ContextServiceClient {
       }
     }
 
-    const checkScope = () => {
-      this.assertSourceReadScope(sourceScope);
-      if (scope !== watchedScope(this) || rootManager !== this.rootsManager ||
-          allowedRoots !== rootManager?.getAllowedRoots() || rootManager?.isRefreshPending?.()) {
-        throw new Error('Workspace roots or watcher scope changed during update');
-      }
-    };
     checkScope();
     if (shouldCheckNoop && store && snapshot && removed === 0 && skipped === 0 &&
         identicalTextFiles === normalizedPaths.length) {
@@ -4734,6 +4807,7 @@ export class ContextServiceClient {
       this.writeLocalNativeStateMarker(indexedAtIso, checkScope);
     }
     if (policy && rules) policy.publish(rules);
+    if (localPatterns) this.acceptIgnorePatterns(localPatterns);
 
     const updated = indexed > 0 || removed > 0;
     await finalizeLocalNativeIndexLifecycle({
@@ -4990,6 +5064,13 @@ export class ContextServiceClient {
     // Refresh age + corpus/generation staleness (R4).
     this.updateIndexStatus({});
     this.refreshCorpusFreshness();
+    if (this.indexStatus.status !== 'indexing' && !this.rootsManager?.isRefreshPending() && this.canAccessWorkspaceGit()) {
+      const indexed = this.indexStatus.indexedGenerationFingerprint;
+      const current = this.indexStatus.currentGenerationFingerprint;
+      const lost = this.indexStatus.freshnessCheckIncomplete === true ||
+        (!!this.indexStatus.lastIndexed && (!indexed || !current));
+      this.graphAccess.observeIndexGeneration(indexed, current, lost);
+    }
     const base = this.withRetrievalRuntimeStatus(this.indexStatus);
     const composite = this.buildCompositeHealthForStatus(base, options?.session);
     return {
@@ -5027,11 +5108,16 @@ export class ContextServiceClient {
     status: IndexStatus,
     session?: SessionHealthInput
   ): CompositeHealth {
-    const graphPeek = this.graphAccess.peekCachedSnapshot();
+    const graphAllowed = this.canAccessWorkspaceGraph();
+    if (!graphAllowed) this.clearGraphStoreCache();
+    const graphPeek = graphAllowed ? this.graphAccess.peekCachedSnapshot() : { loadAttempted: false, snapshot: null };
     let graphStatus: 'ready' | 'empty' | 'degraded' | 'stale' | 'rebuild_required' | 'unavailable' | null =
       null;
     let degradedReason: string | null | undefined;
-    if (graphPeek.snapshot) {
+    if (!graphAllowed) {
+      graphStatus = 'unavailable';
+      degradedReason = 'root_scope_restricted';
+    } else if (graphPeek.snapshot) {
       graphStatus = graphPeek.snapshot.graph_status;
       degradedReason = graphPeek.snapshot.degraded_reason;
     } else if (graphPeek.loadAttempted) {
@@ -5048,9 +5134,9 @@ export class ContextServiceClient {
       },
       lexical: {
         featureEnabled: this.isLexicalSqliteSearchEnabled(),
-        engineLoaded: this.lexicalSqliteSearchEngineLoadAttempted
-          ? this.lexicalSqliteSearchEngine !== null
-          : null,
+        engineLoaded: this.lexicalSqliteSearchEngine !== null,
+        operationState: this.lexicalSqliteSearchEngine?.getOperationState?.(),
+        localNativeProvider: this.isLocalNativeRetrievalProvider(),
         loadAttempted: this.lexicalSqliteSearchEngineLoadAttempted,
       },
       vector: {
@@ -5063,6 +5149,8 @@ export class ContextServiceClient {
       graph: {
         status: graphStatus,
         degradedReason,
+        verifiedInMemory: Boolean(graphPeek.snapshot && 'upgrade_mode' in graphPeek.snapshot &&
+          graphPeek.snapshot.upgrade_mode === 'verified_in_memory'),
         loadAttempted: graphPeek.loadAttempted,
       },
       cancellationQueue: {
@@ -5576,9 +5664,9 @@ export class ContextServiceClient {
       const store = await this.getGraphStore();
       if (!store || !verified()) return base;
       const snapshot = store.getSnapshot();
-      if (snapshot.graph_status !== 'ready' || !snapshot.payload_loaded || snapshot.degraded_reason ||
-          !snapshot.manifest_generation_fingerprint) return base;
-      const key = JSON.stringify([generation, snapshot.manifest_generation_fingerprint, snapshot.source_fingerprint,
+      const proof = definitionGraphProof(snapshot, generation, this.indexStatus.indexedGenerationFingerprint);
+      if (!proof) return base;
+      const key = JSON.stringify([generation, proof, snapshot.source_fingerprint,
         snapshot.graph_engine_version, snapshot.updated_at, protectedPathFingerprint()]);
       if (this.definitionCatalog?.store !== store || this.definitionCatalog.key !== key) {
         const payload = store.getGraph();
@@ -5650,10 +5738,66 @@ export class ContextServiceClient {
           if (hits.length >= wanted) break;
         }
       }
+      // Descriptive behavior queries often name several things performed by a
+      // declaration without naming it. Re-rank verified declaration bodies
+      // from a bounded graph-nominated file window instead of rescanning up to
+      // 540 keyword candidate files. No extra reads for identifier/label lookups.
+      const behavioral = !('exact' in plan) && !plan.shortLabel && !plan.wantsTests && !plan.wantsTypes && plan.concepts.length >= 6;
+      const behaviorHits: SearchResult[] = [];
+      if (behavioral && verified()) {
+        const holder = this.definitionCatalog;
+        if (holder.behaviors === undefined) {
+          const graph = store.getGraph();
+          holder.behaviors = graph ? createBehaviorCatalog(graph, catalog) ?? null : null;
+        }
+        if (holder.behaviors) {
+          const {paths: candidates, terms} = nominateBehaviorFiles(holder.behaviors, plan.concepts, plan.wantsTests, allowedPath);
+          const choices: Array<{ score: number; hit: SearchResult }> = [];
+          let remaining = 2 * 1024 * 1024;
+          const sourceScope = this.captureSourceReadScope();
+          for (const file of candidates) {
+            if (!verified() || remaining <= 0) break;
+            options?.signal?.throwIfAborted();
+            const sites = catalog.byPath.get(file);
+            if (!sites?.length || !this.isLookupPathAllowed(file) || !allowed(file) ||
+                !(await checkPathEligibility(this.workspacePath, file, rules)).eligible) continue;
+            try {
+              const safePath = this.resolveReadableSourcePath(file, sourceScope, true);
+              const fd = fs.openSync(safePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+              let content: string;
+              try {
+                const st = fs.fstatSync(fd);
+                if (!st.isFile() || !st.size || st.size > Math.min(remaining, 160 * 1024)) continue;
+                remaining -= st.size; // reserve bytes on the opened file, before any content read
+                const bytes = Buffer.alloc(st.size);
+                if (fs.readSync(fd, bytes, 0, bytes.length, 0) !== bytes.length ||
+                    fs.fstatSync(fd).size !== bytes.length) continue;
+                content = bytes.toString('utf8');
+              } finally { fs.closeSync(fd); }
+              this.assertSourceReadScope(sourceScope);
+              if (!verified() || this.hashContent(content) !== sites[0].hash) continue;
+              for (const {site, score} of rankBehaviorBodies(sites, content, terms)) {
+                const snippet = sourceDefinitionSnippet(site, content);
+                if (!snippet || !isSafeDefinitionExcerpt(content, snippet.content, file)) continue;
+                choices.push({score, hit:{path:file, content:snippet.content, lines:snippet.lines, relevanceScore:Math.min(0.95, score),
+                  matchType:'keyword', retrievedAt:new Date().toISOString(),
+                  definitionPassage:{symbol:site.name, offset:snippet.symbolOffset}}});
+              }
+            } catch { options?.signal?.throwIfAborted(); }
+          }
+          choices.sort((a,b)=>b.score-a.score || a.hit.path.localeCompare(b.hit.path));
+          const seen = new Set<string>();
+          for (const c of choices) {
+            if (seen.has(c.hit.path)) continue;
+            seen.add(c.hit.path); behaviorHits.push(c.hit);
+            if (behaviorHits.length === 4) break;
+          }
+        }
+      }
       // When identifier/path concepts are insufficient, use a bounded second
       // local keyword window with only meaningful terms and verify definitions
       // in its strongest files. No whole-repository reread or external model.
-      if (!('exact' in plan) && !plan.shortLabel && hits.length < wanted && plan.concepts.length >= 3 && verified()) {
+      if (!('exact' in plan) && !plan.shortLabel && !behaviorHits.length && hits.length < wanted && plan.concepts.length >= 3 && verified()) {
         const originalDiagnostics = this.getLastSearchDiagnostics();
         try {
           const secondary = await this.keywordFallbackSearch(plan.concepts.join(' '), 18, {
@@ -5677,9 +5821,22 @@ export class ContextServiceClient {
       }
       options?.signal?.throwIfAborted();
       const after = store.getSnapshot();
-      if (!verified() || after.manifest_generation_fingerprint !== snapshot.manifest_generation_fingerprint ||
+      if (!verified() || definitionGraphProof(after, this.indexStatus.currentGenerationFingerprint,
+          this.indexStatus.indexedGenerationFingerprint) !== proof ||
+          after.manifest_generation_fingerprint !== snapshot.manifest_generation_fingerprint ||
           after.source_fingerprint !== snapshot.source_fingerprint || after.updated_at !== snapshot.updated_at ||
           after.graph_status !== 'ready' || after.degraded_reason) return accessCurrent() ? base : [];
+      if (behaviorHits.length) {
+        const combined: SearchResult[] = [], seen = new Set<string>();
+        const append = (r: SearchResult) => {
+          const k = r.path + '\0' + (r.definitionPassage?.symbol ?? '');
+          if (!seen.has(k) && !(r.definitionPassage === undefined && combined.some(h => h.path === r.path))) {
+            seen.add(k); combined.push(r);
+          }
+        };
+        for (const r of [...hits.slice(0, 1), ...behaviorHits.slice(0, 2), ...hits.slice(1, 2), ...behaviorHits, ...hits, ...base]) append(r);
+        return combined.slice(0,topK);
+      }
       if (!hits.length) return base;
       return [...hits, ...alternates, ...base.filter(r => !paths.has(r.path))].slice(0, topK);
     } catch {
@@ -5728,7 +5885,10 @@ export class ContextServiceClient {
       return [];
     }
 
+    const scopeCurrent = this.captureRestrictedSymbolScope();
+    if (!scopeCurrent()) return [];
     const graphState = await this.getGraphNavigationSnapshot();
+    if (!scopeCurrent()) return [];
     let stale = false;
     if (graphState.payload) {
       const scope = normalizePathScopeInput({
@@ -5777,7 +5937,7 @@ export class ContextServiceClient {
           path: entry.symbol.path, name: entry.symbol.name,
           line: entry.definition!.start_line, end: entry.definition!.end_line,
         })));
-        if (snippets) {
+        if (snippets && scopeCurrent() && graphState.isCurrent?.() !== false) {
           this.setLastSymbolNavigationDiagnostics(
             this.buildSymbolNavigationDiagnostics('symbol_search', 'graph', graphState, null)
           );
@@ -5802,7 +5962,7 @@ export class ContextServiceClient {
     this.setLastSymbolNavigationDiagnostics(
       this.buildSymbolNavigationDiagnostics('symbol_search', 'heuristic_fallback', graphState, fallbackReason)
     );
-    return results;
+    return scopeCurrent() ? results : [];
   }
 
   /**
@@ -5820,7 +5980,10 @@ export class ContextServiceClient {
       return [];
     }
 
+    const scopeCurrent = this.captureRestrictedSymbolScope();
+    if (!scopeCurrent()) return [];
     const graphState = await this.getGraphNavigationSnapshot();
+    if (!scopeCurrent()) return [];
     let stale = false;
     if (graphState.payload) {
       const scope = normalizePathScopeInput({
@@ -5855,7 +6018,7 @@ export class ContextServiceClient {
         const snippets = await this.liveGraphSnippets(graphState.payload, referenceCandidates.map(({ reference }) => ({
           path: reference.path, name: reference.symbol_name, line: reference.line,
         })));
-        if (snippets) {
+        if (snippets && scopeCurrent() && graphState.isCurrent?.() !== false) {
           this.setLastSymbolNavigationDiagnostics(
             this.buildSymbolNavigationDiagnostics('symbol_references', 'graph', graphState, null)
           );
@@ -5883,6 +6046,7 @@ export class ContextServiceClient {
     const seenPaths = new Set<string>();
 
     for (const keywordCandidate of keywordCandidates) {
+      if (!scopeCurrent()) return [];
       const filePath = keywordCandidate.path;
       if (seenPaths.has(filePath)) {
         continue;
@@ -5965,7 +6129,7 @@ export class ContextServiceClient {
         fallbackReason
       )
     );
-    return results;
+    return scopeCurrent() ? results : [];
   }
 
   /**
@@ -5982,7 +6146,10 @@ export class ContextServiceClient {
       return { found: false, symbol: trimmedSymbol };
     }
 
+    const scopeCurrent = this.captureRestrictedSymbolScope();
+    if (!scopeCurrent()) return { found: false, symbol: trimmedSymbol };
     const graphState = await this.getGraphNavigationSnapshot();
+    if (!scopeCurrent()) return { found: false, symbol: trimmedSymbol };
     let stale = false;
     if (graphState.payload) {
       const scope = normalizePathScopeInput({
@@ -6018,7 +6185,7 @@ export class ContextServiceClient {
         const snippets = await this.liveGraphSnippets(graphState.payload, [{
           path: best.symbol.path, name: best.symbol.name, line: best.definition!.start_line, end: best.definition!.end_line,
         }]);
-        if (snippets) {
+        if (snippets && scopeCurrent() && graphState.isCurrent?.() !== false) {
           const metadata = this.buildSymbolNavigationDiagnostics('symbol_definition', 'graph', graphState, null);
           this.setLastSymbolNavigationDiagnostics(metadata);
           return {
@@ -6068,6 +6235,7 @@ export class ContextServiceClient {
     const seenPaths = new Set<string>();
 
     for (const keywordCandidate of keywordCandidates) {
+      if (!scopeCurrent()) return { found: false, symbol: trimmedSymbol };
       const filePath = keywordCandidate.path;
       if (seenPaths.has(filePath)) {
         continue;
@@ -6164,6 +6332,7 @@ export class ContextServiceClient {
         return a.candidate.path.localeCompare(b.candidate.path);
       });
 
+    if (!scopeCurrent()) return { found: false, symbol: trimmedSymbol };
     const best = ranked[0];
     const metadata = this.buildSymbolNavigationDiagnostics(
       'symbol_definition',
@@ -6449,6 +6618,9 @@ export class ContextServiceClient {
       includePaths?: string[];
       excludePaths?: string[];
       languageHint?: string;
+      declarationFile?: string;
+      declarationLine?: number;
+      declarationColumn?: number;
     }
   ): Promise<CallRelationshipsResult> {
     const trimmedSymbol = symbol.trim();
@@ -6472,7 +6644,10 @@ export class ContextServiceClient {
       return empty;
     }
 
-    const accessCurrent = this.captureLookupAccessScope();
+    const lookupCurrent = this.captureLookupAccessScope();
+    const scopeCurrent = this.captureRestrictedSymbolScope();
+    const accessCurrent = () => lookupCurrent() && scopeCurrent();
+    if (!accessCurrent()) return empty;
     const coverage = (callers: CallRelationshipsCallerEntry[], callees: CallRelationshipsCalleeEntry[], syntax: boolean) => ({
       direct_scope: syntax ? 'bound_named_calls_only' : 'bounded_fallback_candidates',
       complete: false as const,
@@ -6482,14 +6657,38 @@ export class ContextServiceClient {
       unresolved_and_external_excluded: syntax,
     });
     const graphState = await this.getGraphNavigationSnapshot();
+    if (!accessCurrent()) return empty;
     let fallbackReason: SymbolNavigationFallbackReason = graphState.fallbackReason;
     const graph = graphState.payload;
+    const anchor = options?.declarationFile !== undefined;
+    const targetReceipt = (state: 'selected' | 'ambiguous' | 'not_found', rows: CallDeclaration[], bounded: boolean) =>
+      ({ state, candidates: rows.slice(0, 16), bounded: bounded || rows.length > 16 });
+    const emptyTarget = (state: 'ambiguous' | 'not_found', rows: CallDeclaration[], bounded: boolean, backend: SymbolNavigationBackend) => {
+      if (!accessCurrent()) return empty;
+      const reason = state === 'ambiguous' ? 'ambiguous_call_target' : 'graph_definition_not_found';
+      const diag = this.buildSymbolNavigationDiagnostics('call_relationships', backend, graphState, reason);
+      this.setLastSymbolNavigationDiagnostics(diag);
+      return { ...empty, metadata: { ...empty.metadata, resolutionBackend:backend, graphStatus:diag.graph_status,
+        graphDegradedReason:diag.graph_degraded_reason, fallbackReason:diag.fallback_reason,
+        targetResolution:targetReceipt(state, rows, bounded), coverage:{...coverage([], [], false), direct_scope:'no_target_selected', distinct_caller_owners:null} } };
+    };
     if (graph) {
       const scope = normalizePathScopeInput(options);
-      const definitions = graph.symbols.filter(row => row.name === trimmedSymbol && matchesNormalizedPathScope(row.path, scope));
-      const syntaxDefinition = definitions.length === 1 && definitions[0].start_column !== undefined;
-      const incoming = direction === 'callees' ? [] : this.selectGraphCallers(graph, trimmedSymbol, topK, scope);
-      const outgoing = direction === 'callers' ? [] : this.selectGraphCallees(graph, trimmedSymbol, topK, scope);
+      const definitions = graph.symbols.filter(row => row.name === trimmedSymbol && matchesNormalizedPathScope(row.path, scope) &&
+        (row.callable || row.kind === 'method' || row.start_column === undefined) &&
+        matchesDeclaration({file:row.path,line:row.start_line,column:row.start_column},options));
+      const candidates = definitions.map(r => ({file:r.path,line:r.start_line,column:r.start_column}));
+      if (definitions.length > 1) {
+        // Never disclose a persisted name/path without the same live scope and content proof as an edge.
+        const sites = definitions.slice(0, 16).map(r => ({path:r.path, name:r.name, line:r.start_line}));
+        if (await this.liveGraphSnippets(graph,sites) && graphState.isCurrent?.() !== false) return emptyTarget('ambiguous', candidates, false, 'graph');
+      }
+      const target = definitions.length === 1 ? definitions[0] : undefined;
+      const syntaxDefinition = !!target && target.start_column !== undefined;
+      // Ambiguous/stale/absent anchored targets fall through to live resolution.
+      const canSelect = definitions.length < 2 && (!anchor || !!target);
+      const incoming = !canSelect || direction === 'callees' ? [] : this.selectGraphCallers(graph, trimmedSymbol, topK, scope, target);
+      const outgoing = !canSelect || direction === 'callers' ? [] : this.selectGraphCallees(graph, trimmedSymbol, topK, scope, target);
       // A syntax-backed definition has an explicit empty direct-callee result
       // rather than switching to an inconsistent raw-text built-in scan.
       // Incoming absence still uses a bounded live scan; verifying only the
@@ -6500,7 +6699,7 @@ export class ContextServiceClient {
           : syntaxDefinition && await this.liveGraphSnippets(graph, [{path: definitions[0].path,
               name: definitions[0].name, line: definitions[0].start_line, end: definitions[0].end_line}])
             ? [] : 'graph_stale';
-        if (Array.isArray(proof)) {
+        if (Array.isArray(proof) && graphState.isCurrent?.() !== false) {
           const callers = incoming.map(({ file, line, score, callerSymbol, edge }, i) => ({
             file, line, snippet: proof[i].snippet, score, callerSymbol, column: edge.column, callerKey: edge.owner_identity,
           }));
@@ -6511,6 +6710,7 @@ export class ContextServiceClient {
           const partial = !syntax || definitions.length !== 1 || graph.files.some(row => row.call_analysis === 'partial');
           const metadata = this.buildSymbolNavigationDiagnostics('call_relationships', 'graph', graphState, partial ? 'graph_partial' : null);
           if (!accessCurrent()) return empty;
+          if (metadata.backend !== 'graph') return empty;
           this.setLastSymbolNavigationDiagnostics(metadata);
           return {
             symbol: trimmedSymbol,
@@ -6525,11 +6725,12 @@ export class ContextServiceClient {
               fallbackReason: metadata.fallback_reason,
               graphStatus: metadata.graph_status,
               graphDegradedReason: metadata.graph_degraded_reason,
+              targetResolution: target ? targetReceipt('selected', candidates, false) : undefined,
               coverage: coverage(callers, callees, syntax),
             },
           };
         }
-        fallbackReason = proof;
+        fallbackReason = Array.isArray(proof) ? 'graph_rebuild_required' : proof;
       } else {
         fallbackReason = 'graph_call_edge_not_found';
       }
@@ -6538,12 +6739,32 @@ export class ContextServiceClient {
     let callers: CallRelationshipsCallerEntry[] = [];
     let callees: CallRelationshipsCalleeEntry[] = [];
 
-    if (direction === 'callers' || direction === 'both') {
-      callers = await this.computeCallers(trimmedSymbol, topK, options, !!graph);
+    // Bind all TS-family fallback edges against one live declaration. A bounded
+    // hit list is not proof of repo-wide uniqueness, so report its coverage.
+    const candidateLimit = Math.min(Math.max(topK * 12, 60), 200);
+    const hits = await this.symbolFallback(trimmedSymbol, candidateLimit, options, !!graph);
+    const files: NamedCallFile[] = [];
+    for (const file of new Set(hits.map(r => r.path.replace(/\\/g,'/')))) {
+      if (!scopeCurrent()) return empty;
+      if (!supportsTypeScriptGraph(file)) continue;
+      try {
+        const content = await this.getFile(file);
+        const syntax = analyzeTypeScriptGraph(file, content);
+        if (syntax.complete) files.push(summarizeLiveCalls(file,content,syntax,trimmedSymbol));
+      } catch { /* Ignore a candidate removed or denied since discovery. */ }
     }
-
-    if (direction === 'callees' || direction === 'both') {
-      callees = await this.computeCallees(trimmedSymbol, topK, options);
+    const live = selectLiveCalls(files, options, topK);
+    const candidates = live.candidates;
+    if (candidates.length > 1) return emptyTarget('ambiguous',candidates,true,'heuristic_fallback');
+    if (!candidates.length && anchor) return emptyTarget('not_found',[],true,'heuristic_fallback');
+    if (candidates.length === 1) {
+      if (direction !== 'callees') callers = live.callers;
+      if (direction !== 'callers') callees = live.callees;
+    } else {
+      // Non-TS or unavailable target (e.g. only callers are in the request
+      // scope): preserve the explicitly heuristic, incomplete observation.
+      if (direction !== 'callees') callers = await this.computeCallers(trimmedSymbol, topK, options, !!graph, hits, scopeCurrent);
+      if (direction !== 'callers') callees = await this.computeCallees(trimmedSymbol, topK, options, scopeCurrent);
     }
 
     const metadata = this.buildSymbolNavigationDiagnostics(
@@ -6564,6 +6785,7 @@ export class ContextServiceClient {
         fallbackReason: metadata.fallback_reason,
         graphStatus: metadata.graph_status,
         graphDegradedReason: metadata.graph_degraded_reason,
+        targetResolution: candidates.length ? targetReceipt('selected',candidates,true) : undefined,
         coverage: coverage(callers, callees, false),
       },
     };
@@ -6621,7 +6843,8 @@ export class ContextServiceClient {
     payload: GraphPayloadFile,
     trimmedSymbol: string,
     topK: number,
-    scope: NormalizedPathScope
+    scope: NormalizedPathScope,
+    target?: GraphPayloadFile['symbols'][number]
   ) {
     const symbolIds = new Set(
       payload.symbols
@@ -6629,9 +6852,11 @@ export class ContextServiceClient {
         .map((candidate) => candidate.id)
     );
     const symbolById = new Map(payload.symbols.map((candidate) => [candidate.id, candidate] as const));
+    const targetImports = target ? payload.imports.filter(i => i.imported_name === target.name) : [];
     const candidates = payload.call_edges
       .filter((edge) =>
         matchesNormalizedPathScope(edge.path, scope)
+        && (!target || edgeMatchesGraphTarget(edge, target, targetImports))
         && ((edge.syntax && edge.target_imported_name !== undefined
           ? edge.target_imported_name === trimmedSymbol
           : edge.target_symbol_name === trimmedSymbol) || (edge.target_symbol_id !== null && symbolIds.has(edge.target_symbol_id)))
@@ -6652,7 +6877,7 @@ export class ContextServiceClient {
         line: edge.line,
         edge,
         score: Math.round(score * 100) / 100,
-        callerSymbol: sourceSymbol?.name,
+        callerSymbol: ownerLabel(sourceSymbol?.name, edge.owner_identity),
         __score: score,
       };
     }).sort((left, right) => right.__score - left.__score || left.file.localeCompare(right.file) || left.line - right.line)
@@ -6664,9 +6889,10 @@ export class ContextServiceClient {
     payload: GraphPayloadFile,
     trimmedSymbol: string,
     topK: number,
-    scope: NormalizedPathScope
+    scope: NormalizedPathScope,
+    target?: GraphPayloadFile['symbols'][number]
   ) {
-    const sourceCandidates = payload.symbols
+    const sourceCandidates = target ? [] : payload.symbols
       .filter((candidate) => candidate.name === trimmedSymbol && matchesNormalizedPathScope(candidate.path, scope))
       .map((candidate) => ({
         symbol: candidate,
@@ -6678,7 +6904,7 @@ export class ContextServiceClient {
         || left.symbol.start_line - right.symbol.start_line
       );
 
-    const source = sourceCandidates[0]?.symbol;
+    const source = target ?? sourceCandidates[0]?.symbol;
     if (!source) {
       return [];
     }
@@ -6715,10 +6941,12 @@ export class ContextServiceClient {
     trimmedSymbol: string,
     topK: number,
     options: (PathScopeInput & { bypassCache?: boolean }) | undefined,
-    verifyLive: boolean
+    verifyLive: boolean,
+    hits?: SearchResult[],
+    accessCurrent: () => boolean = () => true
   ): Promise<CallRelationshipsCallerEntry[]> {
     const candidateLimit = Math.min(Math.max(topK * 12, 60), 200);
-    const keywordCandidates = await this.symbolFallback(trimmedSymbol, candidateLimit, options, verifyLive);
+    const keywordCandidates = hits ?? await this.symbolFallback(trimmedSymbol, candidateLimit, options, verifyLive);
     if (keywordCandidates.length === 0) return [];
 
     const callSitePattern = buildCallSitePattern(trimmedSymbol);
@@ -6727,6 +6955,7 @@ export class ContextServiceClient {
     const out: CallerCandidate[] = [];
 
     for (const keywordCandidate of keywordCandidates) {
+      if (!accessCurrent()) return [];
       const filePath = keywordCandidate.path;
       if (seenPaths.has(filePath)) continue;
       seenPaths.add(filePath);
@@ -6746,7 +6975,7 @@ export class ContextServiceClient {
           if ((call.imported?.imported ?? call.name) !== trimmedSymbol) continue;
           const score = 50 + (normalizedPath.startsWith('src/') ? 30 : 0);
           out.push({ file: normalizedPath, line: call.line, column: call.column, callerKey: call.ownerIdentity,
-            callerSymbol: call.ownerName, snippet: buildSymbolReferenceSnippet(content, call.line - 1).snippet, score, __score: score });
+            callerSymbol: ownerLabel(call.ownerName, call.ownerIdentity), snippet: buildSymbolReferenceSnippet(content, call.line - 1).snippet, score, __score: score });
         }
         continue;
       }
@@ -6788,7 +7017,8 @@ export class ContextServiceClient {
   private async computeCallees(
     trimmedSymbol: string,
     topK: number,
-    options?: { bypassCache?: boolean; includePaths?: string[]; excludePaths?: string[]; languageHint?: string }
+    options?: { bypassCache?: boolean; includePaths?: string[]; excludePaths?: string[]; languageHint?: string },
+    accessCurrent: () => boolean = () => true
   ): Promise<CallRelationshipsCalleeEntry[]> {
     const definition = await this.symbolDefinition(trimmedSymbol, {
       bypassCache: options?.bypassCache,
@@ -6796,7 +7026,7 @@ export class ContextServiceClient {
       excludePaths: options?.excludePaths,
       languageHint: options?.languageHint,
     });
-    if (!definition.found) return [];
+    if (!definition.found || !accessCurrent()) return [];
 
     let content: string;
     try {
@@ -7095,6 +7325,7 @@ export class ContextServiceClient {
       excludePaths?: string[];
       signal?: AbortSignal;
       liveSymbolFiles?: string[];
+      liveSymbolScopeCurrent?: () => boolean;
     }
   ): Promise<SearchResult[]> {
     if (!this.isLookupPolicyCurrent()) return [];
@@ -7418,8 +7649,9 @@ export class ContextServiceClient {
           candidate: { filePath: string; score: number; named?: boolean }
         ): Promise<(SearchResult & { __score: number }) | null> => {
           try {
+            if (options?.liveSymbolScopeCurrent?.() === false) return null;
             const content = await this.getFallbackSearchFileContent(candidate.filePath, bypassCache, options?.signal);
-            if (content === null) return null;
+            if (content === null || options?.liveSymbolScopeCurrent?.() === false) return null;
             if (question) {
               const passage = questionPassage(question, candidate.filePath.replace(/\\/g, '/'), content);
               return passage ? { ...passage, questionPassage: true, matchType: 'keyword', retrievedAt } : null;
@@ -7768,6 +8000,16 @@ export class ContextServiceClient {
    */
   private async findRelatedFiles(filePath: string, existingPaths: Set<string>): Promise<string[]> {
     try {
+      const scopeCurrent = this.captureRestrictedSymbolScope();
+      if (!scopeCurrent()) return [];
+      const rules = watchedPolicy(this)?.rules;
+      const localPatterns = !rules && !this.canAccessWorkspaceGit() ? this.readIgnorePatterns(true) : undefined;
+      if (!rules && !localPatterns) this.loadIgnorePatterns();
+      const allowed = async (file: string) => scopeCurrent() &&
+        this.isDiscoveryRootAllowed(path.dirname(path.join(this.workspacePath, file)), rules, localPatterns) &&
+        (rules ? (await checkPathEligibility(this.workspacePath, file, rules)).eligible
+          : !this.shouldIgnorePath(file, false, undefined, localPatterns));
+      if (!(await allowed(filePath))) return [];
       const content = await this.getFile(filePath);
       const relatedFiles: string[] = [];
 
@@ -7789,9 +8031,7 @@ export class ContextServiceClient {
           const testPath = resolvedPath + ext;
           if (!existingPaths.has(testPath)) {
             try {
-              const rules = watchedPolicy(this)?.rules;
-              if (rules && (!this.isWatchedRootAllowed(path.dirname(path.join(this.workspacePath, testPath)), rules) ||
-                  !(await checkPathEligibility(this.workspacePath, testPath, rules)).eligible)) continue;
+              if (!(await allowed(testPath))) continue;
               await this.getFile(testPath);
               relatedFiles.push(testPath);
               break;
@@ -7802,7 +8042,7 @@ export class ContextServiceClient {
         }
       }
 
-      return relatedFiles.slice(0, 3); // Limit related files
+      return scopeCurrent() ? relatedFiles.slice(0, 3) : []; // Limit related files
     } catch {
       return [];
     }

@@ -119,10 +119,38 @@ describe('live graph symbol navigation', () => {
       manager.updateRoots([{ uri: pathToFileURL(at('src')).href }]);
       client.setRootsManager(manager);
       fs.writeFileSync(at('.contextignore'), rules);
+      const reads = jest.spyOn(client, 'getFile');
       expect((await client.symbolDefinition(symbol)).found).toBe(false);
       expect(await client.symbolSearch(symbol)).toEqual([]);
+      expect(await client.symbolReferencesSearch(symbol)).toEqual([]);
+      const calls = await client.callRelationships(symbol, { declarationFile: file });
+      expect(calls.callers).toEqual([]);
+      expect(calls.callees).toEqual([]);
+      expect(calls.metadata.targetResolution?.candidates ?? []).toEqual([]);
+      expect(reads).not.toHaveBeenCalled();
     }
   );
+
+  it('checks nested-root ancestors without hiding allowed sibling roots', async () => {
+    fs.mkdirSync(at('src/nested'));
+    fs.writeFileSync(at('src/nested/hidden.ts'), 'export function buriedBeacon(){return 81;}\nexport function hiddenUse(){return buriedBeacon();}');
+    fs.writeFileSync(at('other/live.ts'), 'export function visibleBeacon(){return 82;}\nexport function liveUse(){return visibleBeacon();}');
+    const manager = new RootsManager(root);
+    manager.configureFromClientCapabilities({ roots: {} });
+    manager.updateRoots([{ uri: pathToFileURL(at('src/nested')).href }, { uri: pathToFileURL(at('other')).href }]);
+    client.setRootsManager(manager);
+    fs.writeFileSync(at('.contextignore'), 'src/\n');
+    const reads = jest.spyOn(client, 'getFile');
+    expect(await client.symbolSearch('buriedBeacon')).toEqual([]);
+    expect((await client.symbolDefinition('buriedBeacon')).found).toBe(false);
+    expect(await client.symbolReferencesSearch('buriedBeacon')).toEqual([]);
+    const blocked = await client.callRelationships('buriedBeacon', { declarationFile: 'src/nested/hidden.ts' });
+    expect(blocked.callers).toEqual([]);
+    expect(blocked.callees).toEqual([]);
+    expect(await client.symbolDefinition('visibleBeacon')).toMatchObject({ found: true, file: 'other/live.ts' });
+    expect((await client.callRelationships('visibleBeacon')).callers.map(r => r.file)).toEqual(['other/live.ts']);
+    expect(reads.mock.calls.every(([file]) => !file.startsWith('src/'))).toBe(true);
+  });
 
   it('does not reuse a previous graph miss after a new declaration appears and disappears', async () => {
     const replacement = 'oceanBeacon';

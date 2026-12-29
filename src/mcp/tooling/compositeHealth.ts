@@ -1,3 +1,5 @@
+import type { SqliteOperationState } from '../../internal/retrieval/sqliteLexicalIndex.js';
+
 /**
  * R6 — Additive composite health.
  *
@@ -35,7 +37,14 @@ export interface HealthComponentReport {
   detail?: string;
 }
 
-export type HealthComponents = Record<HealthComponentId, HealthComponentReport>;
+export interface LexicalComponentReport extends HealthComponentReport {
+  backend?: 'sqlite_fts5';
+  enabled?: boolean;
+  /** Configured fallback policy; not a receipt that a query ran or returned hits. */
+  fallbackPolicy?: 'native_keyword_scan';
+}
+
+export type HealthComponents = Record<HealthComponentId, HealthComponentReport> & { lexical: LexicalComponentReport };
 
 /**
  * Overall composite status. `healthy` is reserved for the case where every
@@ -63,6 +72,8 @@ export interface CorpusHealthInput {
 }
 
 export interface LexicalHealthInput {
+  operationState?: SqliteOperationState;
+  localNativeProvider?: boolean;
   featureEnabled: boolean;
   engineLoaded: boolean | null;
   loadAttempted: boolean;
@@ -80,6 +91,8 @@ export interface GraphHealthInput {
   /** null = never probed (unknown); explicit status when known. */
   status: 'ready' | 'empty' | 'degraded' | 'stale' | 'rebuild_required' | 'unavailable' | null;
   degradedReason?: string | null;
+  /** A verified session-local projection; the previous on-disk graph is unchanged. */
+  verifiedInMemory?: boolean;
   loadAttempted?: boolean;
 }
 
@@ -131,17 +144,20 @@ export function assessCorpusComponent(input: CorpusHealthInput): HealthComponent
   return component('ready', true);
 }
 
-export function assessLexicalComponent(input: LexicalHealthInput): HealthComponentReport {
-  if (!input.featureEnabled) {
-    return component('unavailable', false, 'feature_disabled');
-  }
+export function assessLexicalComponent(input: LexicalHealthInput): LexicalComponentReport {
+  const report = (state: HealthComponentState, critical: boolean, detail: string): LexicalComponentReport => ({
+    ...component(state, critical, detail),
+    backend: 'sqlite_fts5',
+    enabled: input.featureEnabled,
+    ...(input.localNativeProvider ? { fallbackPolicy: 'native_keyword_scan' as const } : {}),
+  });
+  if (!input.featureEnabled) return report('unavailable', false, 'feature_disabled');
   if (input.engineLoaded === true) {
-    return component('ready', true);
+    if (input.operationState === 'failed') return report('degraded', true, 'operation_failed');
+    if (input.operationState === 'ready') return report('ready', true, 'operation_succeeded');
   }
-  if (input.loadAttempted && input.engineLoaded === false) {
-    return component('unavailable', true, 'engine_unavailable');
-  }
-  return component('unknown', true, 'not_probed');
+  if (input.loadAttempted && input.engineLoaded === false) return report('unavailable', true, 'engine_unavailable');
+  return report('unknown', true, 'not_probed');
 }
 
 export function assessVectorComponent(input: VectorHealthInput): HealthComponentReport {
@@ -176,7 +192,7 @@ export function assessGraphComponent(input: GraphHealthInput): HealthComponentRe
   }
   switch (input.status) {
     case 'ready':
-      return component('ready', true);
+      return component('ready', true, input.verifiedInMemory ? 'verified_in_memory' : undefined);
     case 'empty':
       return component('degraded', true, 'graph_empty');
     case 'degraded':

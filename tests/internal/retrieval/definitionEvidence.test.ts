@@ -127,3 +127,55 @@ describe('source-verified definition evidence', () => {
     expect(isSafeDefinitionExcerpt('const token = actualSession.getValue();','const token = actualSession.getValue();')).toBe(false);
   });
 });
+
+describe('implementation lookup on descriptive queries', () => {
+  it('matches numbered format versions to the requested adapter, not another version', () => {
+    const cat = createDefinitionCatalog(graph([
+      {path:'src/a.ts',name:'adaptEnvelopeToV3'},
+      {path:'src/b.ts',name:'adaptEnvelopeToV2'},
+    ]), () => true)!;
+    for(const q of ['Where are envelopes converted to version two?',
+                    'Which function adapts envelopes to version 2?', 'Find the v2 envelope adapter']) {
+      const plan = parseDefinitionQuery(q)!;
+      expect(selectDefinitionSites(cat,plan,4,()=>true)[0]?.name).toBe('adaptEnvelopeToV2');
+    }
+    expect(parseDefinitionQuery('Where are 50 envelopes converted?')).toBeUndefined();
+  });
+
+  it('keeps ordinary client setup directions distinct from parser implementation questions', () => {
+    expect(parseDefinitionQuery('How do we parse boolean environment variables?')).toBeDefined();
+    expect(parseDefinitionQuery('How do we install the client?')).toBeUndefined();
+  });
+
+  it('allows pure nullish reference chains for whole-source proof, never secrets or visible token assignments', () => {
+    const head='export function resolveDocumentPath() { return 7; }';
+    const safe='const token = fileName(ctx.rows[0]?.path ?? ctx.fallback);';
+    expect(isSafeDefinitionExcerpt(head+'\n'+safe,head)).toBe(true);
+    expect(isSafeDefinitionExcerpt(head+'\n'+safe,safe)).toBe(false);
+    for(const rhs of ['input ?? "fictionalPrivateLiteral"',
+      'input ?? lookup("fictionalPrivateLiteral")', 'input ?? (base + suffix)', 'input || ctx.fallback',
+      'input ?? mapping[`fictionalPrivateLiteral`]', 'input ?? 123456789']) {
+      expect(isSafeDefinitionExcerpt(head+'\nconst token = fileName('+rhs+');',head)).toBe(false);
+    }
+  });
+
+  it('only emits narrowly verified numerical rate defaults, never generic secrets or unverified source', () => {
+    const make = (name: string, rhs: string, body = 'return input / '+name+';') =>
+      'export function measure(input: number, '+name+' = '+rhs+'): number { '+body+' }';
+    for(const metric of ['bytesPerToken','unitsPerToken']) {
+      const safe=make(metric,'BUDGET_DEFAULTS.'+metric);
+      expect(isSafeDefinitionExcerpt(safe,safe)).toBe(true);
+      for(const bad of [make(metric,'BUDGET_DEFAULTS.'+metric,'return 0;'),
+        make(metric,'BUDGET_DEFAULTS.otherValue'),make(metric,'BUDGET_DEFAULTS.'+metric+'()'),
+        make(metric,'BUDGET_DEFAULTS["'+metric+'"]'),make(metric,'ctx.'+metric),make(metric,'"fictionalPrivateLiteral"'),
+        make(metric,'BUDGET_DEFAULTS.'+metric+' + "fictionalPrivateLiteral"'),
+        make(metric,'BUDGET_DEFAULTS.'+metric+' ?? "fictionalPrivateLiteral"')])
+        expect(isSafeDefinitionExcerpt(bad,bad)).toBe(false);
+      expect(isSafeDefinitionExcerpt(safe+'\nconst password = "fictionalPrivateLiteral";',safe)).toBe(false);
+    }
+    for (const name of ['token','authToken','password','clientSecret']) {
+      const unsafe=make(name,'BUDGET_DEFAULTS.'+name);
+      expect(isSafeDefinitionExcerpt(unsafe,unsafe)).toBe(false);
+    }
+  });
+});

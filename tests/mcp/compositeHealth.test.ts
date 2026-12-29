@@ -116,10 +116,34 @@ describe('R6 composite health composition table', () => {
     expect(assessVectorComponent({ runtimeState: 'degraded' }).state).toBe('degraded');
     expect(assessVectorComponent({ runtimeState: null }).state).toBe('unknown');
     expect(assessGraphComponent({ status: 'unavailable' }).state).toBe('unavailable');
+    expect(assessGraphComponent({ status: 'ready' })).toEqual({ state: 'ready', critical: true });
+    expect(assessGraphComponent({ status: 'ready', verifiedInMemory: true })).toEqual({
+      state: 'ready', critical: true, detail: 'verified_in_memory',
+    });
+    expect(assessGraphComponent({ status: 'rebuild_required', verifiedInMemory: true }).detail)
+      .toBe('rebuild_required');
     expect(assessLexicalComponent({ featureEnabled: false, engineLoaded: null, loadAttempted: false }).state).toBe(
       'unavailable'
     );
     expect(assessSessionComponent(undefined).state).toBe('unknown');
+  });
+
+  it('separates optional SQLite acceleration from native keyword fallback policy', () => {
+    const input = { featureEnabled: false, loadAttempted: false, engineLoaded: false, localNativeProvider: true };
+    const report = (overrides: Partial<typeof input> & Pick<CompositeHealthInputs['lexical'], 'operationState'> = {}) =>
+      buildCompositeHealth(healthyInputs({ lexical: { ...input, ...overrides } }));
+    expect(report().components.lexical).toEqual({
+      state: 'unavailable', critical: false, detail: 'feature_disabled', backend: 'sqlite_fts5',
+      enabled: false, fallbackPolicy: 'native_keyword_scan',
+    });
+    expect(report().overall).toBe('healthy');
+    expect(report({ localNativeProvider: false }).components.lexical).not.toHaveProperty('fallbackPolicy');
+    expect(report({ featureEnabled: true, loadAttempted: true }).components.lexical.state).toBe('unavailable');
+    const loaded = { featureEnabled: true, engineLoaded: true };
+    expect(report(loaded).overall).toBe('unknown'); // lazy or legacy helper, no operation receipt
+    expect(report({ ...loaded, operationState: 'failed' }).overall).toBe('degraded');
+    // A peer can reuse a loaded, operational engine without its own load attempt.
+    expect(report({ ...loaded, operationState: 'ready' }).overall).toBe('healthy');
   });
 
   it('rollback helper marks new fields unknown without inventing healthy', () => {

@@ -7,6 +7,8 @@ import { RootsManager } from '../../src/mcp/roots/rootsManager.js';
 import { FEATURE_FLAGS } from '../../src/config/features.js';
 import { ContextServiceClient } from '../../src/mcp/serviceClient.js';
 import { handleImpactAnalysis, type ImpactAnalysisArgs } from '../../src/mcp/tools/impactAnalysis.js';
+import { handleTraceSymbol } from '../../src/mcp/tools/traceSymbol.js';
+import { executeToolCall } from '../../src/mcp/executeTool.js';
 
 describe('direct impact evidence on a fictional workspace', () => {
   const parent = fs.realpathSync(os.tmpdir());
@@ -92,9 +94,44 @@ describe('direct impact evidence on a fictional workspace', () => {
   it('does not call a vanished test verified, or present name matches as bound identities', async () => {
     write('src/alternative.ts', 'export function ' + symbol + '() { return 3; }\n');
     await client.indexWorkspace();
-    expect((await impact()).metadata.symbol_identity).toContain('same_named');
+    await expect(impact()).rejects.toThrow(/Ambiguous symbol.*risk not assessed/);
+    const resolution = await client.callRelationships(symbol,{direction:'both'});
+    expect(resolution.metadata.targetResolution).toMatchObject({state:'ambiguous',candidates:[
+      {file:'src/alternative.ts'}, {file:'src/rates.ts'},
+    ]});
+    expect(resolution.callers).toEqual([]);
+    expect(resolution.callees).toEqual([]);
     fs.unlinkSync(path.join(root,'tests/seasonal-rules.test.ts'));
-    expect((await impact()).test_candidates).toEqual([]);
+    await expect(impact()).rejects.toThrow(/Ambiguous symbol.*risk not assessed/);
+    const scoped = await impact({exclude_paths:['src/alternative.ts']});
+    expect(scoped.definition).toMatchObject({found:true,file:'src/rates.ts'});
+    expect(scoped.impact_summary.risk_score).toEqual(expect.any(Number));
+    expect(scoped.test_candidates).toEqual([]);
+  });
+
+  it('does not publish an earlier trace definition after a real root grant is revoked', async () => {
+    const manager = new RootsManager(root);
+    manager.configureFromClientCapabilities({ roots: {} });
+    manager.updateRoots([{ uri: pathToFileURL(root).href }]);
+    client.setRootsManager(manager);
+    const definition = client.symbolDefinition.bind(client);
+    let observedAuthorizedDefinition = false;
+    jest.spyOn(client,'symbolDefinition').mockImplementationOnce(async (...args) => {
+      const before = await definition(...args);
+      observedAuthorizedDefinition = before.found && before.file === 'src/rates.ts';
+      manager.updateRoots([{ uri: pathToFileURL(path.join(root,'tests')).href }]);
+      return before;
+    });
+    const references = jest.spyOn(client,'symbolReferencesSearch');
+    const execution = await executeToolCall({name:'trace_symbol',args:{symbol},log:()=>{},
+      toolHandlers:new Map([['trace_symbol',args=>handleTraceSymbol(args as {symbol:string},client)]])});
+    expect(observedAuthorizedDefinition).toBe(true);
+    expect(execution.result).toBe('error');
+    expect(execution.response.isError).toBe(true);
+    expect(execution.response).not.toHaveProperty('structuredContent');
+    expect(execution.response.content[0].text).toContain('Workspace scope changed during symbol trace');
+    expect(JSON.stringify(execution.response)).not.toContain('src/rates.ts');
+    expect(references).not.toHaveBeenCalled();
   });
 
   it('withholds all paths after a scope change during the additional lookup', async () => {

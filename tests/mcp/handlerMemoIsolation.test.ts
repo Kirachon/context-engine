@@ -79,6 +79,88 @@ describe('local handler memo and verified-source fallback', () => {
     }
   });
 
+  it('a request arriving after the file has changed inside an in-progress proof starts its own proof', async () => {
+    // Same size and file time. The original callers overlap the write; the
+    // later caller starts after the write and must never inherit their snapshot.
+    const warm = await handleCodebaseRetrieval({query},client);
+    expect(JSON.stringify(warm.structuredContent)).toContain('revision1');
+    let late!: ReturnType<typeof handleCodebaseRetrieval>;
+    const original = client.getIndexStatus.bind(client);
+    const scan = jest.spyOn(client, 'getIndexStatus').mockImplementationOnce(() => {
+      const before = original();
+      const file = path.join(root, 'a.ts'), stamp = fs.statSync(file);
+      write(root, 'a.ts', 'revision2'); fs.utimesSync(file, stamp.atime, stamp.mtime);
+      late = handleCodebaseRetrieval({query},client);
+      return before;
+    });
+    await Promise.all([handleCodebaseRetrieval({query},client),handleSemanticSearch({query},client)]);
+    const actual = JSON.stringify((await late).structuredContent);
+    expect(scan).toHaveBeenCalledTimes(2);
+    expect(actual).toContain('revision2'); expect(actual).not.toContain('revision1');
+  });
+
+  it('shares a live preflight across concurrent tools while preserving their independent output filters', async () => {
+    const scan = jest.spyOn(client, 'getIndexStatus');
+    const calls = () => Promise.all([
+      handleCodebaseRetrieval({ query, include_paths: ['a.ts'] },client),
+      handleSemanticSearch({ query, include_paths: ['keep.ts'] },client),
+      handleGetContext({ query, exclude_paths: ['a.ts'], include_related:false },client),
+    ]);
+    const target = path.join(root,'a.ts'), stamp = fs.statSync(target);
+    const queue = calls(); write(root,'a.ts','revision2'); fs.utimesSync(target,stamp.atime,stamp.mtime);
+    const [ret, sem, ctx] = await queue;
+    expect(scan).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(ret.structuredContent)).toContain('revision2');
+    expect(JSON.stringify(ret.structuredContent)).not.toContain('revision1');
+    expect(JSON.stringify(sem.structuredContent)).toContain('keep_file');
+    expect(JSON.stringify(sem.structuredContent)).not.toContain('revision2');
+    expect(JSON.stringify(ctx.structuredContent)).not.toContain('revision2');
+  });
+
+  it('isolates a cancelled code retrieval from its queued semantic-search peer', async () => {
+    const stop = new AbortController(), scan = jest.spyOn(client,'getIndexStatus');
+    const both = Promise.allSettled([
+      handleCodebaseRetrieval({query},client,stop.signal),
+      handleSemanticSearch({query},client),
+    ]);
+    stop.abort();
+    const [aborted,ok] = await both;
+    expect(aborted.status).toBe('rejected');
+    expect(ok.status).toBe('fulfilled');
+    if(ok.status==='fulfilled') expect(JSON.stringify(ok.value.structuredContent)).toContain('revision1');
+    expect(scan).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses both queued callers when a real roots refresh starts during the shared proof', async () => {
+    const manager = new RootsManager(root); manager.configureFromClientCapabilities({});
+    client.setRootsManager(manager); expect(client.getIndexStatus().isStale).toBe(false);
+    const original = client.getIndexStatus.bind(client);
+    const scan = jest.spyOn(client,'getIndexStatus').mockImplementationOnce(() => {
+      const snapshot = original();
+      manager.configureFromClientCapabilities({roots:{listChanged:true}}); // now pending deny
+      return snapshot;
+    });
+    const both = await Promise.allSettled([handleCodebaseRetrieval({query},client),handleSemanticSearch({query},client)]);
+    expect(scan).toHaveBeenCalledTimes(1);
+    expect(both.map(r => r.status)).toEqual(['rejected','rejected']);
+    expect(JSON.stringify(both)).not.toContain('revision1');
+  });
+
+  it('refuses earlier callers when the protected path changes after proof but before delivery', async () => {
+    const prev=process.env.CE_PROTECTED_PATHS;
+    try {
+      const original = client.getIndexStatus.bind(client);
+      jest.spyOn(client,'getIndexStatus').mockImplementationOnce(() => {
+        const status=original(); process.env.CE_PROTECTED_PATHS=JSON.stringify(['a.ts']); return status;
+      });
+      const both=await Promise.allSettled([handleCodebaseRetrieval({query},client),handleSemanticSearch({query},client)]);
+      expect(both.map(r => r.status)).toEqual(['rejected','rejected']);
+      expect(JSON.stringify(both)).not.toContain('revision1');
+      const later=await handleCodebaseRetrieval({query},client);
+      expect(JSON.stringify(later.structuredContent)).not.toContain('revision1');
+    } finally { if (prev===undefined) delete process.env.CE_PROTECTED_PATHS; else process.env.CE_PROTECTED_PATHS=prev; }
+  });
+
   it.each([
     ['semantic', (subject: ContextServiceClient) => handleSemanticSearch({query}, subject)],
     ['retrieval', (subject: ContextServiceClient) => handleCodebaseRetrieval({query}, subject)],

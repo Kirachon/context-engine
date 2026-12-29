@@ -604,7 +604,8 @@ export async function handleGetContext(
     externalSources: normalizedExternalSources,
   };
 
-  const localStatus = localRetrievalStatus(serviceClient);
+  const proof = localRetrievalStatus(serviceClient);
+  const localStatus = proof && 'pending' in proof ? (await proof.pending)() : proof;
   const contextBundle = await internalContextBundle(normalizedQuery, serviceClient, options);
   const handoff = activePlanHandoff
     ? await buildActivePlanHandoff(serviceClient, activePlanHandoff)

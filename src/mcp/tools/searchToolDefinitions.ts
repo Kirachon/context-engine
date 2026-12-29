@@ -213,6 +213,18 @@ Callee heuristic: locates the symbol's definition and scans the brace-delimited 
         type: 'string',
         description: 'Function or method identifier whose call relationships you want to inspect.',
       },
+      declaration_file: {
+        type: 'string',
+        description: 'Workspace-relative declaration file to distinguish same-named targets. Does not broaden include/exclude paths or limit caller files.',
+      },
+      declaration_line: {
+        type: 'integer', minimum: 1,
+        description: 'Optional 1-based declaration line within declaration_file for nested same-name functions.',
+      },
+      declaration_column: {
+        type: 'integer', minimum: 1,
+        description: 'Optional 1-based UTF-16 declaration column within declaration_file and declaration_line for same-line homonyms.',
+      },
       direction: {
         type: 'string',
         enum: ['callers', 'callees', 'both'],

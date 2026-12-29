@@ -142,7 +142,9 @@ export async function handleSemanticSearch(
   };
 
   signal?.throwIfAborted();
-  const localStatus = localRetrievalStatus(serviceClient);
+  const proof = localRetrievalStatus(serviceClient);
+  const localStatus = proof && 'pending' in proof ? (await proof.pending)() : proof;
+  signal?.throwIfAborted();
   const retrieval = await internalRetrieveCode(validQuery, serviceClient, retrievalOptions);
   const results = retrieval.results;
   const fallbackDiagnostics = getFallbackDiagnostics(serviceClient);
@@ -289,7 +291,20 @@ export async function handleCallRelationships(
     throw new Error('Invalid language_hint parameter: must be a string when provided');
   }
 
+  const anchor = args.declaration_file;
+  if (anchor !== undefined && (typeof anchor !== 'string' || !anchor.trim() || anchor.length > 4096 ||
+    /^(?:[/\\]|[A-Za-z]:)|[\x00-\x1F]/.test(anchor) || anchor.split(/[/\\]/).includes('..'))) {
+    throw new Error('declaration_file must be a workspace-relative file path');
+  }
+  if (args.declaration_line !== undefined && (anchor === undefined || !Number.isSafeInteger(args.declaration_line) || args.declaration_line < 1)) {
+    throw new Error('declaration_line requires declaration_file and a positive integer');
+  }
+  if (args.declaration_column !== undefined &&
+    (args.declaration_line === undefined || !Number.isSafeInteger(args.declaration_column) || args.declaration_column < 1)) {
+    throw new Error('declaration_column requires declaration_file, declaration_line and a positive integer');
+  }
   const result = await serviceClient.callRelationships(validSymbol, {
+    ...(anchor === undefined ? {} : {declarationFile: anchor.replace(/\\/g,'/'), declarationLine: args.declaration_line, declarationColumn: args.declaration_column}),
     direction,
     topK: top_k,
     bypassCache: bypass_cache,

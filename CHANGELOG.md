@@ -4,6 +4,13 @@ All notable changes to the Context Engine MCP Server will be documented in this 
 
 > Note: older entries may reference legacy-provider terminology and historical migration context. Current runtime defaults are local-native retrieval with no legacy provider dependency in active paths.
 
+## Unreleased — 2026-12-29 (v1.9.1 development line)
+
+- Added optional declaration selection and bounded ambiguity receipts to call graph navigation. Distinct same-named functions are no longer combined into one call target.
+- Missing or ambiguous impact/trace targets now return explicit tool errors, not a misleading risk assessment or a merged trace. Verified impact results retain the existing numeric score and three risk levels. Clients should check `isError` before parsing result fields. See [Direct call and impact evidence](docs/graph-call-coverage.md).
+- Verified compatible legacy graph projections can be reconstructed in memory from current authorized indexed sources without rewriting existing artifacts. Readiness and provenance are reported separately from durable persistence. See [Graph upgrade](docs/graph-upgrade.md).
+- Index and lexical health distinguish established evidence from component initialization. Restricted-root graph processing preserves full-workspace artifacts and respects the current authorized scope.
+
 ## [1.9.0] - 2025-12-26
 
 ### ✨ New Features

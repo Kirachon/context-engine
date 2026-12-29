@@ -257,8 +257,47 @@ export class IgnoreGlobMatcher {
     }
   }
 
+  // Legacy (non-watched) rules are deny-only, unlike the ordered compiler.
+  // Compile their immutable input array once, not once per directory entry.
+  // Cache rule syntax, never a filesystem decision. Replacing the rules array
+  // immediately creates another plan, including when a formerly ignored file
+  // is re-enabled. Preserve legacy basename/anchoring and trailing-slash rules.
+  private legacyPlans = new WeakMap<readonly string[], {
+    literals: Set<string>; suffixes: Set<string>; trailingTilde: boolean;
+    globs: { pattern: string; anchored: boolean }[];
+  }>();
+
+  matchesLegacy(relativePath: string, fileName: string, rules: readonly string[]): boolean {
+    let plan = this.legacyPlans.get(rules);
+    if (!plan) {
+      plan = { literals: new Set(), suffixes: new Set(), trailingTilde: false, globs: [] };
+      for (const raw of new Set(rules)) {
+        if (raw.startsWith('!')) continue;
+        const anchored = raw.startsWith('/');
+        let pattern = anchored ? raw.slice(1) : raw;
+        if (pattern.endsWith('/')) pattern = pattern.slice(0, -1);
+        if (!/[/*?]/.test(pattern)) plan.literals.add(pattern);
+        else if (!anchored && defaultSuffixes.has(pattern)) {
+          const suffix = defaultSuffixes.get(pattern)!;
+          // All built-in suffixes start with a dot except the backup suffix '~'.
+          if (suffix === '~') plan.trailingTilde = true;
+          else if (suffix.startsWith('.')) plan.suffixes.add(suffix);
+          else plan.globs.push({ pattern, anchored });
+        } else plan.globs.push({ pattern, anchored });
+      }
+      this.legacyPlans.set(rules, plan);
+    }
+    if (plan.literals.has(fileName) || plan.literals.has(relativePath) ||
+        (plan.trailingTilde && fileName.endsWith('~'))) return true;
+    for (let dot = fileName.indexOf('.'); dot >= 0; dot = fileName.indexOf('.', dot + 1)) {
+      if (plan.suffixes.has(fileName.slice(dot))) return true;
+    }
+    return plan.globs.some(({ pattern, anchored }) => this.matches(relativePath, fileName, pattern, anchored));
+  }
+
   clear(): void {
     this.matchers.clear();
+    this.legacyPlans = new WeakMap();
   }
 }
 
@@ -287,7 +326,8 @@ export function normalizeDiscoveryPath(relativePath: string): string {
 
 export function compileIgnoreRules(
   options: IgnoreCompilerOptions,
-  readMode: 'best-effort' | 'strict' = 'best-effort'
+  readMode: 'best-effort' | 'strict' = 'best-effort',
+  verifiedInputs?: ReadonlyMap<string, string | null>
 ): CompiledIgnoreRules {
   const workspacePath = options.workspacePath;
 
@@ -309,7 +349,12 @@ export function compileIgnoreRules(
     if (rule) rules.push(rule);
   }
 
-  const gitignoreLines = readIgnoreFile(workspacePath, GITIGNORE_FILE_NAME, readMode === 'strict');
+  const linesFor = (name: string) => {
+    if (!verifiedInputs) return readIgnoreFile(workspacePath, name, readMode === 'strict');
+    if (readMode !== 'strict' || !verifiedInputs.has(name)) throw new Error('Incomplete verified ignore input.');
+    return parseIgnoreFileContent(verifiedInputs.get(name) ?? '');
+  };
+  const gitignoreLines = linesFor(GITIGNORE_FILE_NAME);
   fileSources.push({ name: GITIGNORE_FILE_NAME, lines: gitignoreLines });
   for (const rawPattern of gitignoreLines) {
     const rule = compileRule(rawPattern, GITIGNORE_FILE_NAME);
@@ -321,7 +366,7 @@ export function compileIgnoreRules(
     ...(options.extraIgnoreFileNames ?? []),
   ];
   for (const ignoreFileName of contextIgnoreFileNames) {
-    const lines = readIgnoreFile(workspacePath, ignoreFileName, readMode === 'strict');
+    const lines = linesFor(ignoreFileName);
     fileSources.push({ name: ignoreFileName, lines });
     for (const rawPattern of lines) {
       const rule = compileRule(rawPattern, ignoreFileName);

@@ -158,7 +158,11 @@ export interface SqliteLexicalIndexRefreshStats {
   wroteIndex: boolean;
 }
 
+export type SqliteOperationState = 'not_probed' | 'ready' | 'failed';
+
 export interface WorkspaceSqliteLexicalIndex {
+  /** Last completed database operation, not mere construction of the lazy helper. */
+  getOperationState: () => SqliteOperationState;
   id: string;
   refresh: () => Promise<SqliteLexicalIndexRefreshStats>;
   applyWorkspaceChanges?: (changes: WorkspaceSqliteLexicalIndexChange[]) => Promise<SqliteLexicalIndexRefreshStats>;
@@ -425,6 +429,8 @@ export function createWorkspaceLexicalSearchIndex(
     chunkCount: 0,
   };
   let initialized = false;
+  let epoch = 0;
+  let operationState: SqliteOperationState = 'not_probed';
 
   const resetDbState = (): void => {
     if (dbInstance) {
@@ -473,6 +479,29 @@ export function createWorkspaceLexicalSearchIndex(
     resetDbState();
     removeSqliteArtifact();
   };
+
+  // Refresh, incremental updates, and FTS queries all exercise the real DB.
+  // Failed opens/searches must remain visible even when callers fall back to a
+  // file scan. Reading health never opens the DB. Ignore replies to a cache
+  // instance that has been cleared while an operation was in flight.
+  async function observeDb<T>(operation: () => Promise<T>): Promise<T> {
+    const started = epoch;
+    try {
+      let result: T;
+      try {
+        result = await operation();
+      } catch (error) {
+        if (!isSqliteCorruption(error)) throw error;
+        recoverFromCorruptDb();
+        result = await operation();
+      }
+      if (started === epoch) operationState = 'ready';
+      return result;
+    } catch (error) {
+      if (started === epoch) operationState = 'failed';
+      throw error;
+    }
+  }
 
   const ensureDb = async (): Promise<DatabaseSyncInstance> => {
     if (!dbPromise) {
@@ -724,13 +753,7 @@ export function createWorkspaceLexicalSearchIndex(
       };
     };
 
-    try {
-      return await runRefresh();
-    } catch (error) {
-      if (!isSqliteCorruption(error)) throw error;
-      recoverFromCorruptDb();
-      return runRefresh();
-    }
+    return observeDb(runRefresh);
   };
 
   const applyWorkspaceChanges = async (
@@ -850,13 +873,7 @@ export function createWorkspaceLexicalSearchIndex(
       };
     };
 
-    try {
-      return await runApply();
-    } catch (error) {
-      if (!isSqliteCorruption(error)) throw error;
-      recoverFromCorruptDb();
-      return runApply();
-    }
+    return observeDb(runApply);
   };
 
   const search = async (query: string, topK: number, _options?: SqliteLexicalSearchOptions): Promise<SearchResult[]> => {
@@ -926,19 +943,15 @@ export function createWorkspaceLexicalSearchIndex(
     };
 
     try {
-      return await runSearch();
-    } catch (error) {
-      if (!isSqliteCorruption(error)) return [];
-      recoverFromCorruptDb();
-      try {
-        return await runSearch();
-      } catch {
-        return [];
-      }
+      return await observeDb(runSearch);
+    } catch {
+      return []; // preserve fail-open retrieval; health records the failed DB operation
     }
   };
 
   const clearCache = (): void => {
+    epoch += 1;
+    operationState = 'not_probed';
     resetDbState();
   };
 
@@ -954,6 +967,7 @@ export function createWorkspaceLexicalSearchIndex(
 
   return {
     id: 'sqlite-fts5',
+    getOperationState: () => operationState,
     refresh,
     applyWorkspaceChanges,
     search,

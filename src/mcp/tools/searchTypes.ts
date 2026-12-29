@@ -48,6 +48,9 @@ export interface SymbolDefinitionArgs {
 }
 
 export interface CallRelationshipsArgs {
+  declaration_file?: string;
+  declaration_line?: number;
+  declaration_column?: number;
   symbol: string;
   direction?: 'callers' | 'callees' | 'both';
   workspacePath?: string;
