@@ -787,7 +787,7 @@ describe('retrieve internal pipeline', () => {
     expect(runA.map((item) => item.path)).toEqual(runB.map((item) => item.path));
   });
 
-  it('memoizes with stable v2 cache keys across option ordering', async () => {
+  it('memoizes with stable v3 cache keys across option ordering', async () => {
     const backing = new Map<string, unknown>();
     const cache = {
       get: jest.fn((key: string) => backing.get(key)),
@@ -822,12 +822,64 @@ describe('retrieve internal pipeline', () => {
     expect(second.flow?.stages).toContain('cache_hit');
     expect(second.flow?.metadata).toMatchObject({
       cacheHit: true,
-      cacheKeyVersion: 'v2',
+      cacheKeyVersion: 'v3',
     });
     expect(serviceClient.semanticSearch).toHaveBeenCalledTimes(1);
-    expect(cache.set).toHaveBeenCalled();
+    expect(cache.set).toHaveBeenCalledTimes(1);
     const firstSetKey = String((cache.set as jest.Mock).mock.calls[0]?.[0] ?? '');
-    expect(firstSetKey).toContain('retrieve:v2:');
+    expect(JSON.parse(firstSetKey)[2]).toMatch(/^retrieve:v3:/);
+    expect(cache.get.mock.calls.map(([key]) => key)).toEqual([firstSetKey, firstSetKey]);
+  });
+
+  it('rejects a legacy v2 cached false hit for an absent exact identifier', async () => {
+    const backing = new Map<string, unknown>();
+    const cache = {
+      get: jest.fn((key: string) => backing.get(key)),
+      set: jest.fn((key: string, value: unknown) => backing.set(key, value)),
+    };
+    setInternalCache(cache as any);
+    const query = 'phantomMemoIdentifier777';
+    const serviceClient = {
+      semanticSearch: jest.fn(async () => []),
+      localKeywordSearch: jest.fn(async () => []),
+    } as any;
+    const options = { topK: 3, enableExpansion: false, enableLexical: false, enableFusion: false };
+    const prime = await internalRetrieveCode(query, serviceClient, options);
+    expect(prime.results).toEqual([]);
+    expect(cache.set).toHaveBeenCalledTimes(1);
+    const v3Key = String(cache.set.mock.calls[0][0]);
+    const legacyKeyParts = JSON.parse(v3Key) as [unknown, unknown, string];
+    expect(legacyKeyParts[2]).toMatch(/^retrieve:v3:/);
+    legacyKeyParts[2] = legacyKeyParts[2].replace(/^retrieve:v3:/, 'retrieve:v2:');
+    const legacyKey = JSON.stringify(legacyKeyParts);
+    const v3Value = backing.get(v3Key) as Record<string, unknown>;
+    const staleV2Value = {
+      ...v3Value,
+      results: [{ path: 'src/legacy-neighbour.ts', content: 'unrelated old hash neighbour', relevanceScore: 0.99 }],
+    };
+    backing.delete(v3Key);
+    backing.set(legacyKey, staleV2Value);
+    cache.get.mockClear();
+    cache.set.mockClear();
+    serviceClient.semanticSearch.mockClear();
+
+    // The old result is still present but must never be looked up under v3.
+    const fresh = await internalRetrieveCode(query, serviceClient, {
+      enableFusion: false, enableLexical: false, enableExpansion: false, topK: 3,
+    });
+    expect(cache.get.mock.calls.map(([key]) => key)).toEqual([v3Key]);
+    expect(fresh.results).toEqual([]);
+    expect(fresh.flow?.metadata).toMatchObject({ cacheHit: false });
+    expect(serviceClient.semanticSearch).toHaveBeenCalledTimes(1);
+    expect(cache.set).toHaveBeenCalledTimes(1);
+    expect(cache.set.mock.calls[0][0]).toBe(v3Key);
+    expect(backing.get(legacyKey)).toBe(staleV2Value);
+
+    const cached = await internalRetrieveCode(query, serviceClient, options);
+    expect(cached.results).toEqual([]);
+    expect(cached.flow?.metadata).toMatchObject({ cacheHit: true, cacheKeyVersion: 'v3' });
+    expect(serviceClient.semanticSearch).toHaveBeenCalledTimes(1);
+    expect(cache.get.mock.calls.map(([key]) => key)).toEqual([v3Key, v3Key]);
   });
 
   it('skips internal memoization when bypassCache=true for request safety', async () => {
