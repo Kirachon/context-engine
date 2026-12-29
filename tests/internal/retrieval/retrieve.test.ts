@@ -469,53 +469,75 @@ describe('retrieve internal pipeline', () => {
   });
 
   it('caps rerank timeout to the remaining rerank budget headroom', async () => {
-    const serviceClient = {
-      semanticSearch: jest.fn(async () => [
-        { path: 'src/a.ts', content: 'a', relevanceScore: 0.9, lines: '1-2' },
-        { path: 'src/b.ts', content: 'b', relevanceScore: 0.8, lines: '1-2' },
-      ]),
-      localKeywordSearch: jest.fn(async () => []),
-    } as any;
-    const reranker = {
-      id: 'slow-budgeted-reranker',
-      rerank: jest.fn(async (_query: string, candidates: any[]) => {
-        await new Promise((resolve) => setTimeout(resolve, 20));
-        return [candidates[1], candidates[0]];
-      }),
-    };
-    const flow = createRetrievalFlowContext('budget headroom query');
-    flow.startedAtMs = Date.now() - 45;
+    jest.useFakeTimers({ now: 100_000 });
+    try {
+      const serviceClient = {
+        semanticSearch: jest.fn(async () => [
+          { path: 'src/a.ts', content: 'a', relevanceScore: 0.9, lines: '1-2' },
+          { path: 'src/b.ts', content: 'b', relevanceScore: 0.8, lines: '1-2' },
+        ]),
+        localKeywordSearch: jest.fn(async () => []),
+      } as any;
+      const reranker = {
+        id: 'slow-budgeted-reranker',
+        rerank: jest.fn(async (_query: string, candidates: any[]) => {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          return [candidates[1], candidates[0]];
+        }),
+      };
+      const flow = createRetrievalFlowContext('budget headroom query');
+      flow.startedAtMs = Date.now() - 45;
 
-    const results = await retrieve('budget headroom query', serviceClient, {
-      enableExpansion: false,
-      enableLexical: false,
-      enableFusion: false,
-      enableRerank: true,
-      reranker,
-      rerankBudgetMs: 50,
-      rerankTimeoutMs: 100,
-      topK: 5,
-      flow,
-    });
+      let settled = false;
+      const resultPromise = retrieve('budget headroom query', serviceClient, {
+        enableExpansion: false,
+        enableLexical: false,
+        enableFusion: false,
+        enableRerank: true,
+        reranker,
+        rerankBudgetMs: 50,
+        rerankTimeoutMs: 100,
+        topK: 5,
+        flow,
+      }).then((result) => {
+        settled = true;
+        return result;
+      });
 
-    expect(reranker.rerank).toHaveBeenCalledTimes(1);
-    expect(results.map((item) => item.path)).toEqual(['src/a.ts', 'src/b.ts']);
-    expect(flow.metadata).toMatchObject({
-      effectiveRerankTimeoutMs: expect.any(Number),
-      rerankBudgetTimeoutCapped: true,
-    });
-    expect(Number(flow.metadata.effectiveRerankTimeoutMs)).toBeLessThan(100);
-    expect(flow.metadata.budgetGuardrails).toEqual(expect.arrayContaining([
-      expect.objectContaining({
-        stage: 'rerank',
-        reason: 'timeout_cap',
-        budgetMs: 50,
-      }),
-    ]));
-    expect(flow.stages).toEqual(expect.arrayContaining([
-      'budget_guardrail:rerank:timeout_cap',
-      'rerank:fail_open',
-    ]));
+      // Flush async setup without spending any of the five milliseconds left.
+      // Under real-clock coverage instrumentation setup alone can exhaust the
+      // budget, exercising the separately tested skip path rather than this cap.
+      await jest.advanceTimersByTimeAsync(0);
+      expect(reranker.rerank).toHaveBeenCalledTimes(1);
+      expect(flow.metadata.effectiveRerankTimeoutMs).toBe(5);
+      await jest.advanceTimersByTimeAsync(4);
+      expect(settled).toBe(false);
+      await jest.advanceTimersByTimeAsync(1);
+      const results = await resultPromise;
+      expect(results.map((item) => item.path)).toEqual(['src/a.ts', 'src/b.ts']);
+      expect(flow.metadata).toMatchObject({
+        effectiveRerankTimeoutMs: 5,
+        rerankBudgetElapsedMs: 45,
+        rerankBudgetRemainingMs: 5,
+        rerankBudgetTimeoutCapped: true,
+      });
+      expect(Number(flow.metadata.effectiveRerankTimeoutMs)).toBeLessThan(100);
+      expect(flow.metadata.budgetGuardrails).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          stage: 'rerank',
+          reason: 'timeout_cap',
+          budgetMs: 50,
+        }),
+      ]));
+      expect(flow.stages).toEqual(expect.arrayContaining([
+        'budget_guardrail:rerank:timeout_cap',
+        'rerank:fail_open',
+      ]));
+      // Drain the deliberately late provider without leaking fake timers.
+      await jest.advanceTimersByTimeAsync(15);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('fails open when reranker throws', async () => {
