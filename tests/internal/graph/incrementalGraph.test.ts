@@ -103,8 +103,8 @@ describe('verified per-file graph refresh', () => {
   it('rebuilds all supported languages on flag changes and explicit force, but not a single edit', async () => {
     write('a.py', 'def hello():\n    return 7\n');
     write('a.ts', 'export function hello() { return 7; }');
-    write('skip.js', 'function ignored() { return 5; }');
-    const indexedFiles = writeScope(['a.py', 'a.ts', 'skip.js']);
+    write('skip.md', '# Non-code document');
+    const indexedFiles = writeScope(['a.py', 'a.ts', 'skip.md']);
     const store = graph();
     const parse = jest.spyOn(parser, 'parse');
     const original = FEATURE_FLAGS.hash_normalize_eol;

@@ -1,3 +1,4 @@
+import { analyzeTypeScriptGraph, supportsTypeScriptGraph } from '../internal/graph/typescriptGraph.js';
 /**
  * Layer 2: Context Service Layer
  *
@@ -441,6 +442,8 @@ export interface CallRelationshipsCallerEntry {
   snippet: string;
   score: number;
   callerSymbol?: string;
+  column?: number;
+  callerKey?: string;
 }
 
 export interface CallRelationshipsCalleeEntry {
@@ -449,6 +452,7 @@ export interface CallRelationshipsCalleeEntry {
   snippet: string;
   score: number;
   calleeSymbol: string;
+  column?: number;
 }
 
 export interface CallRelationshipsResult {
@@ -464,6 +468,10 @@ export interface CallRelationshipsResult {
     fallbackReason?: SymbolNavigationFallbackReason;
     graphStatus?: GraphStatus | 'unavailable';
     graphDegradedReason?: GraphDegradedReason | null;
+    coverage?: {
+      direct_scope: string; complete: false; possibly_truncated: boolean;
+      distinct_caller_owners: number | null; unresolved_and_external_excluded: boolean;
+    };
   };
 }
 
@@ -6313,24 +6321,45 @@ export class ContextServiceClient {
       return empty;
     }
 
+    const accessCurrent = this.captureLookupAccessScope();
+    const coverage = (callers: CallRelationshipsCallerEntry[], callees: CallRelationshipsCalleeEntry[], syntax: boolean) => ({
+      direct_scope: syntax ? 'bound_named_calls_only' : 'bounded_fallback_candidates',
+      complete: false as const,
+      possibly_truncated: callers.length >= topK || callees.length >= topK,
+      distinct_caller_owners: direction !== 'callees' && callers.every(row => row.callerKey !== undefined)
+        ? new Set(callers.map(row => JSON.stringify([row.file, row.callerKey]))).size : null,
+      unresolved_and_external_excluded: syntax,
+    });
     const graphState = await this.getGraphNavigationSnapshot();
     let fallbackReason: SymbolNavigationFallbackReason = graphState.fallbackReason;
     const graph = graphState.payload;
     if (graph) {
       const scope = normalizePathScopeInput(options);
+      const definitions = graph.symbols.filter(row => row.name === trimmedSymbol && matchesNormalizedPathScope(row.path, scope));
+      const syntaxDefinition = definitions.length === 1 && definitions[0].start_column !== undefined;
       const incoming = direction === 'callees' ? [] : this.selectGraphCallers(graph, trimmedSymbol, topK, scope);
       const outgoing = direction === 'callers' ? [] : this.selectGraphCallees(graph, trimmedSymbol, topK, scope);
-      if (incoming.length || outgoing.length) {
+      // A syntax-backed definition has an explicit empty direct-callee result
+      // rather than switching to an inconsistent raw-text built-in scan.
+      // Incoming absence still uses a bounded live scan; verifying only the
+      // definition cannot prove another file did not acquire a new call.
+      if (incoming.length || outgoing.length || (syntaxDefinition && direction === 'callees')) {
         const edges = [...incoming, ...outgoing].map(entry => entry.edge);
-        const proof = await this.liveCallSnippets(graph, edges, scope);
+        const proof = edges.length ? await this.liveCallSnippets(graph, edges, scope)
+          : syntaxDefinition && await this.liveGraphSnippets(graph, [{path: definitions[0].path,
+              name: definitions[0].name, line: definitions[0].start_line, end: definitions[0].end_line}])
+            ? [] : 'graph_stale';
         if (Array.isArray(proof)) {
-          const callers = incoming.map(({ file, line, score, callerSymbol }, i) => ({
-            file, line, snippet: proof[i].snippet, score, callerSymbol,
+          const callers = incoming.map(({ file, line, score, callerSymbol, edge }, i) => ({
+            file, line, snippet: proof[i].snippet, score, callerSymbol, column: edge.column, callerKey: edge.owner_identity,
           }));
-          const callees = outgoing.map(({ file, line, score, calleeSymbol }, i) => ({
-            file, line, snippet: proof[incoming.length + i].snippet, score, calleeSymbol,
+          const callees = outgoing.map(({ file, line, score, calleeSymbol, edge }, i) => ({
+            file, line, snippet: proof[incoming.length + i].snippet, score, calleeSymbol, column: edge.column,
           }));
-          const metadata = this.buildSymbolNavigationDiagnostics('call_relationships', 'graph', graphState, null);
+          const syntax = (syntaxDefinition || edges.length > 0) && edges.every(edge => edge.syntax === true);
+          const partial = !syntax || definitions.length !== 1 || graph.files.some(row => row.call_analysis === 'partial');
+          const metadata = this.buildSymbolNavigationDiagnostics('call_relationships', 'graph', graphState, partial ? 'graph_partial' : null);
+          if (!accessCurrent()) return empty;
           this.setLastSymbolNavigationDiagnostics(metadata);
           return {
             symbol: trimmedSymbol,
@@ -6345,6 +6374,7 @@ export class ContextServiceClient {
               fallbackReason: metadata.fallback_reason,
               graphStatus: metadata.graph_status,
               graphDegradedReason: metadata.graph_degraded_reason,
+              coverage: coverage(callers, callees, syntax),
             },
           };
         }
@@ -6368,6 +6398,7 @@ export class ContextServiceClient {
     const metadata = this.buildSymbolNavigationDiagnostics(
       'call_relationships', 'heuristic_fallback', graphState, fallbackReason
     );
+    if (!accessCurrent()) return empty;
     this.setLastSymbolNavigationDiagnostics(metadata);
     return {
       symbol: trimmedSymbol,
@@ -6382,6 +6413,7 @@ export class ContextServiceClient {
         fallbackReason: metadata.fallback_reason,
         graphStatus: metadata.graph_status,
         graphDegradedReason: metadata.graph_degraded_reason,
+        coverage: coverage(callers, callees, false),
       },
     };
   }
@@ -6406,15 +6438,16 @@ export class ContextServiceClient {
         const alias = key(item.path, item.local_name);
         if (!aliases.has(alias)) continue;
         // TypeScript projects often spell the eventual .js extension in imports.
-        const module = path.posix.join(path.posix.dirname(item.path), item.source).replace(/\.[jt]sx?$/, '');
+        const module = path.posix.join(path.posix.dirname(item.path), item.source).replace(/\.[cm]?[jt]sx?$/, '');
         imports.set(alias, imports.has(alias) ? null : key(module, item.imported_name));
         importedNames.add(item.imported_name);
       }
     }
     for (const symbol of graph.symbols) {
       if (localIds.has(symbol.id)) local.set(symbol.id, symbol);
-      if (!importedNames.has(symbol.name) || !/\.tsx?$/.test(symbol.path)) continue;
-      const id = key(symbol.path.replace(/\.tsx?$/, ''), symbol.name);
+      if (!importedNames.has(symbol.name) || !supportsTypeScriptGraph(symbol.path)) continue;
+      if (symbol.start_column !== undefined && (!symbol.exported || !symbol.callable)) continue;
+      const id = key(symbol.path.replace(/\.[cm]?[jt]sx?$/, ''), symbol.name);
       named.set(id, named.has(id) ? null : symbol);
     }
     for (const edge of edges) {
@@ -6448,7 +6481,9 @@ export class ContextServiceClient {
     const candidates = payload.call_edges
       .filter((edge) =>
         matchesNormalizedPathScope(edge.path, scope)
-        && (edge.target_symbol_name === trimmedSymbol || (edge.target_symbol_id !== null && symbolIds.has(edge.target_symbol_id)))
+        && ((edge.syntax && edge.target_imported_name !== undefined
+          ? edge.target_imported_name === trimmedSymbol
+          : edge.target_symbol_name === trimmedSymbol) || (edge.target_symbol_id !== null && symbolIds.has(edge.target_symbol_id)))
       )
       .sort((left, right) =>
         right.confidence - left.confidence
@@ -6513,7 +6548,7 @@ export class ContextServiceClient {
         line: edge.line,
         edge,
         score: Math.round(score * 100) / 100,
-        calleeSymbol: edge.target_symbol_name,
+        calleeSymbol: edge.target_imported_name ?? edge.target_symbol_name,
         __score: score,
       };
     }).sort((left, right) =>
@@ -6552,8 +6587,19 @@ export class ContextServiceClient {
         continue;
       }
 
-      const lines = content.split(/\r?\n/);
       const normalizedPath = filePath.replace(/\\/g, '/');
+      if (supportsTypeScriptGraph(filePath)) {
+        const syntax = analyzeTypeScriptGraph(filePath, content);
+        if (!syntax.complete) continue;
+        for (const call of syntax.calls) {
+          if ((call.imported?.imported ?? call.name) !== trimmedSymbol) continue;
+          const score = 50 + (normalizedPath.startsWith('src/') ? 30 : 0);
+          out.push({ file: normalizedPath, line: call.line, column: call.column, callerKey: call.ownerIdentity,
+            callerSymbol: call.ownerName, snippet: buildSymbolReferenceSnippet(content, call.line - 1).snippet, score, __score: score });
+        }
+        continue;
+      }
+      const lines = content.split(/\r?\n/);
       for (let index = 0; index < lines.length; index += 1) {
         const line = lines[index] ?? '';
         if (!callSitePattern.test(line)) continue;
@@ -6606,6 +6652,17 @@ export class ContextServiceClient {
       content = await this.getFile(definition.file);
     } catch {
       return [];
+    }
+    if (supportsTypeScriptGraph(definition.file)) {
+      const syntax = analyzeTypeScriptGraph(definition.file, content);
+      if (!syntax.complete) return [];
+      const row = syntax.symbols.find(item => item.name === trimmedSymbol && item.line === definition.line);
+      if (!row) return [];
+      return syntax.calls.filter(call => call.ownerKey === row.key).slice(0, topK).map(call => ({
+        file: definition.file, line: call.line, column: call.column,
+        calleeSymbol: call.imported?.imported ?? call.name,
+        snippet: buildSymbolReferenceSnippet(content, call.line - 1).snippet, score: 60,
+      }));
     }
     const lines = content.split(/\r?\n/);
     const definitionLineIndex = Math.max(0, definition.line - 1);
