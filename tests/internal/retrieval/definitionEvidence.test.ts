@@ -84,4 +84,3 @@ describe('source-verified definition evidence', () => {
     expect(isSafeDefinitionExcerpt('const token = actualSession.getValue();','const token = actualSession.getValue();')).toBe(false);
   });
 });
-
