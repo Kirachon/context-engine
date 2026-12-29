@@ -1676,19 +1676,24 @@ describe('ContextServiceClient', () => {
       fs.rmSync(tempDir, { recursive: true, force: true });
     });
 
-    it('should return callees inside the function body and exclude keywords and self', async () => {
+    it('should return bound callees including genuine recursion, excluding keywords and unresolved or external calls', async () => {
       const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ctx-call-relationships-callees-'));
       fs.mkdirSync(path.join(tempDir, 'src'), { recursive: true });
       fs.writeFileSync(
         path.join(tempDir, 'src', 'bar.ts'),
         [
+          'import { externalCall } from "fictional-package";',
           'export function bar(x) {',
           '  if (x) {',
           '    foo(x);',
+          '    unknownRuntime(x);',
+          '    externalCall(x);',
           '    return baz(x);',
           '  }',
           '  return bar(x - 1);',
           '}',
+          'function foo(x) { return x; }',
+          'function baz(x) { return x + 1; }',
           '',
         ].join('\n'),
         'utf-8'
@@ -1703,10 +1708,14 @@ describe('ContextServiceClient', () => {
       expect(result.symbol).toBe('bar');
       expect(result.callers).toEqual([]);
       const calleeNames = result.callees.map((c) => c.calleeSymbol);
-      expect(calleeNames).toEqual(expect.arrayContaining(['foo', 'baz']));
-      expect(calleeNames).not.toContain('if');
-      expect(calleeNames).not.toContain('return');
-      expect(calleeNames).not.toContain('bar');
+      expect([...calleeNames].sort()).toEqual(['bar', 'baz', 'foo']);
+      expect(result.callees).toEqual(expect.arrayContaining([
+        expect.objectContaining({ calleeSymbol: 'bar', line: 9 }),
+        expect.objectContaining({ calleeSymbol: 'foo', line: 4 }),
+        expect.objectContaining({ calleeSymbol: 'baz', line: 7 }),
+      ]));
+      expect(result.metadata).toMatchObject({ resolutionBackend: 'heuristic_fallback',
+        coverage: { complete: false, direct_scope: 'bounded_fallback_candidates' } });
       expect(result.metadata.totalCallees).toBe(result.callees.length);
 
       fs.rmSync(tempDir, { recursive: true, force: true });
@@ -1765,6 +1774,7 @@ describe('ContextServiceClient', () => {
           'export function bar() {',
           '  return foo();',
           '}',
+          'function foo() { return 1; }',
           '',
         ].join('\n'),
         'utf-8'
@@ -1787,8 +1797,9 @@ describe('ContextServiceClient', () => {
       });
 
       expect(result.metadata.direction).toBe('both');
-      expect(result.callers.some((c) => c.file.includes('src/caller.ts'))).toBe(true);
-      expect(result.callees.map((c) => c.calleeSymbol)).toContain('foo');
+      expect(result.callers).toEqual([expect.objectContaining({file:'src/caller.ts',line:3,callerSymbol:'outer'})]);
+      expect(result.callees).toEqual([expect.objectContaining({file:'src/bar.ts',line:2,calleeSymbol:'foo'})]);
+      expect(result.metadata.coverage).toMatchObject({complete:false,distinct_caller_owners:1});
 
       fs.rmSync(tempDir, { recursive: true, force: true });
     });
