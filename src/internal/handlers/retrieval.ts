@@ -23,7 +23,7 @@ import type {
 import { getInternalCache } from './performance.js';
 import { handlerMemoScope } from './handlerMemoScope.js';
 
-const RETRIEVE_CACHE_KEY_VERSION = 'v3';
+const RETRIEVE_CACHE_KEY_VERSION = 'v4';
 
 /**
  * Build an EmbeddingRuntimeStatus for quality-warning evaluation.

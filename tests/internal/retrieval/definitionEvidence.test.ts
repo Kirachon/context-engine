@@ -61,6 +61,30 @@ describe('source-verified definition evidence', () => {
     expect(selectSourceDefinition(catalog,q,'src/orchard.ts',source)?.site.name).toBe('readWaterSensors');
   });
 
+  it('accepts compact descriptive labels only with strong name overlap, not operator, docs or test requests', () => {
+    const plan = parseDefinitionQuery('Receipt packet assembly')!;
+    expect(plan).toMatchObject({ shortLabel: true });
+    const catalog = createDefinitionCatalog(graph([
+      {path:'src/receipt.ts',name:'assembleReceiptPacket',start:1,end:1},
+      {path:'src/receipt.ts',name:'assembleReceiptPackets',start:2,end:2},
+      {path:'src/receipt.ts',name:'packReceipt',start:3,end:3},
+      {path:'src/receiptPackets.ts',name:'doWork',start:1,end:1},
+    ]),()=>true)!;
+    const hits = selectDefinitionSites(catalog,plan,5,()=>true);
+    expect(hits.map(h=>h.path)).toEqual(['src/receipt.ts']);
+    const source = [
+      'function assembleReceiptPacket() { return 1; }',
+      'function assembleReceiptPackets() { return 2; }',
+      'function packReceipt() { return 3; }',
+    ].join('\n');
+    const first = selectSourceDefinition(catalog,plan,'src/receipt.ts',source)!;
+    const alternate = selectSourceDefinition(catalog,plan,'src/receipt.ts',source,undefined,new Set([first.site.name]));
+    expect([first.site.name,alternate?.site.name].sort()).toEqual(['assembleReceiptPacket','assembleReceiptPackets']);
+    for(const q of ['receipt packet assembly docs','receipt packet assembly tests','not receipt packet assembly',
+      'receipt assembly OR parcel','src/receipt.ts','"receipt packet assembly"','receipt call sites',
+      'receipt packet assembly include:docs','receipt']) expect(parseDefinitionQuery(q)).toBeUndefined();
+  });
+
   it('preserves EOF source coordinates and rejects a type re-export masquerading as a declaration', () => {
     const site: DefinitionSite = {path:'src/a.ts',name:'makeLedger',kind:'function',start:2,end:4,hash:'x'};
     const text = '// header\r\nexport function makeLedger() {\r\n  return "📦"; }\r\n';
@@ -81,6 +105,11 @@ describe('source-verified definition evidence', () => {
     expect(isSafeDefinitionExcerpt('const key = "'+canary+'";\n'+definition,definition)).toBe(false);
     expect(isSafeDefinitionExcerpt('const password = "FictionalSecret42";\n'+definition,definition)).toBe(false);
     expect(isSafeDefinitionExcerpt(definition+'\nconst token = actualSession.getValue();',definition)).toBe(true);
+    const typedSource = 'function isTokenLike(token: string): boolean { return !!token; }\n' +
+      'function choose(tokens: string[], i: number) { const token = tokens[i]; return token; }\n' + definition;
+    expect(isSafeDefinitionExcerpt(typedSource,definition,'src/typed.ts')).toBe(true);
+    expect(isSafeDefinitionExcerpt('// token = fakeReference.property;\n'+definition,definition)).toBe(false);
+    expect(isSafeDefinitionExcerpt('const token = parseInt(1234567890);\n'+definition,definition)).toBe(false);
     expect(isSafeDefinitionExcerpt('const token = actualSession.getValue();','const token = actualSession.getValue();')).toBe(false);
   });
 });

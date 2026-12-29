@@ -4008,7 +4008,7 @@ export class ContextServiceClient {
     const marker = this.getIndexFingerprint();
     if (marker === 'no-state' || marker === 'unknown') return null;
     let key = (checked ? `${marker}:corpus=${current}` : marker) + ':privacy=' + protectedPathFingerprint()
-      + ':source-snippets-v4:definitions=' + this.definitionEvidence;
+      + ':source-snippets-v4:definitions-v2=' + this.definitionEvidence;
     // Both parsers can accept the same question. Their selection also depends
     // on the requested limit, so namespace the evidence mode independently.
     if (this.questionEvidence && query && parseQuestionEvidence(query)) key += ':question-evidence-v2';
@@ -5597,6 +5597,7 @@ export class ContextServiceClient {
       const { rules, allowed } = this.symbolReadScope();
       const hits: SearchResult[] = [];
       const paths = new Set<string>();
+      const alternates: SearchResult[] = [];
       const inspected = new Set<string>();
       const inspect = async (file: string, nominated?: typeof sites[number]):
         Promise<{ hit: SearchResult; score: number } | undefined> => {
@@ -5612,7 +5613,22 @@ export class ContextServiceClient {
           const chosen = selectSourceDefinition(catalog, plan, file, content, nominated);
           if (!chosen || chosen.site.hash !== hash) return;
           const snippet = sourceDefinitionSnippet(chosen.site, content);
-          if (!snippet || !isSafeDefinitionExcerpt(content, snippet.content)) return;
+          if (!snippet || !isSafeDefinitionExcerpt(content, snippet.content, file)) return;
+          // Compact noun labels may genuinely describe two similarly named
+          // declarations in one file (e.g. singular and batch operations).
+          // Preserve a close, independently verified alternate rather than
+          // inventing a preference from an underspecified label.
+          if (!('exact' in plan) && plan.shortLabel && topK > 1 && alternates.length < 2) {
+            const alternate = selectSourceDefinition(catalog, plan, file, content, nominated, new Set([chosen.site.name]));
+            if (alternate && alternate.site.hash === hash && alternate.score >= chosen.score * 0.82 && alternate.score > 0) {
+              const alternateSnippet = sourceDefinitionSnippet(alternate.site, content);
+              if (alternateSnippet && isSafeDefinitionExcerpt(content, alternateSnippet.content, file)) alternates.push({
+                path: file, content: alternateSnippet.content, lines: alternateSnippet.lines,
+                relevanceScore: 0.85, matchType: 'keyword', retrievedAt: new Date().toISOString(),
+                definitionPassage: { symbol: alternate.site.name, offset: alternateSnippet.symbolOffset },
+              });
+            }
+          }
           return {
             score: chosen.score,
             hit: { path: file, content: snippet.content, lines: snippet.lines,
@@ -5637,7 +5653,7 @@ export class ContextServiceClient {
       // When identifier/path concepts are insufficient, use a bounded second
       // local keyword window with only meaningful terms and verify definitions
       // in its strongest files. No whole-repository reread or external model.
-      if (!('exact' in plan) && hits.length < wanted && plan.concepts.length >= 3 && verified()) {
+      if (!('exact' in plan) && !plan.shortLabel && hits.length < wanted && plan.concepts.length >= 3 && verified()) {
         const originalDiagnostics = this.getLastSearchDiagnostics();
         try {
           const secondary = await this.keywordFallbackSearch(plan.concepts.join(' '), 18, {
@@ -5665,7 +5681,7 @@ export class ContextServiceClient {
           after.source_fingerprint !== snapshot.source_fingerprint || after.updated_at !== snapshot.updated_at ||
           after.graph_status !== 'ready' || after.degraded_reason) return accessCurrent() ? base : [];
       if (!hits.length) return base;
-      return [...hits, ...base.filter(r => !paths.has(r.path))].slice(0, topK);
+      return [...hits, ...alternates, ...base.filter(r => !paths.has(r.path))].slice(0, topK);
     } catch {
       options?.signal?.throwIfAborted();
       return accessCurrent() ? base : [];
@@ -8078,7 +8094,7 @@ export class ContextServiceClient {
 
     const watchScope = watchedScope(this);
     const normalizedCacheOptions = {
-      snippetSelectionVersion: 4,
+      snippetSelectionVersion: 5,
       definitionEvidenceSelection: this.definitionEvidence,
       questionEvidenceSelection: this.questionEvidence,
       exactPathHints: exactPathHintRescueEnabled(),
@@ -8261,7 +8277,9 @@ export class ContextServiceClient {
     }
 
     // Sort files by relevance and take top files
-    const definitionOrder = new Map(searchResults.filter(r => r.definitionPassage).map((r, i) => [r.path, i]));
+    const definitionOrder = new Map<string, number>();
+    for (const result of searchResults) if (result.definitionPassage && !definitionOrder.has(result.path))
+      definitionOrder.set(result.path, definitionOrder.size);
     const sortedFiles = Array.from(fileMap.entries())
       .sort((a, b) => {
         const d = (definitionOrder.get(a[0]) ?? Number.MAX_SAFE_INTEGER) -

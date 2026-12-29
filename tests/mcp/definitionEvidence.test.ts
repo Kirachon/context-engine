@@ -21,7 +21,10 @@ it('recovers verified late-file declarations, protects source boundaries, and an
     fs.mkdirSync(path.join(root,'src'));
     for(let i=0;i<190;i++) fs.writeFileSync(path.join(root,'src',`a\${String(i).padStart(3,'0')}.ts`),`export const filler\${i}=1;\n`);
     const file='src/z-ledger.ts', exact='generateVoucherReceipt';
-    fs.writeFileSync(path.join(root,file),'\nexport function generateVoucherReceipt(id: string) {\n  return "voucher-" + id;\n}\n');
+    fs.writeFileSync(path.join(root,file),'\nexport function generateVoucherReceipt(id: string) {\n  return "voucher-" + id;\n}\n' +
+      'export function generateVoucherReceipts(ids:string[]) { return ids.map(generateVoucherReceipt); }\n' +
+      'function isTokenLike(token: string): boolean { return !!token; }\n' +
+      'function choose(tokens: string[], i:number){ const token = tokens[i]; return token; }\n');
     fs.writeFileSync(path.join(root,'src','a-reexport.ts'),'export {generateVoucherReceipt} from "./z-ledger.js";\n');
     fs.mkdirSync(path.join(root,'private'));
     fs.writeFileSync(path.join(root,'private','secret.ts'),'export function generateVoucherReceipt(){return "private-canary";}');
@@ -39,6 +42,14 @@ it('recovers verified late-file declarations, protects source boundaries, and an
       expect(ctx.files[0].snippets.map((s:any)=>s.text).join('\n')).toContain(exact);
       expect(JSON.stringify(ctx)).not.toContain('private-canary');
     }
+    const label='Voucher receipt generation';
+    const labelRetr=(await handleCodebaseRetrieval({query:label,top_k:5},client)).structuredContent as any;
+    expect(labelRetr.results[0].file).toBe(file);
+    expect(labelRetr.results.filter((r:any)=>r.file===file).map((r:any)=>r.content).join('\n')).toContain('function generateVoucherReceipts');
+    const labelCtx=(await handleGetContext({query:label,max_files:5,token_budget:500,bypass_cache:true},client)).structuredContent as any;
+    const labelText=labelCtx.files[0].snippets.map((s:any)=>s.text).join('\n');
+    expect(labelText).toContain('generateVoucherReceipt');
+    expect(labelText).toContain('generateVoucherReceipts');
     const prefix=(await handleCodebaseRetrieval({query:'generateVoucherReceip',top_k:5},client)).structuredContent as any;
     expect(prefix.results).toEqual([]);
     const scoped=(await handleCodebaseRetrieval({query:exact,top_k:5,exclude_paths:[file]},client)).structuredContent as any;
