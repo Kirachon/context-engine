@@ -171,6 +171,16 @@ export async function handleTraceSymbol(
   const includePaths = args.include_paths ? validatePathScopeGlobs(args.include_paths, 'include_paths') : undefined;
   const excludePaths = args.exclude_paths ? validatePathScopeGlobs(args.exclude_paths, 'exclude_paths') : undefined;
 
+  // Each navigation call fences its own scope, but a trace combines results
+  // from multiple calls. Do not publish an earlier definition after the
+  // caller's workspace grant was revoked during a later stage.
+  const accessCurrent = serviceClient.captureLookupAccessScope?.();
+  const checkScope = () => {
+    if (accessCurrent?.() === false) {
+      throw new Error('Workspace scope changed during symbol trace. Retry with the current scope.');
+    }
+  };
+  checkScope();
   const definition = await serviceClient.symbolDefinition(symbol, {
     bypassCache,
     includePaths,
@@ -178,6 +188,7 @@ export async function handleTraceSymbol(
     languageHint: args.language_hint,
   }) as SymbolDefinitionResult;
   const definitionDiagnostics = getSymbolNavigationDiagnostics(serviceClient);
+  checkScope();
 
   const references = await serviceClient.symbolReferencesSearch(symbol, topK, {
     bypassCache,
@@ -185,6 +196,7 @@ export async function handleTraceSymbol(
     excludePaths,
   }) as SearchResult[];
   const referenceDiagnostics = getSymbolNavigationDiagnostics(serviceClient);
+  checkScope();
 
   const relationships = await serviceClient.callRelationships(symbol, {
     direction: 'both',
@@ -194,6 +206,7 @@ export async function handleTraceSymbol(
     excludePaths,
     languageHint: args.language_hint,
   }) as CallRelationshipsResult;
+  checkScope();
   const targetState = (relationships as {metadata?: {targetResolution?: {state:string}}}).metadata?.targetResolution?.state;
   if (targetState === 'not_found' || (!definition.found && !references.length && !relationships.callers.length && !relationships.callees.length)) {
     throw new Error('No verified symbol target in the allowed candidate scope; cannot assess its impact or trace.');
@@ -214,6 +227,7 @@ export async function handleTraceSymbol(
     relationshipDiagnostics,
   });
 
+  checkScope();
   return okResult(formatTraceSymbolText(structured), structured);
 }
 

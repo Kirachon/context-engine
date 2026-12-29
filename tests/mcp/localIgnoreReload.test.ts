@@ -191,8 +191,11 @@ describe('offline local index: root ignore edits without a watched policy', () =
     expect(update).toMatchObject({ indexed: 1, skipped: 1, errors: [] });
     expect(asyncRead.mock.calls.map(row => String(row[0]))).toEqual([helper]);
     const reads = jest.spyOn(client, 'getFile');
-    expect(await (client as any).findRelatedFiles(allowed, new Set())).toEqual([helper]);
-    expect(reads.mock.calls.map(([p]) => p)).toEqual([allowed, helper]);
+    // The private import walker uses path.join, yielding native separators.
+    const slashPath = (value: string) => value.replace(/\\/g, '/');
+    const related: string[] = await (client as any).findRelatedFiles(allowed, new Set());
+    expect(related.map(slashPath)).toEqual([helper]);
+    expect(reads.mock.calls.map(([p]) => slashPath(p))).toEqual([allowed, helper]);
     const before = state();
     asyncRead.mockClear();
     fs.writeFileSync(file('.contextignore'), 'invalid\0control');

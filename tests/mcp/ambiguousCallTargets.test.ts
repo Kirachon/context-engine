@@ -7,6 +7,8 @@ import { FEATURE_FLAGS } from '../../src/config/features.js';
 import { handleCallRelationships } from '../../src/mcp/tools/search.js';
 import { handleImpactAnalysis } from '../../src/mcp/tools/impactAnalysis.js';
 import { handleTraceSymbol } from '../../src/mcp/tools/traceSymbol.js';
+import { executeToolCall } from '../../src/mcp/executeTool.js';
+import { validateStructuredContent } from '../../src/mcp/utils/outputSchemaContract.js';
 import { callRelationshipsTool } from '../../src/mcp/tools/searchToolDefinitions.js';
 
 it.each([false,true])('disambiguates bound call sites without widening scope; cold hydration disabled=%s', async disabled => {
@@ -78,14 +80,27 @@ it.each([false,true])('disambiguates bound call sites without widening scope; co
       expect(selection.callers.map(row=>row.callerSymbol)).toEqual([owner]);
     }
     await expect(call({declaration_column:7})).rejects.toThrow(/declaration_line/);
-    expect((await handleImpactAnalysis({symbol:'FictionalUnseenSymbol847'},c)).structuredContent).toMatchObject({
-      impact_summary:{risk_level:'not_assessed',risk_score:null},metadata:{target_resolution:{state:'not_found'}}});
+    await expect(handleImpactAnalysis({symbol:'FictionalUnseenSymbol847'},c)).rejects.toThrow(/No verified symbol.*risk not assessed/);
     await expect(handleTraceSymbol({symbol:'FictionalUnseenSymbol847'},c)).rejects.toThrow(/No verified symbol/);
     await expect(call({declaration_file:'../outside.ts'})).rejects.toThrow(/workspace-relative/);
     await expect(call({declaration_line:2})).rejects.toThrow(/requires declaration_file/);
-    expect((await handleImpactAnalysis({symbol:'adjust'},c)).structuredContent).toMatchObject({
-      definition:{found:false},impact_summary:{risk_level:'not_assessed',risk_score:null},
-      impact_surface:{callers:[],callees:[],references:[]},test_candidates:[],metadata:{target_resolution:{state:'ambiguous'}}});
+    await expect(handleImpactAnalysis({symbol:'adjust'},c)).rejects.toThrow(/Ambiguous symbol.*risk not assessed/);
+    const scopedImpact = await handleImpactAnalysis({symbol:'adjust',include_paths:['src/right.ts']},c);
+    expect(scopedImpact.structuredContent?.definition).toMatchObject({found:true,file:'src/right.ts'});
+    expect(scopedImpact.structuredContent?.impact_summary.direct_caller_count).toBe(1);
+    expect(scopedImpact.structuredContent?.impact_summary.risk_score).toEqual(expect.any(Number));
+    expect(validateStructuredContent('impact_analysis',scopedImpact.structuredContent).valid).toBe(true);
+    // The shared transport executor sends actual tool errors without the
+    // v1 success-schema fields (and records a real error, not a success).
+    for (const symbol of ['adjust','FictionalUnseenSymbol847']) {
+      const execution=await executeToolCall({name:'impact_analysis',args:{symbol},log:()=>{},
+        toolHandlers:new Map([['impact_analysis',args=>handleImpactAnalysis(args as {symbol:string},c)]])});
+      expect(execution.result).toBe('error');
+      expect(execution.response.isError).toBe(true);
+      expect(execution.response).not.toHaveProperty('structuredContent');
+      expect(execution.response.content[0].text).toContain('risk not assessed');
+      expect(JSON.stringify(execution.response)).not.toMatch(/src\/left.ts|src\/right.ts|risk_score|priv.ts/);
+    }
     await expect(handleTraceSymbol({symbol:'adjust'},c)).rejects.toThrow(/Ambiguous symbol/);
     expect(callRelationshipsTool.inputSchema.properties.declaration_file.type).toBe('string');
   } finally {

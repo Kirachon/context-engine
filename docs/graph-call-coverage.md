@@ -24,6 +24,18 @@ If no permitted candidate matches an explicit selector, no edges are returned.
 In degraded mode the candidate and edge window is bounded, so a missing candidate
 is not proof of global absence. Anonymous callback and module-level invocations
 carry a distinct owner label rather than the name of an unrelated enclosing function.
-For ambiguous or missing targets, `impact_analysis` returns no blended impact
-surface, `risk_level: "not_assessed"`, and `risk_score: null`. For ambiguous
-names, `trace_symbol` asks for narrower scope rather than tracing a composite target.
+For ambiguous or missing targets, `impact_analysis` and `trace_symbol` return
+an actionable MCP tool error, without a successful structured analysis. No risk
+score is calculated or fabricated. Use `call_relationships` to inspect candidate
+locations, or narrow the path scope and retry. Successful impact assessments retain
+the v1 numeric risk score and low/medium/high risk level.
+
+### Compatibility and migration (v1.9.1 development line, 2026-12-29)
+
+Compared with main at `728ee86`, the three optional declaration selectors do not
+change existing required parameters or successful response schemas. Clients
+should check `isError` before parsing impact or trace fields. An unresolved or
+ambiguous target previously could appear to succeed; refusing that result is an
+intentional safety correction. Trace also refuses to combine evidence across a
+change in authorized workspace scope. Index/lexical health now distinguishes
+established readiness from initialization or unavailable optional components.

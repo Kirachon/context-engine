@@ -6,6 +6,8 @@ Use the existing MCP tool `impact_analysis` before changing an identifier. For e
 {"symbol":"calculateRate","top_k":5}
 ```
 
+If the symbol is ambiguous or absent within the allowed candidate scope, the tool returns an actionable MCP error and does not assign a risk score. This is not a low-risk finding. Inspect candidate declarations with `call_relationships` and narrow the path scope before retrying.
+
 Read the response in this order:
 
 1. Check the returned definition. Identifiers are matched by name; two packages can define the same name. Finding a reference does not prove which declaration it uses.
