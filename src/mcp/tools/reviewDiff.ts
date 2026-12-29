@@ -93,8 +93,23 @@ export async function performReviewDiff(
     assertNonEmptyDiffScope(diff, changedFiles);
     noteReviewFlowStage(flow, 'scope_validated');
 
+    // A partial diff may need current source for lexical context. Keep that
+    // asynchronous read bound to the same grant until findings are returned.
+    // Reviewing supplied diff text alone does not require source access.
+    let accessCurrent: (() => boolean) | undefined;
+    let workspaceTextRead = false;
+    const assertReadScope = () => {
+      if (accessCurrent?.() === false) throw new Error('Workspace scope changed during diff review.');
+    };
     const runtime: ReviewDiffInput['runtime'] = {
-      readFile: (filePath: string) => serviceClient.getFile(filePath),
+      readFile: async (filePath: string) => {
+        accessCurrent ??= serviceClient.captureLookupAccessScope?.();
+        assertReadScope();
+        const content = await serviceClient.getFile(filePath);
+        workspaceTextRead = true;
+        assertReadScope();
+        return content;
+      },
     };
     if (args.options?.enable_llm) {
       const taskRuntime = createOpenAITaskRuntime(serviceClient);
@@ -165,6 +180,7 @@ export async function performReviewDiff(
 
     noteReviewFlowStage(flow, 'review:invoke');
     const result = await reviewDiff(input);
+    if (workspaceTextRead) assertReadScope();
     noteReviewFlowStage(flow, 'review:complete');
     noteReviewFlowStage(flow, 'complete:success');
     completedSuccessfully = true;
@@ -219,7 +235,7 @@ export async function handleReviewDiff(
 
 export const reviewDiffTool = {
   name: 'review_diff',
-  description: 'Enterprise-grade diff-first review with deterministic preflight and structured JSON output.',
+  description: 'Diff-first review with structural preflight, limited literal checks, and optional analyzers/LLM. Preflight alone does not verify behavior.',
   inputSchema: {
     type: 'object',
     properties: {

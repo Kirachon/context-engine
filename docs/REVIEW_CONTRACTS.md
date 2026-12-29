@@ -72,7 +72,8 @@ Tool registration is authoritative in `src/mcp/server.ts`.
 
 ### Review tools
 
-- `review_diff`: enterprise diff-first review (deterministic preflight + optional invariants/analyzers/LLM + optional SARIF/Markdown)
+- `review_diff`: diff-first review (structural preflight, limited literal checks, optional invariants/analyzers/LLM, optional SARIF/Markdown). Preflight alone does not establish behavioral correctness.
+  - `PRE006` flags changed JavaScript/TypeScript literal Number division by zero based on a local syntax tree, not string matching. It reports non-finite result if evaluated and does not infer intent, reachability, dynamic values, BigInt arithmetic, or arbitrary constant expressions. It needs a complete parseable new-side prefix starting at line 1 or a current workspace file matching all shown new-side hunks; otherwise coverage is explicitly incomplete. It performs no code execution. Without source context or the local parser, the diagnostic is skipped rather than trusting an isolated fragment.
 - `review_changes`: structured LLM review of a unified diff (different schema from `review_diff`)
 - `review_git_diff`: obtains a git diff, then runs `review_changes`
 - `check_invariants`: deterministic YAML invariants against a diff (`.review-invariants.yml`)

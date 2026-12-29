@@ -1,6 +1,7 @@
 import type { EnterpriseLLMClient } from './llm/types.js';
 import type { StaticAnalyzerId } from './checks/adapters/types.js';
 import { createReviewDiffContext } from './context/diffContext.js';
+import { checkLiteralZeroDivision } from './checks/literalArithmetic.js';
 import { runReviewAnalyzers } from './pipeline/analyzerOrchestrator.js';
 import { buildDeterministicFindings, buildReviewDiffResult } from './pipeline/synthesis.js';
 import type { EnterpriseReviewResult } from './types.js';
@@ -47,6 +48,7 @@ export async function reviewDiff(input: ReviewDiffInput): Promise<EnterpriseRevi
 
   const preflightStartedAt = Date.now();
   const context = createReviewDiffContext(input.diff, input.changed_files);
+  const literalArithmetic = await checkLiteralZeroDivision(context.parsedDiff, context.preflight.changed_files, input.runtime?.readFile);
   const preflightMs = Date.now() - preflightStartedAt;
 
   const deterministicFindings = buildDeterministicFindings({
@@ -65,7 +67,8 @@ export async function reviewDiff(input: ReviewDiffInput): Promise<EnterpriseRevi
     context,
     input,
     analyzerResults,
-    deterministicFindings,
+    deterministicFindings: [...deterministicFindings, ...literalArithmetic.findings],
+    literalArithmetic,
     durationMs: Date.now() - startedAt,
     preflightMs,
   });

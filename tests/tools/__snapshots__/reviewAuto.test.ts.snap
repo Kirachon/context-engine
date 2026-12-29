@@ -62,7 +62,7 @@ exports[`review_auto tool selects review_diff when diff is provided 1`] = `
       "static_analyzers_executed": 0,
       "timings_ms": {},
     },
-    "summary": "Classified as feature. Risk 4/5. 1 files changed (+1/-1). 2 deterministic findings.",
+    "summary": "Classified as feature. Risk 4/5. 1 files changed (+1/-1). 2 findings. Structural preflight and limited literal checks; behavior not verified.",
   },
   "rationale": "diff provided -> using review_diff",
   "selected_tool": "review_diff",
