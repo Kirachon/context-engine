@@ -60,6 +60,22 @@ describe('exact source evidence under budget pressure', () => {
     expect(pick(text, '1-3', 1, 'unrelated')).toEqual([]);
   });
 
+  it('prioritizes an existing numeric anchor over unrelated matched words and preserves exact source', () => {
+    const text = 'export function helper() {}\nconst time = 180_000;\n' + 'noise '.repeat(80);
+    const start = text.indexOf('180_000');
+    const chosen = selectEvidenceSlices(text, '1-3', 6, evidenceQueryTerms('When do three minutes elapse?'), {start, length: 7});
+    expect(chosen).toEqual([{text:'const time = 180_000;', lines:'2-2'}]);
+    const long = 'helper ' + 'x'.repeat(90) + '180_000' + 'y'.repeat(90);
+    const fragment = selectEvidenceSlices(long, '20', 3, evidenceQueryTerms('helper'), {start:long.indexOf('180_000'), length:7});
+    expect(fragment).toHaveLength(1);
+    expect(fragment[0].text).toContain('180_000');
+    expect(long).toContain(fragment[0].text);
+    expect(fragment[0].lines).toBe('20-20');
+    expect(estimateEvidenceTokens(fragment[0].text)).toBeLessThanOrEqual(3);
+    expect(selectEvidenceSlices(text, '1-3', 5, evidenceQueryTerms('helper'), {start:99999, length:7}))
+      .toEqual(selectEvidenceSlices(text, '1-3', 5, evidenceQueryTerms('helper')));
+  });
+
   it('reports exact source spans and never overruns varied budgets on deterministic mixed inputs', () => {
     for (let example = 0; example < 16; example++) {
       const separator = example % 2 ? '\n' : '\r\n';

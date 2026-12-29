@@ -30,6 +30,11 @@ it('admits an authorized basename-only file with real lines, alongside quantity 
     expect(rows[0]).toMatchObject({ content: 'export const width = 2;', lines: '2-2' });
     expect((await client.localKeywordSearch('When do three minutes elapse?', 5, { bypassCache: true }))
       .some(row => row.path === 'worker.ts' && row.content.includes('180_000'))).toBe(true);
+    const clipped = await client.getContextForPrompt('When do three minutes elapse?', {
+      maxFiles: 1, tokenBudget: 6, includeRelated: false, bypassCache: true,
+    });
+    expect(clipped.files.some(file => file.path === 'worker.ts' && file.snippets.some(s => s.text.includes('180_000')))).toBe(true);
+    expect(clipped.metadata.totalTokens).toBeLessThanOrEqual(6);
     expect(await client.localKeywordSearch(query, 5, { bypassCache: true, excludePaths: ['aperture.ts'] })).toEqual([]);
     const dualQuery = 'What makes the stale lease expire after three minutes?';
     expect(parseFreshnessQuestion(dualQuery)).toBeDefined();

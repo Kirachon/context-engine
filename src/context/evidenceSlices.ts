@@ -17,7 +17,8 @@ export interface EvidenceSlice { text: string; lines: string; }
 
 /** Actual costs are per emitted contiguous slice. The response envelope is not charged as source text. */
 export function selectEvidenceSlices(
-  text: string, sourceLines: string | undefined, maxTokens: number, terms: ReadonlySet<string>
+  text: string, sourceLines: string | undefined, maxTokens: number, terms: ReadonlySet<string>,
+  preferred?: { start: number; length: number }
 ): EvidenceSlice[] {
   if (!text || maxTokens < 1) return [];
   if (estimateEvidenceTokens(text) <= maxTokens) return [{ text, lines: sourceLines || 'unknown' }];
@@ -73,10 +74,35 @@ export function selectEvidenceSlices(
     return true;
   }
 
+  // A caller may supply a match verified against these same authorized bytes,
+  // e.g. a converted quantity. Preserve it even without literal query words.
+  let preferredFragment = false;
+  if (preferred && Number.isSafeInteger(preferred.start) && Number.isSafeInteger(preferred.length) &&
+      preferred.start >= 0 && preferred.length > 0 && preferred.start + preferred.length <= text.length) {
+    const index = lines.findIndex(line => line.lo <= preferred.start && preferred.start + preferred.length <= line.hi);
+    if (index >= 0) {
+      const line = lines[index];
+      if (addLine(index)) line.hits.forEach(term => covered.add(term));
+      else if (preferred.length <= left * 4) {
+        const capacity = left * 4;
+        let start = Math.max(line.lo, Math.min(line.hi - capacity, preferred.start - Math.floor((capacity - preferred.length) / 2)));
+        let end = Math.min(line.hi, start + capacity);
+        if (start > line.lo && /[\uDC00-\uDFFF]/.test(text[start])) start++;
+        if (end < line.hi && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
+        if (start <= preferred.start && end >= preferred.start + preferred.length) {
+          ranges.push({ first: index, last: index, lo: start, hi: end });
+          left -= cost(start, end);
+          preferredFragment = true;
+        }
+      }
+    }
+  }
+
   const candidates = lines.map((_, i) => i).filter(i => lines[i].hits.size)
     .sort((a, b) => lines[b].weight - lines[a].weight || a - b);
   // Reserve complete evidence for distinct query terms before spending anything on surroundings.
   for (const i of candidates) {
+    if (preferredFragment) break;
     if ([...lines[i].hits].every(t => covered.has(t)) || !addLine(i)) continue;
     lines[i].hits.forEach(t => covered.add(t));
   }
@@ -93,7 +119,7 @@ export function selectEvidenceSlices(
       ranges.push({ first: i, last: i, lo: start, hi: end });
       break;
     }
-  } else {
+  } else if (!preferredFragment) {
     if (!ranges.length) {
       // No lexical hit: retain the first complete declaration that fits, else the first useful line.
       const available = lines.map((_, i) => i).filter(i => cost(lines[i].lo, lines[i].hi) <= left &&

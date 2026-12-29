@@ -87,7 +87,7 @@ import {
 } from '../retrieval/providers/semanticRuntime.js';
 import { describeEmbeddingRuntimeStatus, type EmbeddingRuntimeStatus } from '../internal/retrieval/embeddingRuntime.js';
 import { scoreLexicalCandidates } from '../internal/retrieval/lexical.js';
-import { parseQuestionEvidence, hasQuestionBasename, questionEvidenceOffset } from '../internal/retrieval/questionEvidence.js';
+import { parseQuestionEvidence, hasQuestionBasename, questionEvidenceOffset, questionEvidenceAnchor } from '../internal/retrieval/questionEvidence.js';
 import { parseFreshnessQuestion, parseQuestion, questionPassage, questionPathScore } from '../internal/retrieval/questionPassage.js';
 import {
   snapshotRetrievalV2FeatureFlags,
@@ -7855,7 +7855,8 @@ export class ContextServiceClient {
 
     const watchScope = watchedScope(this);
     const normalizedCacheOptions = {
-      snippetSelectionVersion: 2,
+      snippetSelectionVersion: 3,
+      questionEvidenceSelection: this.questionEvidence,
       exactPathHints: exactPathHintRescueEnabled(),
       watchScope,
       maxFiles,
@@ -8046,6 +8047,7 @@ export class ContextServiceClient {
     // Calculate per-file budget upfront for parallel processing
     const perFileBudget = Math.floor(tokenBudget / maxFiles);
     const queryTerms = evidenceQueryTerms(query);
+    const evidencePlan = this.questionEvidence && !normalizedScope ? parseQuestionEvidence(query) : undefined;
 
     // =========================================================================
     // PARALLELIZATION: Process all files concurrently using Promise.all
@@ -8067,7 +8069,8 @@ export class ContextServiceClient {
 
       for (const result of results) {
         const snippetBudget = Math.floor(perFileBudget / results.length);
-        const slices = selectEvidenceSlices(result.content, result.lines, snippetBudget, queryTerms);
+        const anchor = evidencePlan ? questionEvidenceAnchor(evidencePlan, result.path, result.content) : undefined;
+        const slices = selectEvidenceSlices(result.content, result.lines, snippetBudget, queryTerms, anchor);
         if (this.estimateTokens(result.content) > snippetBudget) {
           truncated = true;
           truncationReasons.add('token_budget');

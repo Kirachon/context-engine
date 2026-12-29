@@ -110,4 +110,3 @@ describe('stdio startup indexing and negotiated roots', () => {
     }
   });
 });
-
