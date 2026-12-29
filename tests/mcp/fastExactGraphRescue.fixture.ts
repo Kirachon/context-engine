@@ -12,7 +12,7 @@ describe('optional uncached exact graph rescue', () => {
   const env = {
     CE_RETRIEVAL_PROVIDER: 'local_native', CONTEXT_ENGINE_OFFLINE_ONLY: '1',
     CE_INTERNAL_REQUEST_CACHE: 'false', CE_WATCHER_POLICY_REFRESH: 'false',
-    CE_PERF_PROFILE: 'fast', CE_FAST_EXACT_GRAPH_RESCUE: 'false', CE_FAST_EXACT_GRAPH_ASYNC_ONLY: 'false',
+    CE_EXACT_PATH_HINT_RESCUE: 'false', CE_PERF_PROFILE: 'fast', CE_FAST_EXACT_GRAPH_RESCUE: 'false', CE_FAST_EXACT_GRAPH_ASYNC_ONLY: 'false',
   };
   const original = Object.keys(env).map(key => [key, process.env[key]] as const);
   const symbol = 'InvoiceLedgerReconciler';

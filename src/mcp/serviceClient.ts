@@ -18,6 +18,7 @@ import * as crypto from 'crypto';
 import { evidenceQueryTerms, estimateEvidenceTokens, selectEvidenceSlices } from '../context/evidenceSlices.js';
 import * as fs from 'fs';
 import * as path from 'path';
+import { readExactSymbolPathHints } from '../internal/graph/exactPathHints.js';
 import { createRequire } from 'module';
 import { fileURLToPath } from 'url';
 import { Worker } from 'worker_threads';
@@ -932,7 +933,10 @@ const CACHE_TTL_MS = envMs('CE_SEARCH_CACHE_TTL_MS', 60_000, { min: 0 });
  * A bump here also invalidates the on-disk cache namespace: see
  * `PERSISTENT_SEARCH_CACHE_FILE_VERSION` below.
  */
-const SEMANTIC_SEARCH_CACHE_KEY_VERSION = 2;
+const SEMANTIC_SEARCH_CACHE_KEY_VERSION = 3;
+
+// Keep repaired results and negative cache entries separate from opt-out runs.
+const exactPathHintRescueEnabled = () => envBool('CE_EXACT_PATH_HINT_RESCUE', true) && !envBool('CE_FAST_EXACT_GRAPH_RESCUE', false);
 
 /**
  * Version of the persisted `.context-engine-search-cache.json` payload shape.
@@ -941,7 +945,7 @@ const SEMANTIC_SEARCH_CACHE_KEY_VERSION = 2;
  * wholesale on load rather than being reused under a collision-prone key
  * format.
  */
-const PERSISTENT_SEARCH_CACHE_FILE_VERSION = 2;
+const PERSISTENT_SEARCH_CACHE_FILE_VERSION = 3;
 
 /** Default timeout for AI API calls in milliseconds (2 minutes) */
 const DEFAULT_API_TIMEOUT_MS = 120000;
@@ -1715,6 +1719,7 @@ interface SemanticSearchCacheIdentity {
   scopeFragment: string;
   /** Result truncation / output-length limit; `'default'` when unset. */
   maxOutputLength: number | 'default';
+  exactPathHints: boolean;
   /** Optional commit-scoped namespace prefix (reactive review mode). */
   commitPrefix?: string;
 }
@@ -1731,6 +1736,7 @@ function serializeSemanticSearchCacheIdentity(identity: SemanticSearchCacheIdent
     String(identity.topK),
     identity.scopeFragment,
     `maxOutputLength=${identity.maxOutputLength}`,
+    `exactPathHints=${identity.exactPathHints}`,
   ].join(':');
   return reactiveCommitNamespace(identity.commitPrefix) + base;
 }
@@ -4183,6 +4189,7 @@ export class ContextServiceClient {
       topK,
       scopeFragment: this.getPathScopeCacheFragment(scope),
       maxOutputLength: maxOutputLength ?? 'default',
+      exactPathHints: exactPathHintRescueEnabled(),
       commitPrefix: (this.commitCacheEnabled && this.currentCommitHash)
         ? this.currentCommitHash.substring(0, 12)
         : undefined,
@@ -4190,7 +4197,7 @@ export class ContextServiceClient {
   }
 
   private getKeywordFallbackSearchCacheKey(query: string, topK: number, scope?: PathScopeOptions): string {
-    const baseKey = `keyword:${query}:${topK}:${this.getPathScopeCacheFragment(scope)}`;
+    const baseKey = `keyword:${query}:${topK}:${this.getPathScopeCacheFragment(scope)}:exactPathHints=${exactPathHintRescueEnabled()}`;
     if (this.commitCacheEnabled && this.currentCommitHash) {
       return reactiveCommitNamespace(this.currentCommitHash) + baseKey;
     }
@@ -6786,6 +6793,70 @@ export class ContextServiceClient {
   }
 
   /**
+   * A bounded exact-name rescue only for an otherwise empty fast/native lookup.
+   * The graph is a path hint, not a source or a proof of correct/unique ranking.
+   */
+  private async rescueExactPathHints(name: string, topK: number, signal?: AbortSignal): Promise<SearchResult[]> {
+    const current = this.indexStatus.currentGenerationFingerprint;
+    const verified = () => this.lookupPolicyVerified === true && this.canUseSavedRetrievalIndexes() &&
+      !this.indexStatus.isStale && Boolean(current) &&
+      current === this.indexStatus.currentGenerationFingerprint && current === this.indexStatus.indexedGenerationFingerprint;
+    if (!exactPathHintRescueEnabled() || !Number.isInteger(topK) || topK < 1 || topK > 50 || !/^[A-Za-z_$][A-Za-z0-9_$]{2,79}$/.test(name) || !/[a-z][A-Z]|_[A-Za-z]|\d/.test(name) ||
+        !verified() || !this.isLocalNativeRetrievalProvider() || this.isLexicalSqliteSearchEnabled() ||
+        this.isChunkAwareExactSearchEnabled()) return [];
+    signal?.throwIfAborted();
+    const accessCurrent = this.captureLookupAccessScope();
+    try {
+      const hintedPaths = await readExactSymbolPathHints(this.workspacePath, name, signal);
+      if (!hintedPaths.length || !accessCurrent() || !verified()) return [];
+      const store = this.getIndexStateStore();
+      if (!store) return [];
+      const loaded = store.loadWithMetadata({ forUpdate: true });
+      const indexed = this.indexStateForActiveProvider(loaded).files;
+      if (!loaded.revision || current !== computeIndexGenerationFingerprint(indexed)) return [];
+      const { rules, allowed } = this.symbolReadScope();
+      const hits: SearchResult[] = [];
+      const escaped = name.replace(/\$/g, '\\$');
+      const exact = new RegExp('(?<![\\p{L}\\p{N}\\p{M}_$])' + escaped + '(?![\\p{L}\\p{N}\\p{M}_$])', 'u');
+      for (const file of hintedPaths) {
+        signal?.throwIfAborted();
+        if (!accessCurrent() || !verified()) return [];
+        try {
+          if (!Object.hasOwn(indexed, file) || !this.isLookupPathAllowed(file) ||
+              file.replace(/\\/g, '/').toLowerCase().startsWith('artifacts/') ||
+              !allowed(file) || !(await checkPathEligibility(this.workspacePath, file, rules)).eligible) continue;
+          const content = await this.getFile(file);
+          if (this.hashContent(content) !== indexed[file].hash || scanContentForSecrets(content).contentHasSecrets) continue;
+          const match = exact.exec(content);
+          if (!match) continue;
+          const start = Math.max(0, match.index - 200);
+          const end = Math.min(content.length, match.index + name.length + 400);
+          // Preserve the matched name and its actual source bounds. Avoid split surrogate pairs.
+          const lo = /[\uDC00-\uDFFF]/.test(content[start]) ? start + 1 : start;
+          const hi = /[\uD800-\uDBFF]/.test(content[end - 1]) ? end - 1 : end;
+          const snippet = content.slice(lo, hi);
+          const startLine = content.slice(0, lo).split('\n').length;
+          hits.push({
+            path: file.replace(/\\/g, '/'), content: snippet,
+            lines: startLine + '-' + (startLine + snippet.split('\n').length - 1),
+            relevanceScore: 0.8, matchType: 'keyword', retrievedAt: new Date().toISOString(),
+          });
+          if (hits.length >= topK) break;
+        } catch {
+          // An inaccessible/unverifiable candidate is not evidence.
+        }
+      }
+      signal?.throwIfAborted();
+      return accessCurrent() && verified() && store === this.getIndexStateStore() && store.revision() === loaded.revision
+        ? this.filterSearchResultsByScope(hits) : [];
+    } catch {
+      signal?.throwIfAborted();
+      return [];
+    }
+  }
+
+
+  /**
    * Fallback retrieval path when semantic formatting changes and no structured snippets can be parsed.
    * This performs a bounded keyword scan across indexable files to preserve tool usability.
    */
@@ -7250,7 +7321,10 @@ export class ContextServiceClient {
       });
 
       if (rankedResults.length === 0) {
-        return [];
+        return !normalizedScope && !liveOnly && !options?.liveSymbolFiles &&
+          !includeArtifacts && !includeDocs && !includeJson &&
+          scopedFiles.length > Math.max(topK * 30, 120)
+          ? this.rescueExactPathHints(cleanedQuery, topK, options?.signal) : [];
       }
 
       const maxScore = Math.max(...rankedResults.map((item) => item.__score));
@@ -7780,6 +7854,7 @@ export class ContextServiceClient {
     const watchScope = watchedScope(this);
     const normalizedCacheOptions = {
       snippetSelectionVersion: 2,
+      exactPathHints: exactPathHintRescueEnabled(),
       watchScope,
       maxFiles,
       tokenBudget,

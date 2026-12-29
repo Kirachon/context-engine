@@ -2005,7 +2005,7 @@ describe('ContextServiceClient', () => {
       expect(defaultClient.getActiveRetrievalProviderId()).toBe('local_native');
       expect(explicitClient.getActiveRetrievalProviderId()).toBe('local_native');
       expect(defaultKey).toEqual(explicitKey);
-      expect(defaultKey.startsWith('v2:local_native:')).toBe(true);
+      expect(defaultKey.startsWith('v3:local_native:')).toBe(true);
     });
 
     it('should cache results under retrieval-provider-scoped keys', async () => {
@@ -2025,7 +2025,7 @@ describe('ContextServiceClient', () => {
       );
       const query = 'cache isolation query';
       const openAIKey = (openAIClient as any).getCommitAwareCacheKey(query, 5);
-      expect(openAIKey.startsWith('v2:local_native:')).toBe(true);
+      expect(openAIKey.startsWith('v3:local_native:')).toBe(true);
 
       const firstResults = await openAIClient.semanticSearch(query, 5);
       const secondResults = await openAIClient.semanticSearch(query, 5);
@@ -2045,7 +2045,7 @@ describe('ContextServiceClient', () => {
       const cacheKey = (localNativeClient as any).getCommitAwareCacheKey('cache mix', 3);
       expect(localNativeClient.getActiveAIProviderId()).toBe('openai_session');
       expect(localNativeClient.getActiveRetrievalProviderId()).toBe('local_native');
-      expect(cacheKey.startsWith('v2:local_native:')).toBe(true);
+      expect(cacheKey.startsWith('v3:local_native:')).toBe(true);
     });
 
     it('should run retrieval shadow compare without changing primary semantic results', async () => {
@@ -3071,7 +3071,7 @@ describe('ContextServiceClient', () => {
       const keyClient = new ContextServiceClient(testWorkspace);
       const key = (keyClient as any).getCommitAwareCacheKey('cache mix', 3, undefined, undefined, 256);
 
-      expect(key.startsWith('v2:local_native:')).toBe(true);
+      expect(key.startsWith('v3:local_native:')).toBe(true);
       expect(key).toContain('maxOutputLength=256');
     });
 
