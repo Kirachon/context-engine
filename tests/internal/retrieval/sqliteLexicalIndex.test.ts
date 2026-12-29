@@ -102,6 +102,22 @@ describeSqlite('sqlite lexical index', () => {
     expect(results[0].chunkId).toContain('#L');
   });
 
+  it('does not confuse fallback after a failed database operation with a healthy empty result', async () => {
+    workspacePath = createTempWorkspace();
+    const dbPath = path.join(workspacePath, '.context-engine-lexical-index.sqlite');
+    fs.mkdirSync(dbPath); // a directory cannot be opened as a database, even as root
+    const index = createWorkspaceSqliteLexicalIndex({ workspacePath });
+    activeIndex = index;
+    expect(index.getOperationState()).toBe('not_probed');
+    await expect(index.search('absent', 5)).resolves.toEqual([]);
+    expect(index.getOperationState()).toBe('failed');
+    fs.rmdirSync(dbPath);
+    await expect(index.search('absent', 5)).resolves.toEqual([]);
+    expect(index.getOperationState()).toBe('ready'); // no matching documents, but the operation worked
+    index.clearCache?.();
+    expect(index.getOperationState()).toBe('not_probed');
+  });
+
   it('orders results by lexical relevance', async () => {
     workspacePath = createTempWorkspace();
     writeWorkspaceFile(

@@ -55,6 +55,7 @@ type CallRelationshipsResult = {
     graphStatus?: string;
     fallbackReason?: string | null;
     graphDegradedReason?: string | null;
+    targetResolution?: {state:'selected'|'ambiguous'|'not_found';candidates:Array<{file:string;line:number;column?:number}>;bounded:boolean};
     coverage?: { direct_scope: string; complete: false; possibly_truncated: boolean; distinct_caller_owners: number | null; unresolved_and_external_excluded: boolean };
   };
   callers: Array<{ file: string; line: number; snippet: string; score: number; callerSymbol?: string }>;
@@ -70,8 +71,8 @@ export type ImpactAnalysisStructuredContent = {
     direct_callee_count: number;
     impacted_file_count: number;
     impacted_files: string[];
-    risk_level: 'low' | 'medium' | 'high';
-    risk_score: number;
+    risk_level: 'low' | 'medium' | 'high' | 'not_assessed';
+    risk_score: number | null;
     risk_reasons: string[];
   };
   impact_surface: {
@@ -316,6 +317,29 @@ export async function handleImpactAnalysis(
   }) as CallRelationshipsResult;
   const relationshipDiagnostics = getSymbolNavigationDiagnostics(serviceClient);
   checkScope();
+  const resolution = relationships.metadata?.targetResolution;
+  const noEvidence = !definition.found && !references.length && !relationships.callers.length && !relationships.callees.length;
+  if (resolution?.state === 'ambiguous' || resolution?.state === 'not_found' || noEvidence) {
+    // Do not attach another same-name declaration's references (or its risk
+    // score) to a missing or unresolved target. Keep the response machine-readable.
+    const missing = resolution?.state !== 'ambiguous';
+    const reason = missing ? 'No verified target within the allowed candidate scope.' :
+      'Multiple visible same-named declarations. Narrow include_paths or choose a declaration with call_relationships.';
+    const unknown = buildImpactAnalysisStructuredContent({
+      symbol, topK, definition:{found:false,symbol}, references:[], relationships:{callers:[],callees:[]},
+      definitionDiagnostics, referenceDiagnostics, relationshipDiagnostics,
+    });
+    unknown.impact_summary.risk_level = 'not_assessed';
+    unknown.impact_summary.risk_score = null;
+    unknown.impact_summary.risk_reasons = [reason];
+    unknown.risks = []; unknown.recommended_validation = [];
+    unknown.metadata.degraded = true;
+    unknown.metadata.degraded_reasons = [...new Set([...unknown.metadata.degraded_reasons, missing ? 'target_not_found' : 'ambiguous_call_target'])];
+    unknown.metadata.target_resolution = resolution ?? {state:'not_found', candidates:[], bounded:true};
+    unknown.metadata.symbol_identity = missing ? 'target_not_verified' : 'same_named_declarations_require_disambiguation';
+    unknown.metadata.risk_score_scope = 'not_assessed_until_target_verified';
+    return okResult(formatImpactAnalysisText(unknown),unknown);
+  }
 
   // If runtime files fill the primary result window, give real tests one
   // bounded search of their own. Never replace a caller's include filters

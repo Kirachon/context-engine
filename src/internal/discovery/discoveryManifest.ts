@@ -53,7 +53,17 @@ export interface StrictDiscoveryVerification {
   readonly cooperativeLocalReads?: boolean;
 }
 
+/** A bounded reader can capture the very bytes whose digest enters the manifest.
+ * It runs only for canonically eligible paths in strict (fail-closed) discovery. */
+export interface StrictDiscoveryCapture {
+  readonly ignoreFiles: ReadonlyMap<string, string | null>;
+  allowsEntry(relative: string, directory: boolean): boolean;
+  countEntries(count: number): void;
+  hashFile(absolute: string, relative: string): Promise<string>;
+}
+
 export interface RunDiscoveryOptions {
+  readonly strictCapture?: StrictDiscoveryCapture;
   readonly workspacePath: string;
   /** Absolute directories to walk. Defaults to `[workspacePath]` when omitted/empty. */
   readonly indexingRoots?: readonly string[];
@@ -249,7 +259,8 @@ async function walkDirectory(
   results: Map<string, string>,
   strict: boolean,
   verification?: StrictDiscoveryVerification,
-  cooperativeDevice?: number
+  cooperativeDevice?: number,
+  capture?: StrictDiscoveryCapture
 ): Promise<void> {
   verification?.signal?.throwIfAborted();
   // Do not synchronously inspect files within a different mounted filesystem.
@@ -262,7 +273,18 @@ async function walkDirectory(
   }
   let entries: fs.Dirent[];
   try {
-    entries = await fs.promises.readdir(absoluteDirPath, { withFileTypes: true });
+    if (capture) {
+      // Enforce the bound while enumerating, not after readdir has allocated
+      // a potentially enormous directory. Dir's async iterator closes it.
+      capture.countEntries(1);
+      entries = [];
+      for await (const entry of await fs.promises.opendir(absoluteDirPath)) {
+        capture.countEntries(1);
+        entries.push(entry);
+      }
+    } else {
+      entries = await fs.promises.readdir(absoluteDirPath, { withFileTypes: true });
+    }
   } catch (error) {
     if (strict) throw error;
     return;
@@ -304,8 +326,9 @@ async function walkDirectory(
       if (isDirectorySegmentExcluded(ignoreRules, relativeEntryPath, entry.name)) {
         continue;
       }
+      if (capture && !capture.allowsEntry(relativeEntryPath, true)) continue;
       if (pending.length) await flushStrictHashes(pending, results, verification, cooperativeDevice);
-      await walkDirectory(absoluteEntryPath, relativeEntryPath, ignoreRules, results, strict, verification, cooperativeDevice);
+      await walkDirectory(absoluteEntryPath, relativeEntryPath, ignoreRules, results, strict, verification, cooperativeDevice, capture);
       continue;
     }
 
@@ -314,6 +337,11 @@ async function walkDirectory(
         continue;
       }
       if (!isEligibleFileName(entry.name)) {
+        continue;
+      }
+      if (capture) {
+        if (!capture.allowsEntry(relativeEntryPath, false)) continue;
+        results.set(relativeEntryPath, await capture.hashFile(absoluteEntryPath, relativeEntryPath));
         continue;
       }
       if (strict) {
@@ -352,10 +380,13 @@ function resolveIndexingRoots(workspacePath: string, indexingRoots?: readonly st
  * scanning a subroot never changes the shape of the resulting paths.
  */
 export async function runFullDiscovery(options: RunDiscoveryOptions): Promise<DiscoveryRunResult> {
+  if (options.strictCapture && (options.readMode !== 'strict' || options.strictVerification)) {
+    throw new Error('Capture requires exclusive strict discovery.');
+  }
   if (options.strictVerification && options.readMode !== 'strict') throw new Error('Raw proof requires strict discovery.');
   options.strictVerification?.signal?.throwIfAborted();
   const workspacePath = path.resolve(options.workspacePath);
-  const ignoreRules = compileIgnoreRules({ workspacePath, ...options.ignore }, options.readMode);
+  const ignoreRules = compileIgnoreRules({ workspacePath, ...options.ignore }, options.readMode, options.strictCapture?.ignoreFiles);
   const absoluteRoots = resolveIndexingRoots(workspacePath, options.indexingRoots);
   const cooperativeDevice = options.strictVerification?.cooperativeLocalReads
     ? await cooperativeProofDevice(workspacePath, options.strictVerification) : undefined;
@@ -364,7 +395,7 @@ export async function runFullDiscovery(options: RunDiscoveryOptions): Promise<Di
   for (const absoluteRoot of absoluteRoots) {
     const relativeRootPath = normalizeRootLabel(workspacePath, absoluteRoot);
     await walkDirectory(
-      absoluteRoot, relativeRootPath === '.' ? '' : relativeRootPath, ignoreRules, results, options.readMode === 'strict', options.strictVerification, cooperativeDevice
+      absoluteRoot, relativeRootPath === '.' ? '' : relativeRootPath, ignoreRules, results, options.readMode === 'strict', options.strictVerification, cooperativeDevice, options.strictCapture
     );
   }
 

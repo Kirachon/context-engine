@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import type { UpgradeReadPolicy } from '../internal/graph/legacyGraphUpgrade.js';
 import * as path from 'path';
 import { formatRequestLogPrefix } from '../telemetry/requestContext.js';
 import {
@@ -17,11 +18,15 @@ export interface ServiceClientGraphNavigationSnapshot {
   payload: GraphPayloadFile | null;
   snapshot: GraphStoreSnapshot | null;
   fallbackReason: GraphDegradedReason | 'graph_missing' | null;
+  /** Recheck only a volatile projection before publishing an awaited answer. */
+  isCurrent?: () => boolean;
 }
 
 export interface ServiceClientGraphAccessOptions {
   workspacePath: string;
   debugSearch?: boolean;
+  upgradeReadPolicy?: UpgradeReadPolicy;
+  captureUpgradeScope?: () => () => boolean;
   logWarning?: (message: string) => void;
 }
 
@@ -86,14 +91,56 @@ export class ServiceClientGraphAccess {
   private graphStore: WorkspacePersistentGraphStore | null = null;
   private graphStoreLoad: Promise<WorkspacePersistentGraphStore | null> | null = null;
   private cacheGeneration = 0;
+  private volatileScope?: () => boolean;
+  private retryVolatile?: { scope: () => boolean; evidence: () => boolean };
+  private observedIndex?: string | false;
+  private observationEpoch = 0;
+  private legacyBlockedByObservation = false;
+
+  /** Only an actual complete index-status scan can establish or revoke this
+   * binding. Ordinary cache/clock probes cannot manufacture evidence. */
+  observeIndexGeneration(indexed: string | null | undefined, current: string | null | undefined,
+    evidenceLost = false): void {
+    // Absence of a probe is not rejection. An actual failed probe, however,
+    // must not leave a stale client-local proof marked ready.
+    if (!evidenceLost && (!indexed || !current)) return;
+    const next = !evidenceLost && indexed && current && indexed === current ? current : false;
+    if (this.observedIndex === next) return;
+    if (this.observedIndex !== undefined || next === false) this.observationEpoch++;
+    this.observedIndex = next;
+    if (this.legacyBlockedByObservation ||
+        (this.volatileScope && this.graphStore?.getSnapshot().verified_index_generation !== next)) this.clearCache();
+  }
 
   constructor(private readonly options: ServiceClientGraphAccessOptions) {}
 
   clearCache(): void {
+    this.legacyBlockedByObservation = false;
+    this.volatileScope = undefined;
+    this.retryVolatile = undefined;
     clearSharedGraphStoreCache(this.options.workspacePath);
     this.graphStore = null;
     this.graphStoreLoad = null;
     this.cacheGeneration += 1;
+  }
+
+  private checkVolatileScope(): void {
+    if (this.retryVolatile) {
+      // A revoked snapshot must never resurrect. If the exact old files
+      // return, discard the old store and prove a fresh projection instead.
+      if (!this.retryVolatile.scope() || this.retryVolatile.evidence()) this.clearCache();
+      return;
+    }
+    if (!this.volatileScope) return;
+    if (!this.volatileScope()) {
+      this.clearCache();
+      return;
+    }
+    if (this.graphStore?.checkVolatileEvidence?.() === false) {
+      const evidence = this.graphStore.getVolatileArtifactProof?.();
+      if (evidence && !evidence()) this.retryVolatile = {scope:this.volatileScope,evidence};
+      else this.clearCache();
+    }
   }
 
   /** R6: sync peek for composite health without forcing hydrate. */
@@ -101,6 +148,7 @@ export class ServiceClientGraphAccess {
     loadAttempted: boolean;
     snapshot: GraphStoreSnapshot | null;
   } {
+    this.checkVolatileScope();
     return {
       loadAttempted: this.graphStoreLoad !== null,
       snapshot: this.graphStore?.getSnapshot() ?? null,
@@ -109,10 +157,12 @@ export class ServiceClientGraphAccess {
 
   // Never force hydration or clone a complete graph for the optional fast rescue.
   peekUniqueExactDefinition(symbol: string, getIndexedFiles: () => Record<string, { hash: string }> | null) {
+    this.checkVolatileScope();
     return this.graphStore?.getUniqueExactDefinition(symbol, getIndexedFiles) ?? null;
   }
 
   peekExactRawHashProof(manifestGeneration: string) {
+    this.checkVolatileScope();
     const store = this.graphStore;
     const generation = this.cacheGeneration;
     const proof = store?.getExactRawHashProof(manifestGeneration);
@@ -123,6 +173,7 @@ export class ServiceClientGraphAccess {
   getStore(): Promise<WorkspacePersistentGraphStore | null> {
     // A cold read is not an unavailable store. Readers, refresh and clear
     // must all wait for this same validation instead of skipping work.
+    this.checkVolatileScope();
     this.graphStoreLoad ??= this.loadStore(this.cacheGeneration);
     return this.graphStoreLoad;
   }
@@ -153,9 +204,20 @@ export class ServiceClientGraphAccess {
       // artifact fingerprints, including the current canonical discovery
       // manifest generation, before first navigation. Any missing or
       // mismatched canonical state leaves the store explicitly degraded
-      // instead of rebuilding opportunistically.
+      // instead of rewriting artifacts. A verified known legacy projection
+      // may be reconstructed from authorized bytes in memory only.
       try {
-        await store.hydrate();
+        const currentScope = this.options.captureUpgradeScope?.() ?? (() => true);
+        const epoch = this.observationEpoch;
+        await store.hydrate(indexGeneration => {
+          if (this.observedIndex === false || epoch !== this.observationEpoch ||
+              (indexGeneration && this.observedIndex && this.observedIndex !== indexGeneration)) {
+            this.legacyBlockedByObservation = true;
+            throw new Error('Current index does not match the projected graph.');
+          }
+          if (generation !== this.cacheGeneration || !currentScope()) throw new Error('Graph upgrade scope changed.');
+        }, this.options.upgradeReadPolicy);
+        if (store.getSnapshot().upgrade_mode && generation === this.cacheGeneration) this.volatileScope = currentScope;
       } catch (hydrateError) {
         if (this.options.debugSearch) {
           console.error('[graphStore] Cold-start hydration failed; remaining degraded:', hydrateError);
@@ -164,7 +226,9 @@ export class ServiceClientGraphAccess {
       // An explicit cache reset during hydration invalidates this result.
       if (generation !== this.cacheGeneration) return null;
       this.graphStore = store;
-      sharedGraphStoreCache.set(workspacePath, {
+      // Volatile projections belong to this client and its verified roots;
+      // do not put them (or a root-specific refusal) in the shared disk cache.
+      if (!store.getSnapshot().upgrade_mode && store.getSnapshot().graph_status === 'ready') sharedGraphStoreCache.set(workspacePath, {
         store,
         signatures: readGraphArtifactSignatures(artifactPaths),
         cachedAt: Date.now(),
@@ -215,6 +279,8 @@ export class ServiceClientGraphAccess {
       });
       if (generation !== this.cacheGeneration) return null;
       this.graphStore = store;
+      this.volatileScope = undefined;
+      this.retryVolatile = undefined;
       return store;
     } catch (error) {
       if (generation !== this.cacheGeneration) return null;
@@ -246,17 +312,25 @@ export class ServiceClientGraphAccess {
     const snapshot = graphStore.getSnapshot();
     const payload = graphStore.getGraph();
     if (!payload) {
+      const latest = graphStore.getSnapshot();
       return {
         payload: null,
-        snapshot,
-        fallbackReason: snapshot.degraded_reason ?? 'graph_missing',
+        snapshot: latest,
+        fallbackReason: latest.degraded_reason ?? 'graph_missing',
       };
     }
 
+    const generation = this.cacheGeneration;
+    const lease = graphStore.getVolatileArtifactProof?.();
     return {
       payload,
       snapshot,
       fallbackReason: null,
+      ...(snapshot.upgrade_mode ? {
+        isCurrent: () => generation === this.cacheGeneration && this.graphStore === graphStore &&
+          !!lease && graphStore.getVolatileArtifactProof?.() === lease &&
+          graphStore.checkVolatileEvidence?.() === true
+      } : {}),
     };
   }
 

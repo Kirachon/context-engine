@@ -196,6 +196,19 @@ export function formatIndexStatusText(status: IndexStatus): string {
 
   if (status.composite) {
     output += `| **Composite Overall** | ${status.composite.overall} |\n`;
+    const lexical = status.composite.components.lexical;
+    if (lexical?.backend === 'sqlite_fts5') {
+      const sqliteStatus = !lexical.enabled ? 'disabled (optional)' : `${lexical.state} (${lexical.detail})`;
+      output += `| **SQLite FTS5 lexical index** | ${sqliteStatus} |\n`;
+      if (lexical.fallbackPolicy === 'native_keyword_scan') {
+        output += '| **Keyword fallback** | Native keyword scan does not require the SQLite index. |\n';
+      }
+    }
+    if (status.composite.components.graph?.detail === 'rebuild_required') {
+      output += '| **Graph** | Rebuild required; a fresh source index does not prove graph readiness. |\n';
+    } else if (status.composite.components.graph?.detail === 'verified_in_memory') {
+      output += '| **Graph** | Verified in memory for this session; the saved graph was not rewritten. |\n';
+    }
     const parts = Object.entries(status.composite.components)
       .map(([id, report]) => `${id}=${report.state}`)
       .join(', ');

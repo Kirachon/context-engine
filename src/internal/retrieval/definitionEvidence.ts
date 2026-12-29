@@ -64,6 +64,7 @@ const families = [
   'penalize penalizes penalized penalizing penalty penalties',
   'sequence sequences sequential order orders ordered ordering',
   'benchmark benchmarks bench benches',
+  'adapt adapts adapted adapting adapter adapters convert converts converted converting conversion conversions',
   'save saves saved saving persist persists persisted persisting persistence store stores stored storing write writes written writing',
   'read reads reading retrieve retrieves retrieved retrieving retrieval fetch fetches fetched fetching load loads loaded loading',
   'enable enables enabled enabling activation activate activates activated activating',
@@ -92,13 +93,33 @@ function stem(word: string): string {
   return word;
 }
 
+// Treat source notation (e.g. exportV2Manifest) and prose versions alike.
+// Scope number folding to an explicit version designator; counts and units are
+// not versions and remain on the existing literal/keyword route.
+const versionWords: Record<string, string> = {
+  one:'1', two:'2', three:'3', four:'4', five:'5', six:'6', seven:'7', eight:'8', nine:'9', ten:'10',
+};
+function normalizeVersionTerms(text: string): string {
+  return text.replace(/\bversion[ -]+(one|two|three|four|five|six|seven|eight|nine|ten|[0-9]{1,2})\b/gi,
+    (_, n: string) => 'version' + (versionWords[n.toLowerCase()] ?? n))
+    .replace(/\bv([0-9]{1,2})\b/gi, 'version$1');
+}
+
 function tokens(value: string): string[] {
-  return [...new Set(value.replace(/\b([A-Z]{2,})s\b/g, '$1')
+  return [...new Set(normalizeVersionTerms(value.replace(/\b([A-Z]{2,})s\b/g, '$1')
     .replace(/([A-Z])([A-Z][a-z])/g, '$1 $2')
-    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2'))
     .toLowerCase().replace(/\b(?:filenames?|filepaths?)\b/g, w => w.replace(/^file/, 'file ')).split(/[^a-z0-9]+/g)
     .filter(word => (word.length >= 3 || word === 'id' || word === 'ai') && !STOP.has(word))
     .map(stem))];
+}
+
+export const definitionConcepts = tokens;
+
+export function opposesRequestedAction(concepts: readonly string[], names: ReadonlySet<string>): boolean {
+  return [['save', 'read'], ['enable', 'disable'], ['delete', 'create'], ['start', 'stop']].some(([a, b]) =>
+    (concepts.includes(a) && !concepts.includes(b) && names.has(b) && !names.has(a)) ||
+    (concepts.includes(b) && !concepts.includes(a) && names.has(a) && !names.has(b)));
 }
 
 export function parseDefinitionQuery(input: string): DefinitionQuery | undefined {
@@ -113,9 +134,11 @@ export function parseDefinitionQuery(input: string): DefinitionQuery | undefined
   // a declaration; ordinary numeric/quoted/structured lookup stays unchanged.
   const question = /^(?:where|which|how|what|why|when|find|locate|show|identify|explain)\s/i.test(query);
   if (query.length > 300
-    || /[^A-Za-z_ ?,.-]|[a-z]\.[a-z]|(?:^|\s)-/i.test(query)
+    || /\b(?:documentation|readme|tutorial|quickstart|installation guide)\b/i.test(query)
+    || /[^A-Za-z_ ?,.-]|[a-z]\.[a-z]|(?:^|\s)-/i.test(query.replace(/\b(?:version\s+|v)[0-9]{1,2}\b/gi, 'version'))
     || /\b(?:no|not|never|rather than|except|without|excluding|ignore(?!\s+(?:rules?|patterns?|files?|configuration))|avoid|only|callers?|references?|call sites?|invocations?|re-exports?|imports?)\b/i.test(query)
-    || /\b(?:OR|AND|NEAR)\b/.test(query) || isOperationalDocsQuery(query)) return;
+    || /\b(?:OR|AND|NEAR)\b/.test(query) || (isOperationalDocsQuery(query) &&
+      !/^(?:how do (?:i|we) (?:parse|encode|decode|serialize|deserialize|tokenize)|which (?:routine|algorithm))\b/i.test(query))) return;
   const concepts = tokens(query);
   // A compact noun label can describe a declaration without a question word.
   // Keep explicit docs/tests, navigation syntax and vague single words on the
@@ -204,10 +227,7 @@ export function selectDefinitionSites(catalog: DefinitionCatalog, query: Definit
     if (count < 2 || !nameCount || !subjectCount || (nameWeight + pathWeight) / total < 0.24) continue;
     if (query.shortLabel && (nameCount < 2 || nameSubjects < 2)) continue;
     if (nameCount === 1 && count < 3 && (nameWeight + pathWeight) / total < 0.32) continue;
-    const inverse = [['save', 'read'], ['enable', 'disable'], ['delete', 'create'], ['start', 'stop']]
-      .some(([a, b]) => (query.concepts.includes(a) && !query.concepts.includes(b) && row.names.has(b) && !row.names.has(a)) ||
-        (query.concepts.includes(b) && !query.concepts.includes(a) && row.names.has(a) && !row.names.has(b)));
-    if (inverse) continue;
+    if (opposesRequestedAction(query.concepts, row.names)) continue;
     const executable = row.kind === 'function' || row.kind === 'method';
     const typeKind = row.kind === 'interface' || row.kind === 'type';
     const kindBonus = query.wantsTypes ? (typeKind ? 0.25 : 0) : (executable ? 0.25 : typeKind ? -0.2 : 0);
@@ -260,10 +280,7 @@ export function selectSourceDefinition(catalog: DefinitionCatalog, query: Defini
     }
     if (matched < 2 || !subject || !names && bodies < 2 || covered / total < 0.24) continue;
     if (query.shortLabel && (names < 2 || nameSubjects < 2)) continue;
-    const inverse = [['save', 'read'], ['enable', 'disable'], ['delete', 'create'], ['start', 'stop']]
-      .some(([a,b]) => (query.concepts.includes(a) && !query.concepts.includes(b) && row.names.has(b) && !row.names.has(a)) ||
-        (query.concepts.includes(b) && !query.concepts.includes(a) && row.names.has(a) && !row.names.has(b)));
-    if (inverse) continue;
+    if (opposesRequestedAction(query.concepts, row.names)) continue;
     const executable = row.kind === 'function' || row.kind === 'method';
     const typeKind = row.kind === 'type' || row.kind === 'interface';
     const kind = query.wantsTypes ? (typeKind ? 0.25 : 0) : executable ? 0.25 : typeKind ? -0.2 : 0;
@@ -319,7 +336,9 @@ const scrubber = new SecretScrubber();
 const lazyRequire = createRequire(import.meta.url);
 
 /** Prove only non-literal language syntax using an in-memory AST (no resolution or IO). */
-function genericSyntaxProof(source: string, path: string, detections: ReturnType<SecretScrubber['scrub']>['detectedSecrets']): boolean {
+type Detections = ReturnType<SecretScrubber['scrub']>['detectedSecrets'];
+function genericSyntaxProof(source: string, path: string, detections: Detections,
+  visible: Detections, excerptOffset: number): boolean {
   // For languages without a supported syntax parser, keep the conservative
   // prior proof rather than silently weakening secret scanning.
   if (!/\.(?:[cm]?[jt]s|[jt]sx)$/i.test(path)) return false;
@@ -327,7 +346,7 @@ function genericSyntaxProof(source: string, path: string, detections: ReturnType
   try { ts = lazyRequire('typescript') as typeof TsTypes; } catch { return false; }
   const tree = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);
   if ((tree as unknown as {parseDiagnostics?: readonly unknown[]}).parseDiagnostics?.length) return false;
-  const spans: Array<{ start: number; end: number; valueStart: number; valueEnd: number }> = [];
+  const spans: Array<{ start: number; end: number; valueStart: number; valueEnd: number; visibleDefault: boolean }> = [];
   const safeReference = (node: TsTypes.Expression, depth = 0): boolean => {
     if (depth > 8) return false;
     if (ts.isIdentifier(node) || node.kind === ts.SyntaxKind.ThisKeyword) return true;
@@ -340,6 +359,8 @@ function genericSyntaxProof(source: string, path: string, detections: ReturnType
     if (ts.isCallExpression(node)) return safeReference(node.expression, depth + 1) &&
       node.arguments.every(arg => safeReference(arg, depth + 1)) &&
       (node.typeArguments ?? []).every(arg => safeType(arg, depth + 1));
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)
+      return safeReference(node.left, depth + 1) && safeReference(node.right, depth + 1);
     if (ts.isParenthesizedExpression(node)) return safeReference(node.expression, depth + 1);
     return false;
   };
@@ -354,16 +375,44 @@ function genericSyntaxProof(source: string, path: string, detections: ReturnType
     if (ts.isUnionTypeNode(node) || ts.isIntersectionTypeNode(node)) return node.types.every(t => safeType(t, depth + 1));
     return false;
   };
-  const add = (name: TsTypes.Node | undefined, value: TsTypes.Node | undefined, approved: boolean) => {
+  const add = (name: TsTypes.Node | undefined, value: TsTypes.Node | undefined, approved: boolean, visibleDefault = false) => {
     if (!name || !value || !approved || !ts.isIdentifier(name)) return;
-    spans.push({ start: name.getStart(tree), end: name.end, valueStart: value.getStart(tree), valueEnd: value.end });
+    spans.push({ start: name.getStart(tree), end: name.end, valueStart: value.getStart(tree), valueEnd: value.end, visibleDefault });
+  };
+  // A ratio such as unitsPerToken is a numerical measure, not a bearer token.
+  // Require explicit numeric typing or a division by the very same parameter
+  // in this function's own body. Never descend into a nested function.
+  const isRateParameter = (n: TsTypes.ParameterDeclaration): boolean => {
+    if (!ts.isIdentifier(n.name) || !/^[a-z][a-zA-Z]*PerToken$/.test(n.name.text)) return false;
+    if (n.type) return n.type.kind === ts.SyntaxKind.NumberKeyword;
+    const parent = n.parent;
+    if (!ts.isFunctionDeclaration(parent) && !ts.isMethodDeclaration(parent) && !ts.isArrowFunction(parent)
+        && !ts.isFunctionExpression(parent)) return false;
+    if (!parent.body) return false;
+    const todo: TsTypes.Node[] = [parent.body];
+    for (let i = 0; i < 256 && todo.length; i++) {
+      const next = todo.pop()!;
+      if (ts.isFunctionLike(next) || ts.isClassLike(next)) continue;
+      if (ts.isBinaryExpression(next) && next.operatorToken.kind === ts.SyntaxKind.SlashToken
+          && ts.isIdentifier(next.right) && next.right.text === n.name.text) return true;
+      ts.forEachChild(next, child => { todo.push(child); });
+    }
+    return false;
   };
   const visit = (node: TsTypes.Node) => {
     if (ts.isVariableDeclaration(node) || ts.isParameter(node) || ts.isPropertyDeclaration(node) || ts.isPropertySignature(node)) {
       const n = node as TsTypes.VariableDeclaration | TsTypes.ParameterDeclaration | TsTypes.PropertyDeclaration;
       if (n.type) add(n.name, n.type, safeType(n.type));
       if (n.initializer && !ts.isIdentifier(n.initializer) && !ts.isNumericLiteral(n.initializer))
-        add(n.name, n.initializer, safeReference(n.initializer));
+        add(n.name, n.initializer, safeReference(n.initializer),
+          // A whole captured parameter default may be returned only for the
+          // exact form "param = NAMED_CONSTANT.param". No literals, arbitrary
+          // property chains, computed keys, call expressions or initializers.
+          ts.isParameter(node) && isRateParameter(node) && ts.isIdentifier(n.name) && ts.isPropertyAccessExpression(n.initializer)
+          && !n.initializer.questionDotToken && ts.isIdentifier(n.initializer.expression)
+          && /^[A-Z][A-Z0-9_]+$/.test(n.initializer.expression.text)
+          && n.initializer.name.text === n.name.text
+          && /^[A-Z][A-Z0-9_]+\.[A-Za-z_$][\w$]*$/.test(n.initializer.getText(tree)));
     } else if (ts.isPropertyAssignment(node) && !ts.isIdentifier(node.initializer) && !ts.isNumericLiteral(node.initializer)) {
       add(node.name, node.initializer, safeReference(node.initializer));
     } else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
@@ -382,29 +431,37 @@ function genericSyntaxProof(source: string, path: string, detections: ReturnType
     visit(node);
     ts.forEachChild(node, child => { pending.push(child); });
   }
-  return detections.every(detection => {
-    const found = source.slice(detection.startIndex, detection.endIndex);
+  function proven(detection: Detections[number], offset: number, returned: boolean): boolean {
+    const start = detection.startIndex + offset, end = detection.endIndex + offset;
+    const found = source.slice(start, end);
     const delimiter = /^(?:secret|token|password|passwd|pwd)\s*[=:]\s*/i.exec(found);
     if (!delimiter || /["'\x60]/.test(found)) return false;
-    const rhs = detection.startIndex + delimiter[0].length;
-    return spans.some(span => detection.startIndex >= span.start && detection.startIndex < span.end && rhs === span.valueStart &&
-      (detection.endIndex <= span.valueEnd || /^[;,):}\]]*$/.test(source.slice(span.valueEnd, detection.endIndex))));
-  });
+    const rhs = start + delimiter[0].length;
+    return spans.some(span => (!returned || (span.visibleDefault && start > span.start && end >= span.valueEnd))
+      && start >= span.start && start < span.end && rhs === span.valueStart
+      && (end <= span.valueEnd || /^[;,):}\]]*$/.test(source.slice(span.valueEnd, end))));
+  }
+  return detections.every(d => proven(d, 0, false)) && visible.every(d => proven(d, excerptOffset, true));
 }
 
 export function isSafeDefinitionExcerpt(source: string, excerpt: string, path = 'definition.ts'): boolean {
   // Recognized credentials and quoted/literal generic matches remain
   // fail-closed throughout the file. Only an AST-proven type annotation or
   // non-literal property/index/call expression can establish a generic false
-  // positive. Returned excerpts still receive the existing strict screening.
+  // positive. In an emitted excerpt only an AST-proven numeric rate parameter
+  // default referencing the matching member of a named constant is exempt.
   try {
     if (!excerpt || !source.includes(excerpt) || Buffer.byteLength(source, 'utf8') > 2 * 1024 * 1024 ||
         Buffer.byteLength(excerpt, 'utf8') > 8 * 1024) return false;
     const report = scrubber.scrub(source);
     if (report.detectedSecrets.length > 256 ||
         report.detectedSecrets.some(d => d.confidence !== 'low' || d.patternName !== 'generic_secret')) return false;
-    if (report.detectedSecrets.length && !genericSyntaxProof(source, path, report.detectedSecrets)) return false;
-    return !scrubber.scrub(excerpt).hasSecrets;
+    const visible = scrubber.scrub(excerpt).detectedSecrets;
+    if (visible.length && (visible.length > 256 || visible.some(d => d.confidence !== 'low' || d.patternName !== 'generic_secret'))) return false;
+    if (!report.detectedSecrets.length && !visible.length) return true;
+    const offset = source.indexOf(excerpt);
+    if (visible.length && source.indexOf(excerpt, offset + 1) !== -1) return false;
+    return genericSyntaxProof(source, path, report.detectedSecrets, visible, offset);
   } catch {
     return false;
   }

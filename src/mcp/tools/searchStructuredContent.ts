@@ -277,6 +277,12 @@ export function formatCallRelationshipsText(content: CallRelationshipsStructured
     output += `**Fallback Reason:** ${metadata.fallbackReason ?? 'none'}\n\n`;
   }
 
+  const resolution = content.metadata.targetResolution as {state: string; candidates: Array<{file:string;line:number;column?:number}>} | undefined;
+  if (resolution?.state === 'ambiguous') {
+    return output + 'Multiple visible declarations match. No call edges were combined. Retry with declaration_file (and declaration_line/declaration_column if needed):\n' +
+      resolution.candidates.map(row => JSON.stringify([row.file,row.line,row.column ?? null])).join('\n');
+  }
+  if (resolution?.state === 'not_found') return output + 'Requested declaration not found in the allowed candidate scope.';
   if (content.direction === 'callers' || content.direction === 'both') {
     output += '## Callers\n';
     if (content.callers.length === 0) {

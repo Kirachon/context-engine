@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { FEATURE_FLAGS } from '../../src/config/features.js';
+import { pathToFileURL } from 'node:url';
+import { RootsManager } from '../../src/mcp/roots/rootsManager.js';
 import { ContextServiceClient } from '../../src/mcp/serviceClient.js';
 import { JsonIndexStateStore } from '../../src/mcp/indexStateStore.js';
 import { handleCodebaseRetrieval } from '../../src/mcp/tools/codebaseRetrieval.js';
@@ -117,6 +119,129 @@ describe('offline local index: root ignore edits without a watched policy', () =
     fs.rmdirSync(file('.contextignore'));
     fs.writeFileSync(file('.contextignore'), 'a.ts\n');
     expect(await find(cold)).toEqual(['b.ts']);
+  });
+
+  it.each(['src/ignored/\n', 'src/ignored/\n!src/ignored/\n'])(
+    'never hashes, discovers or rebuilds through an ignored nested root: %j', async rules => {
+      const denied = 'src/ignored/nested/denied.ts';
+      const allowed = 'src/allowed/live.ts';
+      for (const name of [denied, allowed]) {
+        fs.mkdirSync(path.dirname(file(name)), { recursive: true });
+        fs.writeFileSync(file(name), 'export const ' + query + ' = 41;\n');
+      }
+      const manager = new RootsManager(root);
+      manager.configureFromClientCapabilities({ roots: {} });
+      manager.updateRoots([{ uri: pathToFileURL(file('src/ignored/nested')).href },
+        { uri: pathToFileURL(file('src/allowed')).href }]);
+      client.setRootsManager(manager);
+      expect((await client.indexWorkspace()).errors).toEqual([]);
+      expect(indexed()).toEqual([allowed, denied]);
+      const syncRead = jest.spyOn(client as any, 'readFileContents');
+      expect(client.getIndexStatus().isStale).toBe(false);
+      expect(syncRead.mock.calls.map(row => String(row[0])).sort()).toEqual([allowed, denied]);
+      syncRead.mockClear();
+
+      const control = file('.contextignore');
+      fs.writeFileSync(control, rules);
+      const status = client.getIndexStatus();
+      expect(status.isStale).toBe(true);
+      expect(status.currentGenerationFingerprint).not.toBe(status.indexedGenerationFingerprint);
+      expect(status.staleCauses).toContain('files_deleted');
+      expect(syncRead.mock.calls.map(row => String(row[0]))).toEqual([allowed]);
+      syncRead.mockClear();
+      const queryRead = jest.spyOn(client as any, 'getFallbackSearchFileContent');
+      expect(await find()).toEqual([allowed]);
+      expect(queryRead.mock.calls.every(row => String(row[0]) !== denied)).toBe(true);
+      expect(syncRead.mock.calls.every(row => String(row[0]) !== denied)).toBe(true);
+      const asyncRead = jest.spyOn(client as any, 'readFileContentsAsync');
+      expect((await client.indexWorkspace({ force: true })).errors).toEqual([]);
+      expect(asyncRead.mock.calls.map(row => String(row[0]))).toEqual([allowed]);
+      expect(indexed()).toEqual([allowed]);
+      expect(client.getIndexStatus().isStale).toBe(false);
+
+      const before = state();
+      syncRead.mockClear(); asyncRead.mockClear();
+      fs.writeFileSync(control, 'bad\0rule');
+      expect(client.getIndexStatus()).toMatchObject({ isStale: true, freshnessCheckIncomplete: true });
+      expect((await client.indexWorkspace({ force: true })).errors.length).toBeGreaterThan(0);
+      expect(syncRead).not.toHaveBeenCalled();
+      expect(asyncRead).not.toHaveBeenCalled();
+      expect(state()).toEqual(before);
+    }
+  );
+
+  it('does not read denied nested imports or incremental events under a changed legacy root rule', async () => {
+    const denied = 'src/ignored/nested/denied.ts';
+    const allowed = 'src/allowed/live.ts';
+    const helper = 'src/allowed/helper.ts';
+    for (const name of [denied, allowed, helper]) fs.mkdirSync(path.dirname(file(name)), { recursive: true });
+    fs.writeFileSync(file(denied), 'export const buriedMarker = 41;\n');
+    fs.writeFileSync(file(helper), 'export const visibleMarker = 42;\n');
+    fs.writeFileSync(file(allowed), "import {buriedMarker} from '../ignored/nested/denied';\n" +
+      "import {visibleMarker} from './helper';\nexport const CeladonLedger = visibleMarker;\n");
+    const manager = new RootsManager(root);
+    manager.configureFromClientCapabilities({ roots: {} });
+    manager.updateRoots([{ uri: pathToFileURL(file('src/ignored/nested')).href },
+      { uri: pathToFileURL(file('src/allowed')).href }]);
+    client.setRootsManager(manager);
+    expect((await client.indexWorkspace()).errors).toEqual([]);
+    fs.writeFileSync(file('.contextignore'), 'src/ignored/\n');
+    const asyncRead = jest.spyOn(client as any, 'readFileContentsAsync');
+    const update = await client.indexFiles([denied, helper]);
+    expect(update).toMatchObject({ indexed: 1, skipped: 1, errors: [] });
+    expect(asyncRead.mock.calls.map(row => String(row[0]))).toEqual([helper]);
+    const reads = jest.spyOn(client, 'getFile');
+    expect(await (client as any).findRelatedFiles(allowed, new Set())).toEqual([helper]);
+    expect(reads.mock.calls.map(([p]) => p)).toEqual([allowed, helper]);
+    const before = state();
+    asyncRead.mockClear();
+    fs.writeFileSync(file('.contextignore'), 'invalid\0control');
+    await expect(client.indexFiles([helper])).rejects.toThrow(/ignore/i);
+    expect(asyncRead).not.toHaveBeenCalled();
+    expect(state()).toEqual(before);
+  });
+
+  it('preserves the durable full graph across narrowed/pending rebuilds and explicitly refreshes after widening', async () => {
+    const denied = 'src/ignored/nested/denied.ts', allowed = 'src/allowed/live.ts';
+    for (const name of [allowed, denied]) {
+      fs.mkdirSync(path.dirname(file(name)), { recursive: true });
+      fs.writeFileSync(file(name), 'export function CeladonLedger(){return 41;}\n');
+    }
+    expect((await client.indexWorkspace()).errors).toEqual([]);
+    const graph = () => [fs.readFileSync(file('.context-engine-graph-index.json')),
+      fs.readFileSync(file('.context-engine-graph/graph.json'))];
+    const prior = graph();
+    const access = (client as any).graphAccess;
+    const refresh = jest.spyOn(access, 'refresh');
+    const load = jest.spyOn(access, 'getStore');
+    const manager = new RootsManager(root);
+    manager.configureFromClientCapabilities({ roots: {} });
+    manager.updateRoots([{ uri: pathToFileURL(file('src/ignored/nested')).href },
+      { uri: pathToFileURL(file('src/allowed')).href }]);
+    client.setRootsManager(manager);
+    fs.writeFileSync(file('.contextignore'), 'src/ignored/\n!src/ignored/\n');
+    expect((await client.indexWorkspace({ force: true })).indexed).toBe(1);
+    expect((await client.indexFiles([allowed, denied])).indexed).toBe(1);
+    expect(graph()).toEqual(prior);
+    expect(refresh).not.toHaveBeenCalled();
+    expect(load).not.toHaveBeenCalled();
+    expect(client.getIndexStatus().composite?.components.graph).toMatchObject({
+      state: 'unavailable', detail: 'root_scope_restricted',
+    });
+    expect(await client.getGraphNavigationSnapshot()).toMatchObject({ payload: null, snapshot: null });
+
+    manager.beginRootsRefresh();
+    await (client as any).refreshGraphStore();
+    expect(graph()).toEqual(prior);
+    expect(refresh).not.toHaveBeenCalled();
+    expect(load).not.toHaveBeenCalled();
+    manager.updateRoots([{ uri: pathToFileURL(root).href }]);
+    fs.unlinkSync(file('.contextignore'));
+    fs.writeFileSync(file(allowed), 'export function CeladonLedger(){return 42;}\n');
+    expect((await client.indexWorkspace({ force: true })).errors).toEqual([]);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(graph()).not.toEqual(prior);
+    expect(client.getIndexStatus().composite?.components.graph.state).toBe('ready');
   });
 
   it('does not publish under a rule file changed midway through a rebuild', async () => {

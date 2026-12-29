@@ -1071,8 +1071,8 @@ export const impactAnalysisOutputSchema: JsonSchema = {
           type: 'array',
           items: { type: 'string' },
         },
-        risk_level: { type: 'string', enum: ['low', 'medium', 'high'] },
-        risk_score: { type: 'number' },
+        risk_level: { type: 'string', enum: ['low', 'medium', 'high', 'not_assessed'] },
+        risk_score: { type: ['number', 'null'] },
         risk_reasons: {
           type: 'array',
           items: { type: 'string' },

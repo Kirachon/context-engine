@@ -4,12 +4,7 @@ export function internalIndexStatus(serviceClient: ContextServiceClient): IndexS
   return serviceClient.getIndexStatus();
 }
 
-// Do the existing local corpus check before consulting cached answers. Reuse
-// this snapshot for the response instead of walking the workspace twice.
-export function localRetrievalStatus(client: ContextServiceClient): IndexStatus | undefined {
-  const provider = client.getActiveRetrievalProviderId?.();
-  if (provider === 'local_native' || provider === 'local_native_v2') return internalIndexStatus(client);
-}
+export { localRetrievalStatus } from './localRetrievalProof.js';
 
 export async function internalReadFile(
   serviceClient: ContextServiceClient,

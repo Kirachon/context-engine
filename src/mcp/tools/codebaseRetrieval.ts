@@ -538,7 +538,9 @@ export async function handleCodebaseRetrieval(
   };
 
   signal?.throwIfAborted();
-  const localStatus = localRetrievalStatus(serviceClient);
+  const proof = localRetrievalStatus(serviceClient);
+  const localStatus = proof && 'pending' in proof ? (await proof.pending)() : proof;
+  signal?.throwIfAborted();
   let searchResults: Awaited<ReturnType<typeof internalRetrieveCode>>['results'] = [];
   let rankingDiagnostics: RankingDiagnostics | undefined;
   let retrievalMeta: InternalRetrievalSignalMetadata | undefined;

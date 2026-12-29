@@ -1,3 +1,4 @@
+import { captureLegacyProjection, readHydrationMetadata, type UpgradeReadPolicy, PREVIOUS_GRAPH_ENGINE, PREVIOUS_LANGUAGE_MATRIX } from './legacyGraphUpgrade.js';
 import { analyzeTypeScriptGraphs, supportsTypeScriptGraph, type SyntaxAnalysis } from './typescriptGraph.js';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
@@ -200,6 +201,10 @@ export interface GraphRefreshResult {
 
 export interface GraphStoreSnapshot extends GraphMetadataFile {
   payload_loaded: boolean;
+  /** Ready live snapshot; persisted artifact remains the previous engine until indexing. */
+  upgrade_mode?: 'verified_in_memory';
+  /** Client-local index hash domain. Never a full canonical-manifest or disk proof. */
+  verified_index_generation?: string;
 }
 
 export interface WorkspaceGraphStoreOptions {
@@ -238,17 +243,22 @@ export interface WorkspacePersistentGraphStore {
    * artifact fingerprints against the persisted metadata/payload files and
    * hydrates the in-memory cache only when every check passes. Never
    * serves excluded-path records; any missing or mismatched canonical
-   * state results in an explicit degraded snapshot instead of a rebuild
-   * attempt.
+   * state degrades. The sole compatible previous engine may instead
+   * rematerialize a bounded, doubly verified projection in memory; query
+   * hydration never writes graph, index, plan or memory artifacts.
    *
    * C2b: also re-resolves the *current* canonical R3a discovery manifest
    * (a bounded verification pass, not a corpus rebuild scan) and requires
    * its `generation_fingerprint` to exactly match the persisted artifact's
    * `manifest_generation_fingerprint` before hydrating. A missing
    * canonical manifest or a fingerprint mismatch degrades explicitly and
-   * never triggers a rebuild as a side effect.
+   * never triggers a durable rebuild. One known compatible engine may
+   * rematerialize a twice-proven local index projection in memory only.
    */
-  hydrate: () => Promise<GraphRefreshResult>;
+  hydrate: (assertCurrentUpgradeScope?: (indexGeneration?: string) => void, policy?: UpgradeReadPolicy) => Promise<GraphRefreshResult>;
+  /** Optional exact artifact lease for a client-local volatile snapshot. */
+  getVolatileArtifactProof?: () => (() => boolean) | undefined;
+  checkVolatileEvidence?: () => boolean;
   getSnapshot: () => GraphStoreSnapshot;
   getGraph: () => GraphPayloadFile | null;
   clear: () => Promise<void>;
@@ -364,15 +374,17 @@ function buildFeatureFlagsSnapshot(): RetrievalV2FeatureFlagsSnapshot {
 
 function buildMetadataSourceFingerprint(
   sourceFiles: GraphSourceFile[],
-  featureFlagsSnapshot: RetrievalV2FeatureFlagsSnapshot
+  featureFlagsSnapshot: RetrievalV2FeatureFlagsSnapshot,
+  engine: string = GRAPH_ENGINE_VERSION,
+  languageMatrix: readonly string[] = SUPPORTED_GRAPH_LANGUAGES
 ): string {
   return stableHash({
     files: sourceFiles
       .map((file) => ({ path: file.path, hash: file.hash, language: file.language }))
       .sort((left, right) => left.path.localeCompare(right.path)),
     featureFlagsSnapshot,
-    graphEngineVersion: GRAPH_ENGINE_VERSION,
-    languageMatrix: SUPPORTED_GRAPH_LANGUAGES,
+    graphEngineVersion: engine,
+    languageMatrix,
   });
 }
 
@@ -1032,6 +1044,23 @@ export function createWorkspacePersistentGraphStore(
   // Retain no source text or duplicate graph rows.
   let parsedFiles = new Map<string, { rawHash: string; symbolOffset: number }>();
   let publishedDigest: string | null = null;
+  let volatileLease: { artifacts: () => boolean; assertScope: () => void } | undefined;
+  let volatileRevoked = false;
+
+  function checkVolatileEvidence(): boolean {
+    if (volatileRevoked) return false;
+    if (!volatileLease) return true;
+    try {
+      volatileLease.assertScope();
+      if (volatileLease.artifacts()) {
+        volatileLease.assertScope();
+        return true;
+      }
+    } catch { /* scope or proof was lost */ }
+    volatileRevoked = true;
+    applyDegradedHydration('rebuild_required','graph_rebuild_required',snapshot.workspace_fingerprint,snapshot.feature_flags_snapshot);
+    return false;
+  }
 
   function loadPayload(): GraphPayloadFile | null {
     if (!payloadCache || !publishedDigest) return safeReadJson<GraphPayloadFile>(payloadPath);
@@ -1116,9 +1145,11 @@ export function createWorkspacePersistentGraphStore(
     };
   }
 
-  async function hydrate(): Promise<GraphRefreshResult> {
+  async function hydrate(assertCurrentUpgradeScope: (indexGeneration?: string) => void = () => {}, policy?: UpgradeReadPolicy): Promise<GraphRefreshResult> {
     const workspaceFingerprint = buildIndexStateWorkspaceFingerprint(workspacePath);
     const featureFlagsSnapshot = buildFeatureFlagsSnapshot();
+    volatileLease = undefined;
+    volatileRevoked = false;
 
     if (isPersistedHydrationDisabled()) {
       return applyDegradedHydration('degraded', 'graph_hydration_disabled', workspaceFingerprint, featureFlagsSnapshot);
@@ -1130,14 +1161,51 @@ export function createWorkspacePersistentGraphStore(
       return applyDegradedHydration('empty', 'graph_missing', workspaceFingerprint, featureFlagsSnapshot);
     }
 
-    const metadataFromDisk = safeReadJson<GraphMetadataFile>(graphMetadataPath);
-    const payloadFromDisk = loadPayload();
-    if (!metadataFromDisk || typeof metadataFromDisk !== 'object' || !payloadFromDisk || typeof payloadFromDisk !== 'object') {
+    const hydration = await readHydrationMetadata<GraphMetadataFile>(workspacePath, graphMetadataPath);
+    const metadataFromDisk = hydration?.metadata;
+    if (!metadataFromDisk || typeof metadataFromDisk !== 'object') {
       return applyDegradedHydration('degraded', 'graph_corrupt', workspaceFingerprint, featureFlagsSnapshot);
     }
 
     if (metadataFromDisk.workspace_fingerprint !== workspaceFingerprint) {
       return applyDegradedHydration('rebuild_required', 'graph_wrong_workspace', workspaceFingerprint, featureFlagsSnapshot);
+    }
+
+    // Never trust a row of the old graph. One known engine upgrade may
+    // rematerialize its exact indexed projection from current verified
+    // bytes, in memory only. Unknown schema/layout or unprovable ancestry
+    // remains rebuild_required until an explicit reindex.
+    if (metadataFromDisk.version === GRAPH_ARTIFACT_SCHEMA_VERSION &&
+        metadataFromDisk.graph_engine_version === PREVIOUS_GRAPH_ENGINE &&
+        metadataFromDisk.schema_version === GRAPH_ARTIFACT_SCHEMA_VERSION &&
+        metadataFromDisk.artifact_layout_version === GRAPH_ARTIFACT_LAYOUT_VERSION &&
+        metadataFromDisk.graph_status === 'ready' && metadataFromDisk.degraded_reason === null &&
+        JSON.stringify(metadataFromDisk.language_matrix) === JSON.stringify(PREVIOUS_LANGUAGE_MATRIX) &&
+        metadataFromDisk.manifest_generation_fingerprint && featureFlagsSnapshot.index_state_store &&
+        !featureFlagsSnapshot.rollout_kill_switch) {
+      try {
+        const previous = await captureLegacyProjection(workspacePath, indexStatePath, workspaceFingerprint,
+          metadataFromDisk.manifest_generation_fingerprint, assertCurrentUpgradeScope, policy);
+        const {indexGeneration, artifactCurrent} = previous;
+        const metadataCurrent = hydration.artifactCurrent;
+        assertCurrentUpgradeScope(indexGeneration);
+        const files = [...previous.hashes].map(([p,h]) => ({ path:p, hash:h, language:toSupportedGraphLanguage(p) }))
+          .sort((l,r) => l.path.localeCompare(r.path));
+        const legacyFiles = files.map(f => ({...f, language: f.language === 'javascript' || f.language === 'jsx' ? null : f.language}));
+        if (metadataFromDisk.source_fingerprint === buildMetadataSourceFingerprint(legacyFiles,
+          metadataFromDisk.feature_flags_snapshot, PREVIOUS_GRAPH_ENGINE, PREVIOUS_LANGUAGE_MATRIX)) {
+          return await buildFromCollected({ files, rawHashes: previous.rawHashes, manifestUnavailable:false,
+            manifestGenerationFingerprint: previous.boundManifest }, { forceRebuild: true }, {
+              source: previous.text, indexGeneration,
+              assertScope: () => assertCurrentUpgradeScope(indexGeneration),
+              artifacts: () => artifactCurrent() && metadataCurrent(),
+              verify: async () => { await previous.verify(); previous.text.clear(); }
+            });
+        }
+      } catch {
+        // No writes or partial adoption, including cancellation, changed
+        // roots/inputs and oversized projections.
+      }
     }
 
     if (
@@ -1171,6 +1239,7 @@ export function createWorkspacePersistentGraphStore(
       return applyDegradedHydration('stale', 'graph_stale', workspaceFingerprint, featureFlagsSnapshot);
     }
 
+    const payloadFromDisk = loadPayload();
     if (!validatePayload(payloadFromDisk, workspaceFingerprint, metadataFromDisk.source_fingerprint)) {
       return applyDegradedHydration('degraded', 'graph_corrupt', workspaceFingerprint, featureFlagsSnapshot);
     }
@@ -1180,7 +1249,7 @@ export function createWorkspacePersistentGraphStore(
     }
 
     adoptPayload(payloadFromDisk);
-    snapshot = { ...metadataFromDisk, payload_loaded: true };
+    snapshot = { ...metadataFromDisk, payload_loaded: true, upgrade_mode: undefined, verified_index_generation: undefined };
     return {
       metadata: metadataFromDisk,
       rebuilt: false,
@@ -1190,6 +1259,8 @@ export function createWorkspacePersistentGraphStore(
   }
 
   async function clear(): Promise<void> {
+    volatileLease = undefined;
+    volatileRevoked = false;
     for (const targetPath of [graphMetadataPath, graphDirectoryPath]) {
       if (!isInsideWorkspace(workspacePath, targetPath) || !fs.existsSync(targetPath)) {
         continue;
@@ -1211,11 +1282,29 @@ export function createWorkspacePersistentGraphStore(
   }
 
   async function refresh(refreshOptions?: GraphRefreshOptions): Promise<GraphRefreshResult> {
+    const collected = await collectSourceFiles(workspacePath, indexStatePath, refreshOptions?.indexedFiles);
+    return buildFromCollected(collected, refreshOptions);
+  }
+
+  async function buildFromCollected(collected: CollectedSourceFiles, refreshOptions?: GraphRefreshOptions,
+    upgrade?: { source: ReadonlyMap<string,string>; indexGeneration: string; verify(): Promise<void>; assertScope(): void;
+      artifacts(): boolean }): Promise<GraphRefreshResult> {
     const workspaceFingerprint = buildIndexStateWorkspaceFingerprint(workspacePath);
     const featureFlagsSnapshot = buildFeatureFlagsSnapshot();
-    const collected = await collectSourceFiles(workspacePath, indexStatePath, refreshOptions?.indexedFiles);
+    const readSource = (p: string, hash: string): string => {
+      if (!upgrade) return readVerifiedSource(workspacePath,p,hash);
+      const source = upgrade.source.get(p);
+      if (source === undefined) throw new Error('Graph source outside legacy projection.');
+      return source;
+    };
     // No await between this guard and adoption / publication.
     refreshOptions?.beforeApply?.();
+    // Ordinary refresh has no further asynchronous waits. Retire the
+    // volatile lease only as its replacement is being applied.
+    if (!upgrade) {
+      volatileLease = undefined;
+      volatileRevoked = false;
+    }
     if (collected.manifestUnavailable) {
       // Never fall back to a broad scan when the canonical manifest cannot
       // be resolved (rollback lever set, or discovery itself failed): stay
@@ -1244,7 +1333,7 @@ export function createWorkspacePersistentGraphStore(
         && (payloadFromDisk === payloadCache || !payloadReferencesExcludedPaths(payloadFromDisk))
       ) {
         adoptPayload(payloadFromDisk);
-        snapshot = { ...metadataFromDisk, payload_loaded: true };
+        snapshot = { ...metadataFromDisk, payload_loaded: true, upgrade_mode: undefined, verified_index_generation: undefined };
         return {
           metadata: metadataFromDisk,
           rebuilt: false,
@@ -1277,6 +1366,10 @@ export function createWorkspacePersistentGraphStore(
     const MAX_SYNTAX_BATCH_FILES = 24;
     const MAX_SYNTAX_BATCH_BYTES = 2 * 1024 * 1024;
     for (let sourceIndex=0; sourceIndex<sourceFiles.length; sourceIndex++) {
+      if (upgrade && sourceIndex % MAX_SYNTAX_BATCH_FILES === 0) {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        upgrade.assertScope();
+      }
       const sourceFile = sourceFiles[sourceIndex];
       if (!sourceFile.language) {
         unsupportedFiles += 1;
@@ -1285,6 +1378,7 @@ export function createWorkspacePersistentGraphStore(
 
       const rawHash = collected.rawHashes.get(sourceFile.path);
       if (!rawHash) {
+        if (upgrade) throw new Error('Missing legacy source proof.');
         return applyDegradedRefresh('degraded', 'graph_partial', workspaceFingerprint, featureFlagsSnapshot);
       }
       const graphFile: GraphFileRecord = {
@@ -1324,7 +1418,7 @@ export function createWorkspacePersistentGraphStore(
               const hash=collected.rawHashes.get(item.path);
               if (!hash) throw new Error('Missing verified source hash');
               if (previous && parsedFiles.get(item.path)?.rawHash === hash) continue;
-              const text=readVerifiedSource(workspacePath,item.path,hash);
+              const text=readSource(item.path,hash);
               batch.push({file:item.path,content:text}); bytes+=Buffer.byteLength(text,'utf8');
             }
             const analysed=analyzeTypeScriptGraphs(batch);
@@ -1333,9 +1427,10 @@ export function createWorkspacePersistentGraphStore(
           const ready=pendingSyntax.get(sourceFile.path);
           if (!ready) throw new Error('Missing verified syntax batch result');
           ({content,syntax}=ready); pendingSyntax.delete(sourceFile.path);
-        } else content = readVerifiedSource(workspacePath, sourceFile.path, rawHash);
+        } else content = readSource(sourceFile.path, rawHash);
         chunks = chunkParser.parse(content, { path: sourceFile.path });
       } catch {
+        if (upgrade) throw new Error('Legacy source parse failed.');
         // A partial replacement must not erase the last good artifacts or
         // make a failed parse permanently reusable on the next refresh.
         return applyDegradedRefresh('degraded', 'graph_partial', workspaceFingerprint, featureFlagsSnapshot);
@@ -1355,6 +1450,8 @@ export function createWorkspacePersistentGraphStore(
       imports.push(...fileImports);
       references.push(...fileReferencesAndCalls.references);
       callEdges.push(...fileReferencesAndCalls.call_edges);
+      if (upgrade && files.length + symbols.length + definitions.length + imports.length + references.length +
+          containments.length + callEdges.length > 300_000) throw new Error('Graph upgrade row budget exceeded.');
     }
 
     if (previous && reused.size) {
@@ -1407,6 +1504,18 @@ export function createWorkspacePersistentGraphStore(
 
     // Stage metadata before replacing the payload. This protects both prior
     // files on staging failure, not a crash between the two final renames.
+    if (upgrade) {
+      await upgrade.verify();
+      upgrade.assertScope();
+      if (!upgrade.artifacts()) throw new Error('Previous graph artifact evidence changed.');
+      upgrade.assertScope();
+      volatileLease = {artifacts:upgrade.artifacts, assertScope:upgrade.assertScope};
+      parsedFiles = nextParsedFiles;
+      publishedDigest = null; // Never claim volatile bytes were published.
+      payloadCache = payload;
+      snapshot = { ...metadata, payload_loaded: true, upgrade_mode: 'verified_in_memory', verified_index_generation: upgrade.indexGeneration };
+      return { metadata, rebuilt: true, loaded_from_disk: false, warning: degradedReason };
+    }
     const encoded = JSON.stringify(payload, null, 2);
     fs.mkdirSync(graphDirectoryPath, { recursive: true });
     fs.mkdirSync(path.dirname(graphMetadataPath), { recursive: true });
@@ -1433,8 +1542,10 @@ export function createWorkspacePersistentGraphStore(
   return {
     refresh,
     hydrate,
-    getSnapshot: () => ({ ...snapshot }),
-    getGraph: () => copyGraphData(payloadCache),
+    getVolatileArtifactProof: () => volatileLease?.artifacts,
+    checkVolatileEvidence,
+    getSnapshot: () => { checkVolatileEvidence(); return { ...snapshot }; },
+    getGraph: () => checkVolatileEvidence() ? copyGraphData(payloadCache) : null,
     getExactRawHashProof: generation => {
       if (!payloadCache || !publishedDigest || snapshot.graph_status !== 'ready' ||
           snapshot.degraded_reason || snapshot.manifest_generation_fingerprint !== generation ||

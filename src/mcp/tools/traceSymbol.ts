@@ -194,6 +194,13 @@ export async function handleTraceSymbol(
     excludePaths,
     languageHint: args.language_hint,
   }) as CallRelationshipsResult;
+  const targetState = (relationships as {metadata?: {targetResolution?: {state:string}}}).metadata?.targetResolution?.state;
+  if (targetState === 'not_found' || (!definition.found && !references.length && !relationships.callers.length && !relationships.callees.length)) {
+    throw new Error('No verified symbol target in the allowed candidate scope; cannot assess its impact or trace.');
+  }
+  if (targetState === 'ambiguous') {
+    throw new Error('Ambiguous symbol: retry with include_paths narrowed to one declaration, or use call_relationships with declaration_file.');
+  }
   const relationshipDiagnostics = getSymbolNavigationDiagnostics(serviceClient);
 
   const structured = buildTraceSymbolStructuredContent({
