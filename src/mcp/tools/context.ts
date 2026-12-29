@@ -231,6 +231,9 @@ export type GetContextForPromptStructuredContent = {
 
 function sortContextFiles(files: ContextBundle['files']): ContextBundle['files'] {
   return [...files].sort((a, b) => {
+    const definitionDiff = (a.definitionPriority ?? Number.MAX_SAFE_INTEGER) -
+      (b.definitionPriority ?? Number.MAX_SAFE_INTEGER);
+    if (definitionDiff) return definitionDiff;
     const scoreDiff = b.relevance - a.relevance;
     if (scoreDiff !== 0) {
       return scoreDiff;

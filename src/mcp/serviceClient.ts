@@ -89,7 +89,7 @@ import {
 import type { EmbeddingRuntimeStatus } from '../internal/retrieval/embeddingRuntime.js';
 import { describeVectorEmbeddingRuntime, getVectorSearchStatus, forgetVectorSearchStatus, type VectorSearchStatus } from '../internal/retrieval/vectorSearchStatus.js';
 import { scoreLexicalCandidates } from '../internal/retrieval/lexical.js';
-import { createDefinitionCatalog, parseDefinitionQuery, selectDefinitionSites, sourceDefinitionSnippet, type DefinitionCatalog } from '../internal/retrieval/definitionEvidence.js';
+import { createDefinitionCatalog, parseDefinitionQuery, selectDefinitionSites, selectSourceDefinition, sourceDefinitionSnippet, isSafeDefinitionExcerpt, type DefinitionCatalog } from '../internal/retrieval/definitionEvidence.js';
 import { parseQuestionEvidence, hasQuestionBasename, questionEvidenceOffset, questionEvidenceAnchor } from '../internal/retrieval/questionEvidence.js';
 import { lowercaseIndexToSourceOffset, sliceKeywordSourceWindow } from '../internal/retrieval/keywordSourceWindow.js';
 import { parseFreshnessQuestion, parseQuestion, questionPassage, questionPathScore } from '../internal/retrieval/questionPassage.js';
@@ -555,6 +555,8 @@ export interface FileContext {
   relatedFiles?: string[];
   /** Short reason this file was selected into the context pack. */
   selectionRationale?: string;
+  /** Internal source-verified declaration ordering (not a relevance score). */
+  definitionPriority?: number;
 }
 
 /** A memory entry retrieved from .memories/ directory */
@@ -5595,28 +5597,66 @@ export class ContextServiceClient {
       const { rules, allowed } = this.symbolReadScope();
       const hits: SearchResult[] = [];
       const paths = new Set<string>();
-      for (const site of sites) {
+      const inspected = new Set<string>();
+      const inspect = async (file: string, nominated?: typeof sites[number]):
+        Promise<{ hit: SearchResult; score: number } | undefined> => {
         options?.signal?.throwIfAborted();
-        if (!verified()) return accessCurrent() ? base : [];
-        if (paths.has(site.path)) continue;
+        if (!verified() || inspected.has(file)) return;
+        inspected.add(file);
         try {
-          if (!allowedPath(site.path) || !this.isLookupPathAllowed(site.path) || !allowed(site.path) ||
-              !(await checkPathEligibility(this.workspacePath, site.path, rules)).eligible) continue;
-          const content = await this.getFile(site.path);
-          if (this.hashContent(content) !== site.hash || scanContentForSecrets(content).contentHasSecrets) continue;
-          const snippet = sourceDefinitionSnippet(site, content);
-          if (!snippet) continue;
-          hits.push({
-            path: site.path, content: snippet.content, lines: snippet.lines,
-            relevanceScore: 'exact' in plan ? 1 : 0.9 - hits.length * 0.04,
-            matchType: 'keyword', retrievedAt: new Date().toISOString(),
-            definitionPassage: { symbol: site.name, offset: snippet.symbolOffset },
-          });
-          paths.add(site.path);
-          if (hits.length >= wanted) break;
+          if (!allowedPath(file) || !this.isLookupPathAllowed(file) || !allowed(file) ||
+              !(await checkPathEligibility(this.workspacePath, file, rules)).eligible) return;
+          const content = await this.getFile(file);
+          const hash = this.hashContent(content);
+          if (hash !== (nominated ?? catalog.byPath.get(file)?.[0])?.hash) return;
+          const chosen = selectSourceDefinition(catalog, plan, file, content, nominated);
+          if (!chosen || chosen.site.hash !== hash) return;
+          const snippet = sourceDefinitionSnippet(chosen.site, content);
+          if (!snippet || !isSafeDefinitionExcerpt(content, snippet.content)) return;
+          return {
+            score: chosen.score,
+            hit: { path: file, content: snippet.content, lines: snippet.lines,
+              relevanceScore: 'exact' in plan ? 1 : 0.9 - hits.length * 0.04,
+              matchType: 'keyword', retrievedAt: new Date().toISOString(),
+              definitionPassage: { symbol: chosen.site.name, offset: snippet.symbolOffset },
+            },
+          };
         } catch {
           options?.signal?.throwIfAborted();
           // An inaccessible or changed file cannot be definition evidence.
+          return;
+        }
+      };
+      for (const site of sites) {
+        const item = await inspect(site.path, site);
+        if (item) {
+          hits.push(item.hit); paths.add(site.path);
+          if (hits.length >= wanted) break;
+        }
+      }
+      // When identifier/path concepts are insufficient, use a bounded second
+      // local keyword window with only meaningful terms and verify definitions
+      // in its strongest files. No whole-repository reread or external model.
+      if (!('exact' in plan) && hits.length < wanted && plan.concepts.length >= 3 && verified()) {
+        const originalDiagnostics = this.getLastSearchDiagnostics();
+        try {
+          const secondary = await this.keywordFallbackSearch(plan.concepts.join(' '), 18, {
+            ...options, bypassCache: false,
+          });
+          const extra = [];
+          for (const result of secondary) {
+            if (!catalog.byPath.has(result.path)) continue;
+            const item = await inspect(result.path);
+            if (item && item.score >= 0.65) extra.push(item);
+          }
+          extra.sort((a,b) => b.score - a.score || a.hit.path.localeCompare(b.hit.path));
+          for (const item of extra) {
+            if (hits.length >= wanted) break;
+            item.hit.relevanceScore = 0.9 - hits.length * 0.04;
+            hits.push(item.hit); paths.add(item.hit.path);
+          }
+        } finally {
+          this.setLastSearchDiagnostics(originalDiagnostics);
         }
       }
       options?.signal?.throwIfAborted();
@@ -8308,6 +8348,7 @@ export class ContextServiceClient {
         extension: path.extname(filePath),
         summary,
         relevance: fileRelevance.get(filePath) || 0,
+        definitionPriority: definitionOrder.get(filePath),
         tokenCount: fileTokens,
         snippets,
         relatedFiles: scopedRelatedFiles?.length ? scopedRelatedFiles : undefined,

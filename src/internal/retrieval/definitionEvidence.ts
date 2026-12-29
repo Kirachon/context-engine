@@ -1,4 +1,5 @@
 import type { GraphPayloadFile } from '../graph/persistentGraphStore.js';
+import { SecretScrubber } from '../../reactive/guardrails/secretScrubber.js';
 import { extractDeclarationMetadata } from './chunking.js';
 import { isOperationalDocsQuery } from '../../retrieval/providers/queryHeuristics.js';
 
@@ -11,12 +12,13 @@ export interface DefinitionSite {
   end: number;
   hash: string;
 }
-export type DefinitionQuery = { exact: string; boundary: RegExp } | { concepts: string[]; wantsTests: boolean };
+export type DefinitionQuery = { exact: string; boundary: RegExp } | { concepts: string[]; wantsTests: boolean; wantsTypes: boolean };
 type ConceptSite = DefinitionSite & { names: Set<string>; paths: Set<string>; test: boolean };
 export interface DefinitionCatalog {
   entries: ConceptSite[];
   exact: Map<string, ConceptSite[]>;
   postings: Map<string, number[]>;
+  byPath: Map<string, ConceptSite[]>;
 }
 
 const MAX_SYMBOLS = 100_000;
@@ -47,7 +49,18 @@ const families = [
   'delete deletes deleted deleting deletion remove removes removed removing removal',
   'auth authenticate authenticates authenticated authenticating authentication',
   'name names named naming',
-  'sample samples sampled sampling',
+  'sample samples sampled sampling measure measures measured measuring measurement measurements snapshot snapshots',
+  'penalize penalizes penalized penalizing penalty penalties',
+  'sequence sequences sequential order orders ordered ordering',
+  'benchmark benchmarks bench benches',
+  'save saves saved saving persist persists persisted persisting persistence store stores stored storing write writes written writing',
+  'read reads reading retrieve retrieves retrieved retrieving retrieval fetch fetches fetched fetching load loads loaded loading',
+  'enable enables enabled enabling activation activate activates activated activating',
+  'disable disables disabled disabling deactivate deactivates deactivated deactivating',
+  'create creates created creating creation add adds added adding addition',
+  'start starts started starting launch launches launched launching begin begins began beginning',
+  'stop stops stopped stopping cancel cancels cancelled canceled cancelling canceling abort aborts aborted aborting',
+
   'assess assesses assessed assessing assessment evaluate evaluates evaluated evaluating evaluation',
 ];
 const familyByWord = new Map(families.flatMap(family => {
@@ -93,7 +106,8 @@ export function parseDefinitionQuery(input: string): DefinitionQuery | undefined
     || /\b(?:OR|AND|NEAR)\b/.test(query) || isOperationalDocsQuery(query)) return;
   const concepts = tokens(query);
   if (concepts.length < 2 || concepts.length > 18) return;
-  return { concepts, wantsTests: /\b(?:tests?|specs?)\s+(?:for|cover|exercise|verify|validate)\b/i.test(query) };
+  return { concepts, wantsTests: /\b(?:tests?|specs?)\s+(?:for|cover|exercise|verify|validate)\b/i.test(query),
+    wantsTypes: /\b(?:interface|type definition|schema|data shape|fields|properties)\b/i.test(query) };
 }
 
 export function createDefinitionCatalog(graph: GraphPayloadFile, allowed: (path: string) => boolean): DefinitionCatalog | undefined {
@@ -103,6 +117,7 @@ export function createDefinitionCatalog(graph: GraphPayloadFile, allowed: (path:
   const entries: ConceptSite[] = [];
   const exact = new Map<string, ConceptSite[]>();
   const postings = new Map<string, number[]>();
+  const byPath = new Map<string, ConceptSite[]>();
   const pathWords = new Map<string, Set<string>>();
   const allowedPaths = new Map<string, boolean>();
   for (const s of graph.symbols) {
@@ -121,6 +136,8 @@ export function createDefinitionCatalog(graph: GraphPayloadFile, allowed: (path:
     const row: ConceptSite = { path: s.path, name: s.name, kind: s.kind, start: s.start_line, end: s.end_line,
       hash: f.hash, names: new Set(tokens(s.name)), paths, test: TEST_PATH.test(s.path) };
     const index = entries.push(row) - 1;
+    const peers = byPath.get(row.path) ?? [];
+    peers.push(row); byPath.set(row.path, peers);
     const same = exact.get(row.name) ?? [];
     same.push(row);
     exact.set(row.name, same);
@@ -130,7 +147,7 @@ export function createDefinitionCatalog(graph: GraphPayloadFile, allowed: (path:
       postings.set(term, bucket);
     }
   }
-  return { entries, exact, postings };
+  return { entries, exact, postings, byPath };
 }
 
 export function selectDefinitionSites(catalog: DefinitionCatalog, query: DefinitionQuery, limit: number,
@@ -167,8 +184,15 @@ export function selectDefinitionSites(catalog: DefinitionCatalog, query: Definit
     // At least two distinct concepts, with real name evidence (not merely a
     // directory or a generic verb). Don't promote every similarly named file.
     if (count < 2 || !nameCount || !subjectCount || (nameWeight + pathWeight) / total < 0.24) continue;
-    if (nameCount === 1 && count < 3 && query.concepts.length > 2) continue;
-    const score = (nameWeight * 2 + pathWeight * 0.65) / total + nameCount * 0.1;
+    if (nameCount === 1 && count < 3 && (nameWeight + pathWeight) / total < 0.32) continue;
+    const inverse = [['save', 'read'], ['enable', 'disable'], ['delete', 'create'], ['start', 'stop']]
+      .some(([a, b]) => (query.concepts.includes(a) && !query.concepts.includes(b) && row.names.has(b) && !row.names.has(a)) ||
+        (query.concepts.includes(b) && !query.concepts.includes(a) && row.names.has(a) && !row.names.has(b)));
+    if (inverse) continue;
+    const executable = row.kind === 'function' || row.kind === 'method';
+    const typeKind = row.kind === 'interface' || row.kind === 'type';
+    const kindBonus = query.wantsTypes ? (typeKind ? 0.25 : 0) : (executable ? 0.25 : typeKind ? -0.2 : 0);
+    const score = (nameWeight * 2 + pathWeight * 0.65) / total + nameCount * 0.1 + kindBonus;
     ranked.push({ row, score });
   }
   ranked.sort((a, b) => b.score - a.score || a.row.path.localeCompare(b.row.path) || a.row.start - b.row.start);
@@ -185,20 +209,78 @@ export function selectDefinitionSites(catalog: DefinitionCatalog, query: Definit
   return out;
 }
 
+/**
+ * Reconcile a nominated file against real local function bodies. Name evidence
+ * stays stronger than body/path terms. A bounded body window is a lexical
+ * clue, not a generated explanation. At most 160 declarations per file.
+ */
+export function selectSourceDefinition(catalog: DefinitionCatalog, query: DefinitionQuery, path: string, source: string,
+  nominated?: DefinitionSite): { site: DefinitionSite; score: number } | undefined {
+  if ('exact' in query) return nominated ? { site: nominated, score: 1 } : undefined;
+  const entries = catalog.byPath.get(path) ?? [];
+  const same = entries.find(r => r.name === nominated?.name && r.start === nominated.start);
+  const candidates = same ? [same, ...entries.filter(r => r !== same).slice(0, 159)] : entries.slice(0, 160);
+  const lines = source.split('\n');
+  const terms = query.concepts.map(t => ({
+    term: t, weight: Math.min(5, 1 + Math.log(1 + catalog.entries.length / (1 + (catalog.postings.get(t)?.length ?? 0)))),
+  }));
+  const total = terms.reduce((n, t) => n + t.weight, 0);
+  let best: { site: DefinitionSite; score: number } | undefined;
+  for (const row of candidates) {
+    if (row.test && !query.wantsTests) continue;
+    if (!definitionSnippetFromLines(row, lines)) continue;
+    const body = new Set(tokens(lines.slice(row.start - 1, Math.min(row.end, row.start + 79)).join('\n').slice(0, 6000)));
+    let matched = 0, names = 0, bodies = 0, subject = 0, weight = 0, covered = 0;
+    for (const { term, weight: w } of terms) {
+      const inName = row.names.has(term), inBody = body.has(term), inPath = row.paths.has(term);
+      if (!inName && !inBody && !inPath) continue;
+      matched++; if (inName) names++; if (inBody) bodies++;
+      if (!GENERIC.has(term)) subject++;
+      covered += w;
+      weight += w * (inName ? 2 : inBody ? 1.1 : 0.65);
+    }
+    if (matched < 2 || !subject || !names && bodies < 2 || covered / total < 0.24) continue;
+    const inverse = [['save', 'read'], ['enable', 'disable'], ['delete', 'create'], ['start', 'stop']]
+      .some(([a,b]) => (query.concepts.includes(a) && !query.concepts.includes(b) && row.names.has(b) && !row.names.has(a)) ||
+        (query.concepts.includes(b) && !query.concepts.includes(a) && row.names.has(a) && !row.names.has(b)));
+    if (inverse) continue;
+    const executable = row.kind === 'function' || row.kind === 'method';
+    const typeKind = row.kind === 'type' || row.kind === 'interface';
+    const kind = query.wantsTypes ? (typeKind ? 0.25 : 0) : executable ? 0.25 : typeKind ? -0.2 : 0;
+    const score = weight / total + names * 0.1 + kind;
+    if (!best || score > best.score || score === best.score && row.start < best.site.start) best = { site: row, score };
+  }
+  return best ?? (nominated ? { site: nominated, score: 0 } : undefined);
+}
+
 export function sourceDefinitionSnippet(site: DefinitionSite, content: string):
   { content: string; lines: string; symbolOffset: number } | undefined {
-  const lines = content.split('\n');
-  if (site.start < 1 || site.end > lines.length || site.end < site.start) return;
+  return definitionSnippetFromLines(site, content.split('\n'));
+}
+function definitionSnippetFromLines(site: DefinitionSite, lines: string[]):
+  { content: string; lines: string; symbolOffset: number } | undefined {
+  // A terminal LF terminates the last source line, not a new numbered line.
+  const virtualEof = lines[lines.length - 1] === '';
+  const count = lines.length - Number(virtualEof);
+  if (site.start < 1 || site.start > count || site.end > lines.length || site.end < site.start) return;
+  const end = Math.min(site.end, count);
   const header = lines[site.start - 1];
   // Graph records nominate a declaration, not a textual match. Re-establish its
   // header in verified bytes, excluding imports, stubs and incidental mentions.
   if (extractDeclarationMetadata(header).symbolName !== site.name) return;
+  // A heuristic graph can mistake a type Name entry in an export/import
+  // list for a type alias. Require an actual assignment before promotion.
+  if (site.kind === 'type') {
+    const prefix = lines.slice(site.start - 1, Math.min(end, site.start + 4)).join('\n');
+    const name = site.name.replace(/\$/g, '\\$');
+    if (!new RegExp('^\\s*(?:export\\s+)?type\\s+' + name + '(?:\\s*<[^;{}]{1,300}>)?\\s*=').test(prefix)) return;
+  }
   const offset = header.indexOf(site.name);
   if (offset < 0) return;
   // Return a bounded contiguous source excerpt starting on the declaration.
   // Use exact source bytes, retaining CR if present, and never cut a surrogate.
   let excerpt = '';
-  for (let i = site.start - 1; i < Math.min(site.end, site.start + 15); i++) {
+  for (let i = site.start - 1; i < Math.min(end, site.start + 15); i++) {
     const line = (i === site.start - 1 ? '' : '\n') + lines[i];
     if (excerpt.length + line.length > 1400) {
       if (!excerpt) {
@@ -211,4 +293,23 @@ export function sourceDefinitionSnippet(site: DefinitionSite, content: string):
   }
   if (!excerpt || offset + site.name.length > excerpt.length) return;
   return { content: excerpt, lines: `${site.start}-${site.start + excerpt.split('\n').length - 1}`, symbolOffset: offset };
+}
+
+const scrubber = new SecretScrubber();
+export function isSafeDefinitionExcerpt(source: string, excerpt: string): boolean {
+  // Fail closed for recognized credentials and even low-confidence literal
+  // assignments. The generic token regex also matches ordinary unquoted
+  // source expressions (e.g. a named constant.property default argument).
+  // Only those obvious non-literal expressions outside the excerpt can be
+  // disregarded. Never return any excerpt that the existing scrubber flags.
+  const report = scrubber.scrub(source);
+  for (const detection of report.detectedSecrets) {
+    if (detection.confidence !== 'low' || detection.patternName !== 'generic_secret') return false;
+    const found = source.slice(detection.startIndex, detection.endIndex);
+    const rhs = /^[^=:]+[=:]\s*(.+)$/.exec(found)?.[1];
+    if (!rhs || /["'\x60]/.test(rhs)) return false;
+    const expression = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\?\.[A-Za-z_$][\w$]*|\[\d+\]|\([A-Za-z_$\w$.,]*\))+(?:[;,):}]*)$/;
+    if (!expression.test(rhs)) return false;
+  }
+  return !scrubber.scrub(excerpt).hasSecrets;
 }
