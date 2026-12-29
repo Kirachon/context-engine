@@ -89,6 +89,7 @@ import {
 import type { EmbeddingRuntimeStatus } from '../internal/retrieval/embeddingRuntime.js';
 import { describeVectorEmbeddingRuntime, getVectorSearchStatus, forgetVectorSearchStatus, type VectorSearchStatus } from '../internal/retrieval/vectorSearchStatus.js';
 import { scoreLexicalCandidates } from '../internal/retrieval/lexical.js';
+import { createDefinitionCatalog, parseDefinitionQuery, selectDefinitionSites, sourceDefinitionSnippet, type DefinitionCatalog } from '../internal/retrieval/definitionEvidence.js';
 import { parseQuestionEvidence, hasQuestionBasename, questionEvidenceOffset, questionEvidenceAnchor } from '../internal/retrieval/questionEvidence.js';
 import { lowercaseIndexToSourceOffset, sliceKeywordSourceWindow } from '../internal/retrieval/keywordSourceWindow.js';
 import { parseFreshnessQuestion, parseQuestion, questionPassage, questionPathScore } from '../internal/retrieval/questionPassage.js';
@@ -157,6 +158,8 @@ export interface SearchResult {
   questionPassage?: true;
   /** A named decision body, not just a text window mentioning the topic. */
   decisionPassage?: true;
+  /** Verified source declaration; internal evidence anchor, not a semantic score. */
+  definitionPassage?: { symbol: string; offset: number };
 }
 
 export type { IndexStaleCause };
@@ -1923,6 +1926,8 @@ export class ContextServiceClient {
   private readonly questionActions: boolean;
   private readonly freshnessQuestions: boolean;
   private readonly questionEvidence: boolean;
+  private readonly definitionEvidence: boolean;
+  private definitionCatalog?: { key: string; store: object; catalog: DefinitionCatalog };
   private keywordFallbackSearchCacheGeneration = 0;
   private keywordFallbackSearchCache: Map<string, CacheEntry<SearchResult[]>> = new Map();
   private keywordFallbackSearchInFlight: Map<string, KeywordFallbackSearchInFlightRequest> = new Map();
@@ -1970,6 +1975,8 @@ export class ContextServiceClient {
       && envPerfProfile() === 'default' && !featureEnabled('retrieval_request_memo_v2')
       && !envBool('CE_INTERNAL_REQUEST_CACHE', false) && !featureEnabled('retrieval_hybrid_v1')
       && !envBool('CE_WATCHER_POLICY_REFRESH', false);
+    this.definitionEvidence = this.retrievalProviderId === 'local_native' && featureEnabled('index_state_store')
+      && !featureEnabled('rollout_kill_switch') && envBool('CE_RETRIEVAL_DEFINITION_EVIDENCE_V1', true);
     this.questionEvidence = this.freshnessQuestions && !this.questionPassages && envBool('CE_RETRIEVAL_QUESTION_EVIDENCE_V1', true);
     this.questionActions = this.questionPassages && envBool('CE_RETRIEVAL_QUESTION_ACTIONS_V1', false);
     this.indexStatus = {
@@ -3975,7 +3982,7 @@ export class ContextServiceClient {
       return null;
     }
     return JSON.stringify([protectedPathFingerprint(), this.retrievalProviderId, current, this.semanticSearchCacheGeneration,
-      this.commitCacheEnabled ? this.currentCommitHash : null, this.handlerMemoRevision]);
+      this.commitCacheEnabled ? this.currentCommitHash : null, this.handlerMemoRevision, this.definitionEvidence]);
   }
 
   // Reuse the snapshot already checked by MCP. A handler memo outlives the
@@ -3998,7 +4005,8 @@ export class ContextServiceClient {
     if (checked && (!current || current !== indexed || this.indexStatus.status !== 'idle')) return null;
     const marker = this.getIndexFingerprint();
     if (marker === 'no-state' || marker === 'unknown') return null;
-    let key = (checked ? `${marker}:corpus=${current}` : marker) + ':privacy=' + protectedPathFingerprint();
+    let key = (checked ? `${marker}:corpus=${current}` : marker) + ':privacy=' + protectedPathFingerprint()
+      + ':source-snippets-v4:definitions=' + this.definitionEvidence;
     // Both parsers can accept the same question. Their selection also depends
     // on the requested limit, so namespace the evidence mode independently.
     if (this.questionEvidence && query && parseQuestionEvidence(query)) key += ':question-evidence-v2';
@@ -5534,6 +5542,93 @@ export class ContextServiceClient {
     } catch {
       options?.signal?.throwIfAborted();
       return results;
+    }
+  }
+
+  /**
+   * Final bounded local definition merge. The graph supplies candidate paths
+   * and declaration coordinates, not source text or an absence guarantee.
+   * Its catalog is keyed by the observed corpus and graph store generation.
+   * Every returned definition is re-read under current source authorization.
+   */
+  async prioritizeDefinitionEvidence(query: string, baseline: SearchResult[], topK: number,
+    options?: { includePaths?: string[]; excludePaths?: string[]; signal?: AbortSignal }): Promise<SearchResult[]> {
+    if (!this.definitionEvidence || !Number.isInteger(topK) || topK < 1 || topK > 100) return baseline;
+    const plan = parseDefinitionQuery(query);
+    if (!plan) return baseline;
+    options?.signal?.throwIfAborted();
+    // Exact-looking queries may match a literal identifier usage, but never
+    // claim that a longer identifier is an exact match for its prefix.
+    const base = 'exact' in plan ? baseline.filter(r => plan.boundary.test(r.content)) : baseline;
+    const accessCurrent = this.captureLookupAccessScope();
+    const generation = this.indexStatus.currentGenerationFingerprint;
+    const verified = () => this.lookupPolicyVerified === true && this.canUseSavedRetrievalIndexes() &&
+      this.getHandlerMemoGeneration() !== null && generation === this.indexStatus.currentGenerationFingerprint && accessCurrent();
+    if (!accessCurrent()) return [];
+    if (!verified()) return base;
+    // Keep the experimental decision/unit passages and explicit references on
+    // their own established route; a declaration name does not prove behavior.
+    if (!('exact' in plan) && (this.questionPassages || parseFreshnessQuestion(query) ||
+      parseQuestionEvidence(query)?.literal || parseQuestionEvidence(query)?.clamp)) return base;
+    try {
+      const store = await this.getGraphStore();
+      if (!store || !verified()) return base;
+      const snapshot = store.getSnapshot();
+      if (snapshot.graph_status !== 'ready' || !snapshot.payload_loaded || snapshot.degraded_reason ||
+          !snapshot.manifest_generation_fingerprint) return base;
+      const key = JSON.stringify([generation, snapshot.manifest_generation_fingerprint, snapshot.source_fingerprint,
+        snapshot.graph_engine_version, snapshot.updated_at, protectedPathFingerprint()]);
+      if (this.definitionCatalog?.store !== store || this.definitionCatalog.key !== key) {
+        const payload = store.getGraph();
+        if (!payload || !verified()) return base;
+        // Never let a protected path's names influence even relative ranking.
+        const catalog = createDefinitionCatalog(payload, file => !isProtectedSourcePath(file) && this.isLookupPathAllowed(file));
+        if (!catalog) return base;
+        this.definitionCatalog = { store, key, catalog };
+      }
+      const catalog = this.definitionCatalog.catalog;
+      const scope = normalizePathScopeInput(options);
+      const allowedPath = (file: string) => matchesNormalizedPathScope(file, scope)
+        && !isProtectedSourcePath(file) && !file.replace(/\\/g, '/').toLowerCase().startsWith('artifacts/');
+      const wanted = Math.min(topK, 'exact' in plan ? 8 : 4);
+      const sites = selectDefinitionSites(catalog, plan, Math.min(16, wanted * 3), allowedPath);
+      const { rules, allowed } = this.symbolReadScope();
+      const hits: SearchResult[] = [];
+      const paths = new Set<string>();
+      for (const site of sites) {
+        options?.signal?.throwIfAborted();
+        if (!verified()) return accessCurrent() ? base : [];
+        if (paths.has(site.path)) continue;
+        try {
+          if (!allowedPath(site.path) || !this.isLookupPathAllowed(site.path) || !allowed(site.path) ||
+              !(await checkPathEligibility(this.workspacePath, site.path, rules)).eligible) continue;
+          const content = await this.getFile(site.path);
+          if (this.hashContent(content) !== site.hash || scanContentForSecrets(content).contentHasSecrets) continue;
+          const snippet = sourceDefinitionSnippet(site, content);
+          if (!snippet) continue;
+          hits.push({
+            path: site.path, content: snippet.content, lines: snippet.lines,
+            relevanceScore: 'exact' in plan ? 1 : 0.9 - hits.length * 0.04,
+            matchType: 'keyword', retrievedAt: new Date().toISOString(),
+            definitionPassage: { symbol: site.name, offset: snippet.symbolOffset },
+          });
+          paths.add(site.path);
+          if (hits.length >= wanted) break;
+        } catch {
+          options?.signal?.throwIfAborted();
+          // An inaccessible or changed file cannot be definition evidence.
+        }
+      }
+      options?.signal?.throwIfAborted();
+      const after = store.getSnapshot();
+      if (!verified() || after.manifest_generation_fingerprint !== snapshot.manifest_generation_fingerprint ||
+          after.source_fingerprint !== snapshot.source_fingerprint || after.updated_at !== snapshot.updated_at ||
+          after.graph_status !== 'ready' || after.degraded_reason) return accessCurrent() ? base : [];
+      if (!hits.length) return base;
+      return [...hits, ...base.filter(r => !paths.has(r.path))].slice(0, topK);
+    } catch {
+      options?.signal?.throwIfAborted();
+      return accessCurrent() ? base : [];
     }
   }
 
@@ -7943,7 +8038,8 @@ export class ContextServiceClient {
 
     const watchScope = watchedScope(this);
     const normalizedCacheOptions = {
-      snippetSelectionVersion: 3,
+      snippetSelectionVersion: 4,
+      definitionEvidenceSelection: this.definitionEvidence,
       questionEvidenceSelection: this.questionEvidence,
       exactPathHints: exactPathHintRescueEnabled(),
       watchScope,
@@ -8099,7 +8195,9 @@ export class ContextServiceClient {
       }
     })();
 
-    const { results: searchResults, routingDiagnostics } = await searchPlanPromise;
+    const { results: rankedSearchResults, routingDiagnostics } = await searchPlanPromise;
+    const searchResults = await this.prioritizeDefinitionEvidence(query, rankedSearchResults, maxFiles * 3,
+      { ...normalizedScope });
 
     // Filter by minimum relevance
     const relevantResults = this.filterSearchResultsByScope(searchResults, normalizedScope).filter(
@@ -8123,8 +8221,13 @@ export class ContextServiceClient {
     }
 
     // Sort files by relevance and take top files
+    const definitionOrder = new Map(searchResults.filter(r => r.definitionPassage).map((r, i) => [r.path, i]));
     const sortedFiles = Array.from(fileMap.entries())
-      .sort((a, b) => (fileRelevance.get(b[0]) || 0) - (fileRelevance.get(a[0]) || 0))
+      .sort((a, b) => {
+        const d = (definitionOrder.get(a[0]) ?? Number.MAX_SAFE_INTEGER) -
+          (definitionOrder.get(b[0]) ?? Number.MAX_SAFE_INTEGER);
+        return d || (fileRelevance.get(b[0]) || 0) - (fileRelevance.get(a[0]) || 0);
+      })
       .slice(0, maxFiles);
 
     // Track token usage
@@ -8157,7 +8260,10 @@ export class ContextServiceClient {
 
       for (const result of results) {
         const snippetBudget = Math.floor(perFileBudget / results.length);
-        const anchor = evidencePlan ? questionEvidenceAnchor(evidencePlan, result.path, result.content) : undefined;
+        const definition = result.definitionPassage;
+        const anchor = definition && result.content.slice(definition.offset, definition.offset + definition.symbol.length) === definition.symbol
+          ? { start: definition.offset, length: definition.symbol.length }
+          : evidencePlan ? questionEvidenceAnchor(evidencePlan, result.path, result.content) : undefined;
         const slices = selectEvidenceSlices(result.content, result.lines, snippetBudget, queryTerms, anchor);
         if (this.estimateTokens(result.content) > snippetBudget) {
           truncated = true;
