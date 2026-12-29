@@ -195,7 +195,7 @@ describe('index_status Tool', () => {
     );
   });
 
-  it('should omit uninitialized embedding runtime from structured content', () => {
+  it('should expose configuration but no active runtime before initialization', () => {
     const status: IndexStatus = {
       workspace: '/tmp/workspace',
       status: 'idle',
@@ -217,7 +217,10 @@ describe('index_status Tool', () => {
       } as IndexStatus['embeddingRuntime'],
     };
 
-    expect(buildIndexStatusStructuredContent(status).embeddingRuntime).toBeNull();
+    expect(buildIndexStatusStructuredContent(status).embeddingRuntime).toEqual(expect.objectContaining({
+      state: 'uninitialized', active: null,
+      configured: expect.objectContaining({ id: 'transformers:Xenova/all-MiniLM-L6-v2' }),
+    }));
   });
 
   it('should not classify status as unindexed when lastIndexed exists but fileCount is 0', async () => {

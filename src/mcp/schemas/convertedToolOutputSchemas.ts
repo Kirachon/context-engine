@@ -70,6 +70,17 @@ export const indexStatusOutputSchema: JsonSchema = {
       type: 'array',
       items: { type: 'string' },
     },
+    retrievalProvider: { type: 'string' },
+    vectorSearch: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['state', 'backend', 'successfulSearches'],
+      properties: {
+        state: { type: 'string', enum: ['disabled', 'not_requested', 'ready', 'empty', 'failed'] },
+        backend: { type: ['string', 'null'], enum: ['hash', 'transformer', 'other', null] },
+        successfulSearches: { type: 'integer', minimum: 0 },
+      },
+    },
     embeddingRuntime: {
       type: ['object', 'null'],
       additionalProperties: false,

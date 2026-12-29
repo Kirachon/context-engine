@@ -85,7 +85,8 @@ import { resolveRetrievalProviderId, shouldRunShadowCompare } from '../retrieval
 import {
   parseFormattedResults as parseFormattedSemanticResults,
 } from '../retrieval/providers/semanticRuntime.js';
-import { describeEmbeddingRuntimeStatus, type EmbeddingRuntimeStatus } from '../internal/retrieval/embeddingRuntime.js';
+import type { EmbeddingRuntimeStatus } from '../internal/retrieval/embeddingRuntime.js';
+import { describeVectorEmbeddingRuntime, getVectorSearchStatus, forgetVectorSearchStatus, type VectorSearchStatus } from '../internal/retrieval/vectorSearchStatus.js';
 import { scoreLexicalCandidates } from '../internal/retrieval/lexical.js';
 import { parseQuestionEvidence, hasQuestionBasename, questionEvidenceOffset, questionEvidenceAnchor } from '../internal/retrieval/questionEvidence.js';
 import { lowercaseIndexToSourceOffset, sliceKeywordSourceWindow } from '../internal/retrieval/keywordSourceWindow.js';
@@ -167,6 +168,8 @@ export interface IndexStatus {
   isStale: boolean;
   lastError?: string;
   embeddingRuntime?: EmbeddingRuntimeStatus;
+  retrievalProvider?: RetrievalProviderId;
+  vectorSearch?: VectorSearchStatus;
   /**
    * R4 — additive stale causes. Present when corpus/age checks classify the
    * index as stale; omitted/empty when healthy.
@@ -2401,6 +2404,7 @@ export class ContextServiceClient {
   setRootsManager(rootsManager: RootsManager | null): void {
     resetWatchedScope(this);
     this.invalidateCorpusResults();
+    if (this.rootsManager !== rootsManager) forgetVectorSearchStatus(this.workspacePath);
     this.rootsManager = rootsManager;
     clearSharedFallbackFileListCache(this.workspacePath);
     this.fallbackDiscoverFilesCache = null;
@@ -4968,14 +4972,7 @@ export class ContextServiceClient {
     // Refresh age + corpus/generation staleness (R4).
     this.updateIndexStatus({});
     this.refreshCorpusFreshness();
-    const embeddingRuntime = describeEmbeddingRuntimeStatus(featureEnabled('retrieval_lancedb_v1'));
-    const base: IndexStatus =
-      embeddingRuntime && embeddingRuntime.state !== 'uninitialized'
-        ? {
-            ...this.indexStatus,
-            embeddingRuntime,
-          }
-        : { ...this.indexStatus };
+    const base = this.withRetrievalRuntimeStatus(this.indexStatus);
     const composite = this.buildCompositeHealthForStatus(base, options?.session);
     return {
       ...base,
@@ -4989,16 +4986,23 @@ export class ContextServiceClient {
    * Optional session probe is supplied by the HTTP layer only.
    */
   getCompositeHealth(session?: SessionHealthInput): CompositeHealth {
-    const embeddingRuntime = describeEmbeddingRuntimeStatus(featureEnabled('retrieval_lancedb_v1'));
-    return this.buildCompositeHealthForStatus(
-      {
-        ...this.indexStatus,
-        ...(embeddingRuntime && embeddingRuntime.state !== 'uninitialized'
-          ? { embeddingRuntime }
-          : {}),
-      },
-      session
+    return this.buildCompositeHealthForStatus(this.withRetrievalRuntimeStatus(this.indexStatus), session);
+  }
+
+  getVectorSearchScopeKey(): string {
+    return this.getPathScopeCacheFragment();
+  }
+
+  private withRetrievalRuntimeStatus(status: IndexStatus): IndexStatus {
+    const enabled = featureEnabled('retrieval_lancedb_v1');
+    if (!status.lastIndexed || status.isStale || status.status !== 'idle' || this.rootsManager?.isRefreshPending?.()) {
+      forgetVectorSearchStatus(this.workspacePath);
+    }
+    const vectorSearch = getVectorSearchStatus(
+      this.workspacePath, status.indexedGenerationFingerprint ?? null, enabled, this.getVectorSearchScopeKey()
     );
+    const embeddingRuntime = describeVectorEmbeddingRuntime(vectorSearch, enabled);
+    return { ...status, retrievalProvider: this.retrievalProviderId, vectorSearch, embeddingRuntime };
   }
 
   private buildCompositeHealthForStatus(
@@ -5032,6 +5036,8 @@ export class ContextServiceClient {
         loadAttempted: this.lexicalSqliteSearchEngineLoadAttempted,
       },
       vector: {
+        searchState: status.vectorSearch?.state,
+        backend: status.vectorSearch?.backend,
         runtimeState: status.embeddingRuntime?.state ?? null,
         hashFallbackActive: status.embeddingRuntime?.hashFallbackActive,
         loadFailures: status.embeddingRuntime?.loadFailures,
@@ -5153,6 +5159,7 @@ export class ContextServiceClient {
   async clearIndex(): Promise<void> {
     const policy = watchedPolicy(this);
     const clear = async () => {
+      forgetVectorSearchStatus(this.workspacePath);
       try {
         await this.retrievalProvider.clearIndex();
         if (policy) policy.publish(policy.rules);

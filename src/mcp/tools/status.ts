@@ -39,6 +39,8 @@ export type IndexStatusStructuredContent = {
     summary: string;
   };
   guidance: string[];
+  retrievalProvider?: IndexStatus['retrievalProvider'];
+  vectorSearch?: IndexStatus['vectorSearch'];
   embeddingRuntime: null | {
     state: string;
     configured: {
@@ -74,9 +76,7 @@ function formatTableCell(value: string | undefined): string {
 
 function normalizeEmbeddingRuntime(status: IndexStatus): IndexStatusStructuredContent['embeddingRuntime'] {
   const runtime = status.embeddingRuntime;
-  if (!runtime || runtime.state === 'uninitialized') {
-    return null;
-  }
+  if (!runtime) return null;
 
   const normalizeRuntime = (value: typeof runtime.active | undefined) =>
     value
@@ -90,7 +90,7 @@ function normalizeEmbeddingRuntime(status: IndexStatus): IndexStatusStructuredCo
   return {
     state: runtime.state,
     configured: normalizeRuntime(runtime.configured),
-    active: normalizeRuntime(runtime.active),
+    active: runtime.state === 'uninitialized' ? null : normalizeRuntime(runtime.active),
     fallback: normalizeRuntime(runtime.fallback),
     lastFailure: runtime.lastFailure ?? null,
     nextRetryAt: runtime.nextRetryAt ?? null,
@@ -129,6 +129,8 @@ export function buildIndexStatusStructuredContent(status: IndexStatus): IndexSta
       summary: freshness.summary,
     },
     guidance: freshness.guidance,
+    ...(status.retrievalProvider ? { retrievalProvider: status.retrievalProvider } : {}),
+    ...(status.vectorSearch ? { vectorSearch: status.vectorSearch } : {}),
     embeddingRuntime: normalizeEmbeddingRuntime(status),
     ...(status.composite ? { composite: status.composite, components: status.components } : {}),
   };
@@ -169,6 +171,15 @@ export function formatIndexStatusText(status: IndexStatus): string {
     output += `| **Current Generation** | \`${status.currentGenerationFingerprint.slice(0, 12)}…\` |\n`;
   }
 
+  if (status.retrievalProvider) output += '| **Retrieval Provider** | ' + status.retrievalProvider + ' |\n';
+  if (status.vectorSearch) {
+    const { state, backend, successfulSearches } = status.vectorSearch;
+    output += '| **Vector Search** | ' + state + (backend ? ' (' + backend + ')' : '') + ' |\n';
+    output += '| **Successful Vector Searches** | ' + successfulSearches + ' |\n';
+  }
+  if (status.embeddingRuntime?.state === 'uninitialized') {
+    output += '| **Embedding Runtime** | Not initialized (configured: ' + status.embeddingRuntime.configured.id + ') |\n';
+  }
   if (status.embeddingRuntime && status.embeddingRuntime.state !== 'uninitialized') {
     const embeddingStatus =
       status.embeddingRuntime.state === 'degraded'

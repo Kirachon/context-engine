@@ -23,6 +23,9 @@ import { splitIntoChunks } from './chunking.js';
 import { filterIndexStateFilesToCanonicalManifest } from './discoveryAdapter.js';
 import type { DenseRetriever } from './embeddingProvider.js';
 import type { EmbeddingRuntime } from './embeddingRuntime.js';
+import { recordVectorSearchOutcome, captureVectorObservationGuard } from './vectorSearchStatus.js';
+import { strictHashIdentifier, containsExactHashIdentifier } from './hashIdentifierGuard.js';
+import { evaluateContextResourcePolicy } from '../../security/contextPolicy.js';
 
 const VECTOR_DB_DIR_NAME = '.context-engine-lancedb';
 const LEGACY_VECTOR_DB_DIR_NAME = '.augment-lancedb';
@@ -62,6 +65,7 @@ interface IndexStateFileEntry {
 
 interface IndexStateFile {
   files: Record<string, IndexStateFileEntry>;
+  generation_fingerprint?: string;
 }
 
 type VectorTableRow = Record<string, unknown> & {
@@ -97,6 +101,9 @@ export interface WorkspaceLanceDbVectorRetrieverOptions {
   embeddingRuntime: EmbeddingRuntime;
   vectorDbPath?: string;
   indexStatePath?: string;
+  observationScope?: string;
+  isScopeCurrent?: () => boolean;
+  canReadPath?: (relativePath: string) => boolean;
 }
 
 const connectionCache = new Map<string, Promise<lancedb.Connection>>();
@@ -147,7 +154,8 @@ function readIndexState(filePath: string): IndexStateFile {
   if (!parsed || typeof parsed !== 'object' || !parsed.files || typeof parsed.files !== 'object') {
     return { files: {} };
   }
-  return { files: parsed.files as Record<string, IndexStateFileEntry> };
+  return { files: parsed.files as Record<string, IndexStateFileEntry>,
+    generation_fingerprint: typeof parsed.generation_fingerprint === 'string' ? parsed.generation_fingerprint : undefined };
 }
 
 function normalizeIndexStateEntries(indexState: IndexStateFile): Map<string, IndexStateFileEntry> {
@@ -745,17 +753,26 @@ export function createWorkspaceLanceDbVectorRetriever(options: WorkspaceLanceDbV
 
   return {
     id: `lancedb:${options.embeddingRuntime.id}`,
-    async search(query: string, topK: number, searchOptions?: { signal?: AbortSignal }): Promise<SearchResult[]> {
+    async search(query: string, topK: number, searchOptions?: { signal?: AbortSignal; originalQuery?: string }): Promise<SearchResult[]> {
       const signal = searchOptions?.signal;
       const safeTopK = clampTopK(topK);
+      let generation: string | null = null;
+      const observationCurrent = captureVectorObservationGuard(options.workspacePath);
+      const observe = (state: 'ready' | 'empty' | 'failed'): void => {
+        if (!signal?.aborted && observationCurrent() && (!options.isScopeCurrent || options.isScopeCurrent())) {
+          recordVectorSearchOutcome(options.workspacePath, generation, options.embeddingRuntime, state, options.observationScope);
+        }
+      };
+      const fail = (): SearchResult[] => { observe('failed'); return []; };
       const embeddingReuse = getInternalEmbeddingReuse();
       const runSearch = async (): Promise<SearchResult[]> => {
         try {
           if (signal?.aborted) {
             throw new Error('LanceDB retrieval aborted before search.');
           }
-          await options.embeddingRuntime.prepareForSearch?.();
           const rawIndexState = readIndexState(indexStatePath);
+          generation = rawIndexState.generation_fingerprint ?? null;
+          await options.embeddingRuntime.prepareForSearch?.();
           // R3b2: never vector-index a path outside the canonical R3a
           // discovery manifest, even if a stale/independently-computed
           // index-state file claims it. See discoveryAdapter.ts for the
@@ -794,6 +811,7 @@ export function createWorkspaceLanceDbVectorRetriever(options: WorkspaceLanceDbV
           try {
             connection = await getConnection(vectorDbPath);
             if (!(await hasTable(connection, TABLE_NAME))) {
+              observe('empty');
               return [];
             }
           } catch (error) {
@@ -806,6 +824,7 @@ export function createWorkspaceLanceDbVectorRetriever(options: WorkspaceLanceDbV
             throw toVectorSearchFailure('table_load', error);
           }
           if (!table) {
+            observe('empty');
             return [];
           }
 
@@ -838,7 +857,25 @@ export function createWorkspaceLanceDbVectorRetriever(options: WorkspaceLanceDbV
           } catch (error) {
             throw toVectorSearchFailure('query_search', error);
           }
+          // Runtime id can switch to hash after a failed transformer load.
+          // Verify against the ORIGINAL query, not rewrite variants.
+          const exactIdentifier = options.embeddingRuntime.id.startsWith('hash-')
+            ? strictHashIdentifier(searchOptions?.originalQuery ?? query) : null;
           const ranked = rows
+            .filter((row) => {
+              if (!exactIdentifier) return true;
+              if (typeof row.path !== 'string' || typeof row.content !== 'string' ||
+                  !Object.prototype.hasOwnProperty.call(indexState.files, row.path) ||
+                  !containsExactHashIdentifier(row.content, exactIdentifier)) return false;
+              try {
+                if (options.isScopeCurrent && !options.isScopeCurrent()) return false;
+                if (options.canReadPath && !options.canReadPath(row.path)) return false;
+                const policy = evaluateContextResourcePolicy({ workspaceRoot: options.workspacePath, requestedPath: row.path });
+                if (!policy.allowed || !policy.resolvedPath) return false;
+                const live = fs.readFileSync(policy.resolvedPath, 'utf8').slice(0, MAX_INDEXED_DOCUMENT_CHARS);
+                return containsExactHashIdentifier(live, exactIdentifier);
+              } catch { return false; }
+            })
             .map((row) => {
               const distance = typeof row._distance === 'number' ? row._distance : Number.POSITIVE_INFINITY;
               const relevanceScore = Number.isFinite(distance)
@@ -864,6 +901,7 @@ export function createWorkspaceLanceDbVectorRetriever(options: WorkspaceLanceDbV
               return a.path.localeCompare(b.path);
             });
 
+          observe('ready');
           return ranked.slice(0, safeTopK);
         } finally {
           await embeddingReuse.flush?.();
@@ -883,10 +921,10 @@ export function createWorkspaceLanceDbVectorRetriever(options: WorkspaceLanceDbV
               try {
                 return await runSearch();
               } catch {
-                return [];
+                return fail();
               }
             }
-            return [];
+            return fail();
           }
         }
         if (shouldAttemptDestructiveRecovery(firstError)) {
@@ -894,10 +932,10 @@ export function createWorkspaceLanceDbVectorRetriever(options: WorkspaceLanceDbV
           try {
             return await runSearch();
           } catch {
-            return [];
+            return fail();
           }
         }
-        return [];
+        return fail();
       }
     },
   };

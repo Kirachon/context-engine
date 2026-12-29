@@ -77,7 +77,7 @@ export interface RetrievalSelectionExplainability {
 
 export interface DenseSearchProvider {
   id: string;
-  search: (query: string, topK: number, options?: { signal?: AbortSignal }) => Promise<SearchResult[]>;
+  search: (query: string, topK: number, options?: { signal?: AbortSignal; originalQuery?: string }) => Promise<SearchResult[]>;
 }
 
 export interface RetrievalReranker {
