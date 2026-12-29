@@ -110,6 +110,20 @@ describe('source-verified definition evidence', () => {
     expect(isSafeDefinitionExcerpt(typedSource,definition,'src/typed.ts')).toBe(true);
     expect(isSafeDefinitionExcerpt('// token = fakeReference.property;\n'+definition,definition)).toBe(false);
     expect(isSafeDefinitionExcerpt('const token = parseInt(1234567890);\n'+definition,definition)).toBe(false);
+    expect(isSafeDefinitionExcerpt('const token = match[1]?.trim();\n'+definition,definition)).toBe(true);
+    for (const unsafe of [
+      'const token = indexes[12345678];',
+      'const token = indexes[0x1];',
+      'const token = invoke(innerCall(12345678));',
+      'const token = makeClient<"FictionalTypeLiteral">();',
+      'const token = makeClient<Container<"FictionalTypeLiteral">>();',
+      'const token = /FictionalRegexSecret/;',
+      'const token = "FictionalLiteralValue";',
+      'function broken( { const token = existing.value;',
+    ]) expect(isSafeDefinitionExcerpt(unsafe+'\n'+definition,definition)).toBe(false);
+    expect(isSafeDefinitionExcerpt('const token = makeClient<SafeType>();\n'+definition,definition)).toBe(true);
+    expect(isSafeDefinitionExcerpt(definition,'export function unrelated(){return 0;}')).toBe(false);
+
     expect(isSafeDefinitionExcerpt('const token = actualSession.getValue();','const token = actualSession.getValue();')).toBe(false);
   });
 });

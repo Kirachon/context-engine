@@ -333,9 +333,13 @@ function genericSyntaxProof(source: string, path: string, detections: ReturnType
     if (ts.isIdentifier(node) || node.kind === ts.SyntaxKind.ThisKeyword) return true;
     if (ts.isPropertyAccessExpression(node)) return safeReference(node.expression, depth + 1) && ts.isIdentifier(node.name);
     if (ts.isElementAccessExpression(node)) return safeReference(node.expression, depth + 1) &&
-      !!node.argumentExpression && (ts.isIdentifier(node.argumentExpression) || ts.isNumericLiteral(node.argumentExpression) && Number(node.argumentExpression.text) <= 1024);
+      !!node.argumentExpression && (ts.isIdentifier(node.argumentExpression) ||
+        // A single decimal digit at the actual AST index position is a
+        // structural array index (e.g. match[1]), not a credential literal.
+        ts.isNumericLiteral(node.argumentExpression) && /^[0-9]$/.test(node.argumentExpression.getText(tree)));
     if (ts.isCallExpression(node)) return safeReference(node.expression, depth + 1) &&
-      node.arguments.every(arg => safeReference(arg, depth + 1));
+      node.arguments.every(arg => safeReference(arg, depth + 1)) &&
+      (node.typeArguments ?? []).every(arg => safeType(arg, depth + 1));
     if (ts.isParenthesizedExpression(node)) return safeReference(node.expression, depth + 1);
     return false;
   };
@@ -367,9 +371,17 @@ function genericSyntaxProof(source: string, path: string, detections: ReturnType
       const name = ts.isPropertyAccessExpression(node.left) ? node.left.name : node.left;
       add(name, node.right, safeReference(node.right));
     }
-    ts.forEachChild(node, visit);
   };
-  visit(tree);
+  // Use an explicit bounded work list rather than recursion on untrusted
+  // source nesting. Syntax parse/traversal failures are handled fail-closed.
+  const pending: TsTypes.Node[] = [tree];
+  let visited = 0;
+  while (pending.length) {
+    if (++visited > 100_000 || pending.length > 100_000) return false;
+    const node = pending.pop()!;
+    visit(node);
+    ts.forEachChild(node, child => { pending.push(child); });
+  }
   return detections.every(detection => {
     const found = source.slice(detection.startIndex, detection.endIndex);
     const delimiter = /^(?:secret|token|password|passwd|pwd)\s*[=:]\s*/i.exec(found);
@@ -385,8 +397,15 @@ export function isSafeDefinitionExcerpt(source: string, excerpt: string, path = 
   // fail-closed throughout the file. Only an AST-proven type annotation or
   // non-literal property/index/call expression can establish a generic false
   // positive. Returned excerpts still receive the existing strict screening.
-  const report = scrubber.scrub(source);
-  if (report.detectedSecrets.some(d => d.confidence !== 'low' || d.patternName !== 'generic_secret')) return false;
-  if (report.detectedSecrets.length && !genericSyntaxProof(source, path, report.detectedSecrets)) return false;
-  return !scrubber.scrub(excerpt).hasSecrets;
+  try {
+    if (!excerpt || !source.includes(excerpt) || Buffer.byteLength(source, 'utf8') > 2 * 1024 * 1024 ||
+        Buffer.byteLength(excerpt, 'utf8') > 8 * 1024) return false;
+    const report = scrubber.scrub(source);
+    if (report.detectedSecrets.length > 256 ||
+        report.detectedSecrets.some(d => d.confidence !== 'low' || d.patternName !== 'generic_secret')) return false;
+    if (report.detectedSecrets.length && !genericSyntaxProof(source, path, report.detectedSecrets)) return false;
+    return !scrubber.scrub(excerpt).hasSecrets;
+  } catch {
+    return false;
+  }
 }
