@@ -1,3 +1,4 @@
+import { sliceCodePointBounded } from '../../internal/retrieval/keywordSourceWindow.js';
 /**
  * Layer 3: MCP Interface Layer - Codebase Retrieval Tool
  *
@@ -428,7 +429,7 @@ export function buildCodebaseRetrievalStructuredContent(params: {
       dense: 'Semantic match',
     }[matchType];
     const snippet = useCompactPreview
-      ? { preview: r.content.slice(0, 240) }
+      ? { preview: sliceCodePointBounded(r.content, 0, 240) }
       : { content: r.content };
     return {
       file: r.path,

@@ -88,6 +88,7 @@ import {
 import { describeEmbeddingRuntimeStatus, type EmbeddingRuntimeStatus } from '../internal/retrieval/embeddingRuntime.js';
 import { scoreLexicalCandidates } from '../internal/retrieval/lexical.js';
 import { parseQuestionEvidence, hasQuestionBasename, questionEvidenceOffset, questionEvidenceAnchor } from '../internal/retrieval/questionEvidence.js';
+import { lowercaseIndexToSourceOffset, sliceKeywordSourceWindow } from '../internal/retrieval/keywordSourceWindow.js';
 import { parseFreshnessQuestion, parseQuestion, questionPassage, questionPathScore } from '../internal/retrieval/questionPassage.js';
 import {
   snapshotRetrievalV2FeatureFlags,
@@ -7221,13 +7222,11 @@ export class ContextServiceClient {
             }
             const anchor = evidence ? questionEvidenceOffset(evidence, candidate.filePath, content) : -1;
             if (anchor >= 0) matchIndex = anchor;
-            else if (matchIndex < 0 && candidate.named) matchIndex = content.search(/\S/);
+            else if (matchIndex >= 0) matchIndex = lowercaseIndexToSourceOffset(content, lowerContent, matchIndex);
+            else if (candidate.named) matchIndex = content.search(/\S/);
             if (matchIndex === -1) return null;
 
-            const snippetStart = Math.max(0, matchIndex - 200);
-            const snippetEnd = Math.min(content.length, matchIndex + 400);
-            const leftTrimmed = content.substring(snippetStart, snippetEnd).trimStart();
-            const snippet = leftTrimmed.trimEnd();
+            const snippet = sliceKeywordSourceWindow(content, matchIndex - 200, matchIndex + 400);
             if (!snippet) return null;
 
             const normalizedPath = candidate.filePath.replace(/\\/g, '/').toLowerCase();
@@ -7274,15 +7273,9 @@ export class ContextServiceClient {
               }
             }
 
-            // The window may start on blank lines that are absent from the returned snippet.
-            const visibleStart = snippetEnd - leftTrimmed.length;
-            const startLine = content.slice(0, visibleStart).split('\n').length;
-            const endLine = startLine + Math.max(0, snippet.split('\n').length - 1);
-
             return {
               path: candidate.filePath.replace(/\\/g, '/'),
-              content: snippet,
-              lines: `${startLine}-${Math.max(startLine, endLine)}`,
+              ...snippet,
               relevanceScore: undefined,
               matchType: 'keyword',
               retrievedAt,
