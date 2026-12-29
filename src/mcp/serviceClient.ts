@@ -3981,11 +3981,13 @@ export class ContextServiceClient {
     if (checked && (!current || current !== indexed || this.indexStatus.status !== 'idle')) return null;
     const marker = this.getIndexFingerprint();
     if (marker === 'no-state' || marker === 'unknown') return null;
-    const key = (checked ? `${marker}:corpus=${current}` : marker) + ':privacy=' + protectedPathFingerprint();
+    let key = (checked ? `${marker}:corpus=${current}` : marker) + ':privacy=' + protectedPathFingerprint();
+    // Both parsers can accept the same question. Their selection also depends
+    // on the requested limit, so namespace the evidence mode independently.
+    if (this.questionEvidence && query && parseQuestionEvidence(query)) key += ':question-evidence-v2';
     if (this.freshnessQuestions && query && parseFreshnessQuestion(query)) {
       return key + (this.isOfflineMode() ? ':freshness-questions-v1' : ':freshness-questions-online-v1');
     }
-    if (this.questionEvidence && query && parseQuestionEvidence(query)) return key + ':question-evidence-v1';
     if (this.questionActions) return key + ':question-passages-actions-v1';
     return this.questionPassages ? key + ':question-passages-v1' : key;
   }

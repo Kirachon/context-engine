@@ -2,6 +2,8 @@ import { expect, it } from '@jest/globals';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { parseFreshnessQuestion } from '../../src/internal/retrieval/questionPassage.js';
+import { parseQuestionEvidence } from '../../src/internal/retrieval/questionEvidence.js';
 import { FEATURE_FLAGS } from '../../src/config/features.js';
 import { ContextServiceClient } from '../../src/mcp/serviceClient.js';
 
@@ -29,8 +31,23 @@ it('admits an authorized basename-only file with real lines, alongside quantity 
     expect((await client.localKeywordSearch('When do three minutes elapse?', 5, { bypassCache: true }))
       .some(row => row.path === 'worker.ts' && row.content.includes('180_000'))).toBe(true);
     expect(await client.localKeywordSearch(query, 5, { bypassCache: true, excludePaths: ['aperture.ts'] })).toEqual([]);
+    const dualQuery = 'What makes the stale lease expire after three minutes?';
+    expect(parseFreshnessQuestion(dualQuery)).toBeDefined();
+    expect(parseQuestionEvidence(dualQuery)).toBeDefined();
+    // Persisted search and context use this same namespace. A larger result
+    // limit can take the evidence route even for a freshness question.
+    expect(client.getIndexStatus().isStale).toBe(false);
+    const enabledKey = (client as any).getResultCacheFingerprint(dualQuery);
+    expect(enabledKey).toContain('question-evidence-v2');
+    expect(enabledKey).toContain('freshness-questions');
     process.env.CE_RETRIEVAL_QUESTION_EVIDENCE_V1 = 'false';
-    expect(await new ContextServiceClient(root).localKeywordSearch(query, 5, { bypassCache: true })).toEqual([]);
+    const disabled = new ContextServiceClient(root);
+    expect(disabled.getIndexStatus().isStale).toBe(false);
+    const disabledKey = (disabled as any).getResultCacheFingerprint(dualQuery);
+    expect(disabledKey).not.toBe(enabledKey);
+    expect(disabledKey).toContain('freshness-questions');
+    expect(disabledKey).not.toContain('question-evidence');
+    expect(await disabled.localKeywordSearch(query, 5, { bypassCache: true })).toEqual([]);
   } finally {
     for (const [key,value] of previous) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
