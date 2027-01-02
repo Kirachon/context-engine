@@ -104,6 +104,13 @@ class Session:
              "CONTEXT_ENGINE_OFFLINE_ONLY":"1","CE_AUTO_INDEX_ON_STARTUP":"false","CE_RETRIEVAL_PROVIDER":"local_native","CE_AI_PROVIDER":"openai_session",
              "CE_OPENAI_SESSION_CMD":"offline-no-external-command","TRANSFORMERS_OFFLINE":"1","HF_HUB_OFFLINE":"1","CE_TELEMETRY":"false",
              "CE_RETRIEVAL_CONNECTED_EVIDENCE_V2":str(int(self.mode=="experimental")),"CE_RETRIEVAL_VERIFIED_PASSAGE_LEXICAL":str(int(self.mode=="experimental"))}
+        # Node's Windows CSPRNG requires SystemRoot even in an offline process.
+        # Inherit only this OS location, never credentials or the caller's full environment.
+        if os.name == 'nt':
+            system_root = os.environ.get('SystemRoot')
+            if not system_root:
+                raise RuntimeError('Windows SystemRoot is required for offline Node startup')
+            env['SystemRoot'] = system_root
         if self.framework_templates:
             env['CE_FRAMEWORK_TEMPLATES']='1'
         # Preserve the caller's explicit confidentiality boundary. The child

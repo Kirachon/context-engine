@@ -32,7 +32,7 @@ async def test(root):
       'src/side.ts': "export function southernCopper() { return 'SOUTH'; }\n",
     }
     for p,t in files.items():
-       f=w/p;f.parent.mkdir(parents=True,exist_ok=True);f.write_text(t)
+       f=w/p;f.parent.mkdir(parents=True,exist_ok=True);f.write_bytes(t.encode('utf-8'))
     (w/'resources/views/orchard/alias.blade.php').symlink_to('confidential.blade.php')
  q={'op':'begin','question':'Which template does orchardCabinetController return and what is its literal output?', 'facts':{'f1':'controller binding','f2':'contents shown by cabinet template'}}
  read={'op':'read','fact':'f1','path':'app/Controller/Market.php','start':1,'end':20}
@@ -100,7 +100,7 @@ async def test(root):
         (w/valid).write_text('<small>CHANGED</small>\n')
         r=await s.call('locate_indexed_template',{'paths':[valid],'generation':g})
         ok('MCP locator rejects actual changed source',r.get('isError'))
-        (w/valid).write_text('<small>ZIRCONIUM</small>\n')
+        (w/valid).write_bytes(b'<small>ZIRCONIUM</small>\n')
         await s.call('index_workspace',{'force':True})
         g=m.structured(await s.call('index_status',{}))['status']['indexedGenerationFingerprint']
         (w/'.contextignore').write_text('resources/views/orchard/masked.blade.php\n'+valid+'\n')

@@ -14,7 +14,7 @@ async def run(root):
     with tempfile.TemporaryDirectory(prefix='ce-session-synthetic-') as tmp:
         b=pathlib.Path(tmp);w=b/'example';w.mkdir();home=b/'home';home.mkdir();os.environ['HOME']=str(home);os.environ['CE_PROTECTED_PATHS']='["staff-only"]'
         for x in ('src','staff-only','ignored','outside'): (w/x).mkdir()
-        (w/'src/beacon.ts').write_text('export function fictionalBeacon() {\n  return "ALMOND";\n}\nexport function askBeacon() {\n  return fictionalBeacon();\n}\n')
+        (w/'src/beacon.ts').write_bytes('export function fictionalBeacon() {\n  return "ALMOND";\n}\nexport function askBeacon() {\n  return fictionalBeacon();\n}\n'.encode('utf-8'))
         (w/'src/twin.ts').write_text('export function fictionalBeacon() { return "TWIN"; }\n')
         (w/'outside/other.ts').write_text('export function fictionalBeacon() { return "OUTSIDE"; }\n')
         (w/'ignored/blocked.ts').write_text('export const HIDDEN = "IGNORED_SECRET";\n')
@@ -34,6 +34,12 @@ async def run(root):
             await deny('oversized first read',L.act({'op':'read','fact':'f1','path':'src/beacon.ts','start':1,'end':41}))
             rows=await L.act({'op':'symbol','fact':'f1','symbol':'fictionalBeacon'});ok('ambiguous navigation is not uniqueness',len(rows['rows'])>=2 and 'multiple' in rows['navigation'])
             res=await L.act({'op':'definition','fact':'f2','symbol':'NonexistentFakeFunction778'});ok('missing definition unresolved',not res['rows'])
+            # Symbol-search excerpts may be genuinely novel on one platform.
+            # Force two consecutive empty results rather than assuming the previous search stalled.
+            if L.stalls < 2:
+                other=await L.act({'op':'definition','fact':'f2','symbol':'AnotherNonexistentFakeFunction779'})
+                assert not other['rows']
+            assert L.stalls>=2
             await deny('two no-progress navigation results require source verification',L.act({'op':'graph','fact':'f2','symbol':'fictionalBeacon'}))
             t=await L.act({'op':'read','fact':'f1','path':'src/beacon.ts','start':1,'end':12});ok('source lines preserve empty trailing line',t['lines']==(w/'src/beacon.ts').read_text().split('\n'))
             g=await L.act({'op':'graph','fact':'f2','symbol':'fictionalBeacon','path':'src/beacon.ts','line':1,'direction':'callers'});ok('anchored graph',isinstance(g['rows'],list))
