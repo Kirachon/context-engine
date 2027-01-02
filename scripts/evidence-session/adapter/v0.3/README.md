@@ -2,7 +2,7 @@
 No new inference model, paid endpoint, web access, raw-workspace search, shell tool, source modification, or automatic index rebuild. The existing default offline engine handles MCP over one stdio child. Dot, not the executable, chooses each next step and judges the meaning of evidence. The default MCP tool inventory is unchanged; the optional offline framework-template mode is separately guarded.
 
 ## Run
-Python 3.9+ (3.12.16 tested), the existing compiled Context Engine with its Node dependencies, are required. We include the earlier policy-corrected Python client with an explicit opt-in constructor parameter and tool inventory check in vendor/cloud_query_planner.py (SHA-256 d1b8ee4797b02d49558cbd3f02855b9e3208f4651693e6951d23b8fd85df052f). The default loads this bundled helper. Optional --planner-dir accepts a different *trusted* helper; never use a copy from the corpus being analyzed.
+Python 3.9+ (3.12.16 tested), the existing compiled Context Engine with its Node dependencies, are required. We include the earlier policy-corrected Python client with an explicit opt-in constructor parameter and tool inventory check in vendor/cloud_query_planner.py (SHA-256 674e632caa9b0c81d834f8f763290049b3c63982beb93cc30e58c0ed5c242961). The default loads this bundled helper. Optional --planner-dir accepts a different *trusted* helper; never use a copy from the corpus being analyzed.
 ```sh
 python3 -B session.py --root /path/to/compiled/context-engine --workspace /path/to/indexed/workspace
 ```

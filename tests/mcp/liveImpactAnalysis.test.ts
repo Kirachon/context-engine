@@ -66,7 +66,7 @@ describe('direct impact evidence on a fictional workspace', () => {
     const scoped = await impact({ include_paths: ['src/**'] });
     expect(scoped.metadata.test_reference_lookup).toBe('narrow_include_preserved');
     expect(scoped.test_candidates).toEqual([]);
-    expect(read.mock.calls.every(([file])=>file.startsWith('src/'))).toBe(true);
+    expect(read.mock.calls.every(([file])=>file.replace(/\\/g, '/').startsWith('src/'))).toBe(true);
     expect((await impact({exclude_paths:['tests/**']})).test_candidates).toEqual([]);
   });
 
@@ -82,7 +82,7 @@ describe('direct impact evidence on a fictional workspace', () => {
     read.mockClear();
     const narrowed = await impact();
     expect(narrowed.test_candidates).toEqual([]);
-    expect(read.mock.calls.every(([file]) => file.startsWith('src/'))).toBe(true);
+    expect(read.mock.calls.every(([file]) => file.replace(/\\/g, '/').startsWith('src/'))).toBe(true);
   });
 
   it('drops a previously eligible test when ignore policy changes', async () => {

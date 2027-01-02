@@ -12,6 +12,7 @@ on:
       - 'src/internal/indexing/**'
       - 'src/watcher/**'
       - 'tests/mcp/**'
+      - 'scripts/evidence-session/**'
       - 'tests/internal/graph/**'
       - 'tests/internal/discovery/**'
       - 'tests/setup.ts'
@@ -28,6 +29,7 @@ on:
       - 'src/internal/indexing/**'
       - 'src/watcher/**'
       - 'tests/mcp/**'
+      - 'scripts/evidence-session/**'
       - 'tests/internal/graph/**'
       - 'tests/internal/discovery/**'
       - 'tests/setup.ts'
@@ -74,7 +76,8 @@ jobs:
             'tests/mcp/liveSymbolNavigation.test.ts',
             'tests/mcp/rootsManager.test.ts',
             'tests/mcp/corpusFreshness.test.ts',
-            'tests/mcp/questionPassages.test.ts'
+            'tests/mcp/questionPassages.test.ts',
+            'tests/mcp/liveImpactAnalysis.test.ts'
           )
           foreach ($suite in $suites) {
             if (-not (Test-Path -LiteralPath $suite -PathType Leaf)) {
@@ -82,3 +85,16 @@ jobs:
             }
           }
           npm run test:windows-index -- @suites
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Exercise native Windows offline evidence adapter
+        shell: pwsh
+        run: |
+          python -B scripts/evidence-session/adapter/v0.3/smoke.py "$env:GITHUB_WORKSPACE"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/evidence-session/adapter/v0.3/template_smoke.py "$env:GITHUB_WORKSPACE"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/evidence-session/review-gate/smoke.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
