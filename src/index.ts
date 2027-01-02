@@ -184,6 +184,12 @@ Examples:
     process.exit(1);
   }
 
+  if (process.env.CE_FRAMEWORK_TEMPLATES === '1' &&
+      (process.env.CONTEXT_ENGINE_OFFLINE_ONLY !== '1' || enableWatcher || enableHttp || autoIndexOnStartup)) {
+    console.error('Experimental framework templates require explicit offline stdio mode, no watcher/http/auto-index.');
+    process.exit(1);
+  }
+
   let workspaceResolution: WorkspaceResolutionResult;
   try {
     workspaceResolution = await resolveWorkspacePath({

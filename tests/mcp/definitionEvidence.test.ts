@@ -54,7 +54,20 @@ it('recovers verified late-file declarations, protects source boundaries, and an
     expect(prefix.results).toEqual([]);
     const scoped=(await handleCodebaseRetrieval({query:exact,top_k:5,exclude_paths:[file]},client)).structuredContent as any;
     expect(scoped.results.every((r:any)=>r.file!==file)).toBe(true);
+    // Exercise the behavior path, its in-memory source-position reuse and
+    // fresh per-call authorization; no answer or text is cached in it.
+    const behaviorQuery='What happens when voucher receipt generation is requested?';
+    const body=await client.prioritizeDefinitionEvidence(behaviorQuery,[],5);
+    expect(body.some(r=>r.path===file && r.bodyPassage)).toBe(true);
+    const hidden=await client.prioritizeDefinitionEvidence(behaviorQuery,[],5,{excludePaths:[file]});
+    expect(hidden.every(r=>r.path!==file)).toBe(true);
+    const privateBody=await client.prioritizeDefinitionEvidence(behaviorQuery,[],5,{includePaths:['private/**']});
+    expect(privateBody).toEqual([]);
+    // Without a new freshness scan, the old in-memory positions cannot be
+    // reused with changed bytes, even if the previously saved graph is ready.
     fs.writeFileSync(path.join(root,file),'export function replacedVoucherReceipt(){return "updated";}');
+    const changed=await client.prioritizeDefinitionEvidence(behaviorQuery,[],5);
+    expect(changed.every(r=>r.path!==file)).toBe(true);
     expect(client.getIndexStatus().isStale).toBe(true);
     const edited=(await handleCodebaseRetrieval({query:exact,top_k:5},client)).structuredContent as any;
     expect(edited.results.every((r:any)=>r.file!==file)).toBe(true);

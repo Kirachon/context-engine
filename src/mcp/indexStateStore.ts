@@ -2,6 +2,7 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { featureEnabled } from '../config/features.js';
+import { withIndexPublicationGuard, type IndexPublicationLease } from './indexPublicationGuard.js';
 import { getPreferredWorkspacePath, getReadableWorkspacePath } from '../runtime/compatPaths.js';
 
 const INDEX_STATE_FILE_NAME = '.context-engine-index-state.json';
@@ -31,6 +32,15 @@ export function normalizeIndexStateHashInput(contents: string): string {
 export function hashIndexStateContent(contents: string): string {
   const input = featureEnabled('hash_normalize_eol') ? normalizeIndexStateHashInput(contents) : contents;
   return crypto.createHash('sha256').update(input).digest('hex');
+}
+
+/** Digest the exact currently readable artifact, including compatibility paths. */
+export function readIndexFileRevision(filePath: string): string | null {
+  try { return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex'); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
 }
 
 export interface IndexStateFileEntry {
@@ -78,9 +88,9 @@ type IndexStateSaveInput = Omit<
 
 /** Stage next to the destination so publication is one same-volume rename. */
 export function publishIndexFile(
-  destination: string, payload: string, beforePublish?: () => void
+  destination: string, payload: string, beforePublish?: () => void, stagingPath?: string
 ): void {
-  const tmp = destination + '.' + crypto.randomUUID() + '.tmp';
+  const tmp = stagingPath ?? destination + '.' + crypto.randomUUID() + '.tmp';
   let owned = false;
   try {
     const fd = fs.openSync(tmp, 'wx');
@@ -215,20 +225,16 @@ export class JsonIndexStateStore {
     }
   }
 
-  /** Detect an observed competing commit; this does not lock other processes. */
+  /** Exact persisted bytes used by optimistic rebuild/incremental publication. */
   revision(): string | null {
-    try {
-      return crypto.createHash('sha256').update(fs.readFileSync(this.getReadablePath())).digest('hex');
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-      throw error;
-    }
+    return readIndexFileRevision(this.getReadablePath());
   }
 
   save(data: IndexStateSaveInput, options?: {
     throwOnError?: boolean;
     expectedRevision?: string | null;
     beforePublish?: () => void;
+    publicationLease?: IndexPublicationLease;
   }): void {
     const p = this.getPath();
     const payload: IndexStateFile = {
@@ -252,12 +258,15 @@ export class JsonIndexStateStore {
     };
     try {
       const guarded = options?.expectedRevision !== undefined || options?.beforePublish;
-      publishIndexFile(p, JSON.stringify(payload), guarded ? () => {
+      const encoded = JSON.stringify(payload);
+      // All cooperating state writers (including legacy-shaped save calls)
+      // share the same guard through the actual rename, not just validation.
+      withIndexPublicationGuard(this.workspacePath, (stage) => publishIndexFile(p, encoded, guarded ? () => {
         if (options?.expectedRevision !== undefined && this.revision() !== options.expectedRevision) {
           throw new Error('Index changed during the rebuild. The replacement was not published.');
         }
         options?.beforePublish?.();
-      } : undefined);
+      } : undefined, stage), options?.publicationLease);
     } catch (error) {
       if (options?.throwOnError) throw error;
     }

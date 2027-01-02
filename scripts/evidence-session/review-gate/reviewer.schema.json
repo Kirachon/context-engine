@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Independent semantic review of one frozen CE final receipt",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema","receipt_sha256","question_sha256","request_sha256","reviewer_id","coverage","coverage_reason","missing_facts","facts"],
+  "properties": {
+    "schema": {"const": "ce-review-gate-v1"},
+    "receipt_sha256": {"$ref":"#/$defs/hash"},
+    "question_sha256": {"$ref":"#/$defs/hash"},
+    "request_sha256": {"$ref":"#/$defs/hash"},
+    "reviewer_id": {"type":"string","minLength":1,"maxLength":80},
+    "coverage": {"enum":["complete","incomplete","uncertain"]},
+    "coverage_reason": {"type":"string","minLength":1,"maxLength":1000},
+    "missing_facts": {"type":"array","maxItems":12,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":500}},
+    "facts": {
+      "type": "array","minItems":2,"maxItems":5,
+      "items": {
+        "type":"object","additionalProperties":false,"required":["fact_id","assertions"],
+        "properties": {
+          "fact_id":{"type":"string","pattern":"^[A-Za-z][A-Za-z0-9_-]{0,31}$"},
+          "assertions": {
+            "type":"array","minItems":1,"maxItems":12,
+            "items":{
+              "type":"object","additionalProperties":false,"required":["start","end","verdict","citations","reason"],
+              "properties":{
+                "start":{"type":"integer","minimum":0,"maximum":1000},
+                "end":{"type":"integer","minimum":1,"maximum":1000},
+                "verdict":{"enum":["supported","contradicted","insufficient","irrelevant","ambiguous"]},
+                "citations":{"type":"array","maxItems":4,"uniqueItems":true,"items":{"type":"string","pattern":"^[A-Za-z][A-Za-z0-9_-]{0,31}\\.c[1-4]$"}},
+                "reason":{"type":"string","minLength":1,"maxLength":1000}
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs":{"hash":{"type":"string","pattern":"^[0-9a-f]{64}$"}}
+}

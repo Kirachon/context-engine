@@ -36,6 +36,25 @@ describe('git metadata connector', () => {
     }
   });
 
+  it('collects its summary and fingerprint from one git status snapshot', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ctx-git-one-snapshot-'));
+    const previous = process.env.GIT_TRACE2_EVENT;
+    try {
+      runGit(['init'], tempDir);
+      const trace = path.join(tempDir, '.git', 'ce-test-trace.jsonl');
+      process.env.GIT_TRACE2_EVENT = trace;
+      fs.writeFileSync(path.join(tempDir, 'a.ts'), 'export const a = 1;');
+      const signal = await createGitMetadataConnector().collect(tempDir);
+      expect(signal?.details).toContain('total_changed_files=1');
+      const rows = fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+      expect(rows.filter(row => row.event === 'start' && row.argv?.[1] === 'status')).toHaveLength(1);
+    } finally {
+      if (previous === undefined) delete process.env.GIT_TRACE2_EVENT;
+      else process.env.GIT_TRACE2_EVENT = previous;
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
   it('returns null for non-git workspaces', async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ctx-not-git-'));
     try {

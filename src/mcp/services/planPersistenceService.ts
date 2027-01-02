@@ -223,7 +223,31 @@ export class PlanPersistenceService {
       ...(Array.isArray(record.tags) && record.tags.every(tag => typeof tag === 'string') ? { tags: record.tags } : {}),
     };
   }
+  /** Some older local builds wrote separate files in .context-engine/plan-checkpoints.
+   * A directory's presence is not proof that any particular file belongs to this
+   * plan. Never infer progress, ownership, or approval authority from a filename.
+   * Leave unknown records intact for the matching historical reader. A current
+   * revision, or an explicitly pinned embedded legacy format, is distinguishable.
+   */
+  private assertNoUnboundStandaloneState(record: StoredPlanMetadata): void {
+    // A dangling runtime field or digest is not a revision. Treat such an
+    // unbound partial record as ambiguous too. loadIndex validates all revisions.
+    if (record.storage_revision !== undefined || hasLegacyCheckpoint(record)) return;
+    const dir = path.join(this.workspace, '.context-engine', 'plan-checkpoints');
+    if (!assertPlanDirectory(this.workspace, dir)) return;
+    // Look only for the existence of an entry. Do not enumerate, open, parse,
+    // log, or expose private checkpoint files.
+    const entries = fs.opendirSync(dir);
+    try {
+      if (!entries.readSync()) return;
+    } finally { entries.closeSync(); }
+    throw new Error('An older standalone checkpoint store exists, but its link to this plan cannot be verified. ' +
+      'Progress and approvals were not restored. Keep the original plan, checkpoint and receipts unchanged. ' +
+      'Use the matching historical reader on a copy, or supply its format for compatibility review. ' +
+      'Use a new plan ID for unrelated work; do not resave this bookmark.');
+  }
   private runtimeSnapshot(record: StoredPlanMetadata, allowCreate: boolean): PlanRuntimeSnapshot {
+    this.assertNoUnboundStandaloneState(record);
     const payload = this.loadPayload(record);
     const key = this.workspaceKey();
     let runtime = record.runtime ?? null;
@@ -293,6 +317,7 @@ export class PlanPersistenceService {
           return { success: false, error: `Plan with ID ${id} already exists. Use overwrite: true to replace.`, plan_id: id };
         }
         const oldRecord = existingIdx >= 0 ? index.plans[existingIdx] : undefined;
+        if (oldRecord) this.assertNoUnboundStandaloneState(oldRecord);
         if (oldRecord && hasLegacyCheckpoint(oldRecord)) throw new Error('Legacy bookmark must be recovered before replacing it; preserve the old progress.');
         if (!oldRecord) {
           // A failed prior deletion or crash may leave history behind. Do not attach
@@ -419,6 +444,7 @@ export class PlanPersistenceService {
         const existingIdx = index.plans.findIndex(entry => entry.id === planId);
         if (existingIdx < 0) return { success: false, error: `Plan with ID ${planId} not found`, plan_id: planId };
         const record = index.plans[existingIdx];
+        this.assertNoUnboundStandaloneState(record);
         if (hasLegacyCheckpoint(record)) throw new Error('Legacy bookmark must be recovered before deleting it; preserve the old progress.');
         const payload = this.loadPayload(record);
         // Validate all candidate legacy/current copies before deleting anything.
@@ -473,6 +499,7 @@ export class PlanPersistenceService {
       return await this.withLock(index => {
         const record = index.plans.find(entry => entry.id === planId);
         if (!record) return { success: false, error: `Plan with ID ${planId} not found`, plan_id: planId };
+        this.assertNoUnboundStandaloneState(record);
         if (hasLegacyCheckpoint(record)) throw new Error('Legacy bookmark must be recovered before changing its status.');
         this.loadPayload(record);
         if (!PLAN_STATUSES.has(status)) throw new Error('Invalid plan status.');

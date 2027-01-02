@@ -79,7 +79,8 @@ export async function handleIndexWorkspace(
       success: result.errors.length === 0,
       message: result.errors.length === 0
         ? `Workspace indexed successfully in ${elapsed}ms`
-        : 'Workspace indexing failed; no replacement index was published.',
+        : result.publication === 'committed' ? 'Replacement index was published, but finalization reported errors.'
+          : 'Workspace indexing failed; no replacement index was published.',
       elapsed_ms: elapsed,
       indexed: result.indexed,
       skipped: result.skipped,

@@ -179,3 +179,21 @@ describe('implementation lookup on descriptive queries', () => {
     }
   });
 });
+
+describe('behavioral evidence privacy in large source files',()=>{
+  const head='export function chooseFile() { return 1; }';
+  const src=(receiver='message',callback='x => /[A-Z]/.test(x) || x.length >= 8') =>
+    head+'\nfunction classify(message: string, custom: Record<string, unknown>) {\n'+
+    ' const extractedWords = '+receiver+';\n const identifierLikeToken = extractedWords\n .split(/\\W/).map(x => x.trim()).filter(Boolean).some('+callback+');\n return identifierLikeToken;\n}';
+  it('proves only the unrelated source, never the detected value in the output',()=>{
+    const body=src();
+    expect(isSafeDefinitionExcerpt(body,head)).toBe(true);
+    expect(isSafeDefinitionExcerpt(body,body.slice(body.indexOf('const identifierLikeToken')))).toBe(false);
+  });
+  it('refuses untyped/custom receivers, literal/call/secret-bearing predicates, visible secrets, and plain token assignments',()=>{
+    for(const input of [src('custom'),src('"UnverifiedFictionalPayload"'),src('message','x => userMethod(x)'),
+      src('message','x => x === "sensitive"'),src('message','x => { const password="privateArgument42"; return x; }'),
+      src().replace('identifierLikeToken =','token ='),src()+'\nconst password = "FictionalPassword42";',
+      src()+'\nconst hidden="ghp_'+'X'.repeat(36)+'";'])expect(isSafeDefinitionExcerpt(input,head)).toBe(false);
+  });
+});

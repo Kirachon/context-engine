@@ -62,7 +62,8 @@ export async function handleReindexWorkspace(
     {
       success: result.errors.length === 0,
       message: result.errors.length === 0 ? 'Workspace reindexed successfully'
-        : 'Workspace reindex failed; no replacement index was published.',
+        : result.publication === 'committed' ? 'Replacement index was published, but finalization reported errors.'
+          : 'Workspace reindex failed; no replacement index was published.',
       elapsed_ms: elapsed,
       indexed: result.indexed,
       skipped: result.skipped,

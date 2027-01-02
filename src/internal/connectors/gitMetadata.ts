@@ -1,5 +1,5 @@
 import { createHash } from 'crypto';
-import { execGitCommand, getGitStatus, parseGitPorcelainStatus } from '../../mcp/utils/gitUtils.js';
+import { getGitStatus, parseGitPorcelainStatus } from '../../mcp/utils/gitUtils.js';
 import type { ConnectorSignal, ContextConnector } from './types.js';
 
 /** Maximum number of file names rendered in the human-readable summary/details. */
@@ -33,17 +33,17 @@ export function createGitMetadataConnector(): ContextConnector {
     id: 'git_metadata',
     label: 'Git metadata',
     async collect(workspacePath: string): Promise<ConnectorSignal | null> {
-      const status = await getGitStatus(workspacePath);
+      let porcelain = '';
+      const status = await getGitStatus(workspacePath, value => { porcelain = value; });
       if (!status.is_git_repo) {
         return null;
       }
 
-      const statusResult = await execGitCommand(['status', '--porcelain'], workspacePath);
       const { total: totalChangedFiles, displayed: displayedChangedFiles } = summarizeChangedFiles(
-        statusResult.stdout
+        porcelain
       );
       const branch = status.current_branch?.trim() || 'detached';
-      const fingerprint = `git:${branch}:${buildFingerprint(branch, statusResult.stdout)}`;
+      const fingerprint = `git:${branch}:${buildFingerprint(branch, porcelain)}`;
       const summary = status.has_changes
         ? `branch=${branch}; ${totalChangedFiles} changed file(s); ${status.has_staged ? 'staged changes present' : 'no staged changes'}`
         : `branch=${branch}; clean working tree`;

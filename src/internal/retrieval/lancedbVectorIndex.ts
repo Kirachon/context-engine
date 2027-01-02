@@ -297,8 +297,10 @@ function readVectorIndex(filePath: string, runtime: EmbeddingRuntime): VectorInd
 function readDocumentContent(workspacePath: string, relativePath: string): string | null {
   const sanitized = sanitizePath(relativePath);
   if (!sanitized) return null;
-  const absolute = path.join(workspacePath, sanitized);
   try {
+    const policy = evaluateContextResourcePolicy({ workspaceRoot: workspacePath, requestedPath: sanitized });
+    if (!policy.allowed || !policy.resolvedPath) return null;
+    const absolute = policy.resolvedPath;
     const stat = fs.statSync(absolute);
     if (!stat.isFile()) return null;
     if (stat.size > 1_000_000) return null;
@@ -482,7 +484,8 @@ async function buildRows(
   workspacePath: string,
   indexState: IndexStateFile,
   embeddingRuntime: EmbeddingRuntime,
-  embeddingReuse: InternalEmbeddingReuse
+  embeddingReuse: InternalEmbeddingReuse,
+  scopeCurrent: () => boolean
 ): Promise<VectorTableRow[]> {
   const refreshMaxDocs = envInt(
     'CE_DENSE_REFRESH_MAX_DOCS',
@@ -497,6 +500,7 @@ async function buildRows(
   let refreshedDocs = 0;
 
   for (const relativePath of nextPaths) {
+    if (!scopeCurrent()) throw new Error('Vector retrieval scope changed.');
     const stateEntry = normalizedIndexEntries.get(relativePath);
     if (!stateEntry) {
       continue;
@@ -551,7 +555,8 @@ async function applyIncrementalChanges(
   indexState: IndexStateFile,
   vectorIndex: VectorIndexFile,
   embeddingRuntime: EmbeddingRuntime,
-  embeddingReuse: InternalEmbeddingReuse
+  embeddingReuse: InternalEmbeddingReuse,
+  scopeCurrent: () => boolean
 ): Promise<IncrementalRefreshResult> {
   const normalizedIndexEntries = normalizeIndexStateEntries(indexState);
   const currentPaths = new Set(normalizedIndexEntries.keys());
@@ -571,6 +576,7 @@ async function applyIncrementalChanges(
 
   const pathsToDelete = [...new Set([...removed, ...changed])];
   if (pathsToDelete.length > 0) {
+    if (!scopeCurrent()) throw new Error('Vector retrieval scope changed.');
     const predicate = pathsToDelete.length === 1
       ? `path = ${sqlStringLiteral(pathsToDelete[0])}`
       : `path IN (${pathsToDelete.map(sqlStringLiteral).join(', ')})`;
@@ -586,6 +592,7 @@ async function applyIncrementalChanges(
   if (pathsToUpsert.length > 0) {
     const rows: VectorTableRow[] = [];
     for (const relativePath of pathsToUpsert) {
+      if (!scopeCurrent()) throw new Error('Vector retrieval scope changed.');
       const stateEntry = normalizedIndexEntries.get(relativePath);
       const content = readDocumentContent(workspacePath, relativePath);
       if (!stateEntry || !content) {
@@ -606,6 +613,7 @@ async function applyIncrementalChanges(
       await embedRows(rows, embeddingRuntime, batchSize, embeddingReuse);
       const validRows = rows.filter((row) => row.vector.length === embeddingRuntime.vectorDimension);
       for (let i = 0; i < validRows.length; i += batchSize) {
+        if (!scopeCurrent()) throw new Error('Vector retrieval scope changed.');
         await table.add(validRows.slice(i, i + batchSize));
       }
       if (validRows.length > 0) {
@@ -637,15 +645,18 @@ async function rebuildVectorIndex(
   workspacePath: string,
   indexState: IndexStateFile,
   embeddingRuntime: EmbeddingRuntime,
-  embeddingReuse: InternalEmbeddingReuse
+  embeddingReuse: InternalEmbeddingReuse,
+  scopeCurrent: () => boolean
 ): Promise<VectorIndexFile> {
-  const rows = await buildRows(workspacePath, indexState, embeddingRuntime, embeddingReuse);
+  const rows = await buildRows(workspacePath, indexState, embeddingRuntime, embeddingReuse, scopeCurrent);
+  if (!scopeCurrent()) throw new Error('Vector retrieval scope changed.');
   if (tableExists) {
     await connection.dropTable(TABLE_NAME);
   }
   if (rows.length === 0) {
     return createVectorIndexFile(embeddingRuntime, {}, new Date().toISOString(), false);
   }
+  if (!scopeCurrent()) throw new Error('Vector retrieval scope changed.');
   const table = await connection.createTable(TABLE_NAME, rows, { mode: 'create', existOk: true });
   await ensureVectorIndex(table);
   return createVectorIndexFile(embeddingRuntime, docsFromRows(rows), new Date().toISOString(), true);
@@ -657,10 +668,12 @@ async function refreshVectorIndex(
   vectorIndex: VectorIndexFile,
   indexState: IndexStateFile,
   embeddingRuntime: EmbeddingRuntime,
-  embeddingReuse: InternalEmbeddingReuse
+  embeddingReuse: InternalEmbeddingReuse,
+  scopeCurrent: () => boolean
 ): Promise<VectorIndexFile> {
   const connection = await getConnection(vectorDbPath);
   const tableExists = await hasTable(connection, TABLE_NAME);
+  if (!scopeCurrent()) throw new Error('Vector retrieval scope changed.');
   const currentPaths = [...normalizeIndexStateEntries(indexState).keys()].sort();
 
   if (currentPaths.length === 0) {
@@ -676,13 +689,13 @@ async function refreshVectorIndex(
     || vectorIndex.embedding_model_id !== embeddingRuntime.modelId
     || vectorIndex.vector_dimension !== embeddingRuntime.vectorDimension
   ) {
-    return rebuildVectorIndex(connection, tableExists, workspacePath, indexState, embeddingRuntime, embeddingReuse);
+    return rebuildVectorIndex(connection, tableExists, workspacePath, indexState, embeddingRuntime, embeddingReuse, scopeCurrent);
   }
 
   const table = await connection.openTable(TABLE_NAME);
   const persistedDocCount = Object.keys(vectorIndex.docs).length;
   if (persistedDocCount === 0) {
-    return rebuildVectorIndex(connection, true, workspacePath, indexState, embeddingRuntime, embeddingReuse);
+    return rebuildVectorIndex(connection, true, workspacePath, indexState, embeddingRuntime, embeddingReuse, scopeCurrent);
   }
   let repairedVectorIndex = hasConsistentVectorIndexDocCount(vectorIndex)
     ? vectorIndex
@@ -695,7 +708,7 @@ async function refreshVectorIndex(
   if (!hasConsistentVectorIndexDocCount(vectorIndex)) {
     const actualDocCount = await table.countRows();
     if (actualDocCount !== persistedDocCount) {
-      return rebuildVectorIndex(connection, true, workspacePath, indexState, embeddingRuntime, embeddingReuse);
+      return rebuildVectorIndex(connection, true, workspacePath, indexState, embeddingRuntime, embeddingReuse, scopeCurrent);
     }
     repairedVectorIndex = createVectorIndexFile(
       embeddingRuntime,
@@ -710,7 +723,8 @@ async function refreshVectorIndex(
     indexState,
     repairedVectorIndex,
     embeddingRuntime,
-    embeddingReuse
+    embeddingReuse,
+    scopeCurrent
   );
   if (!refreshed.vectorIndex.doc_count) {
     await connection.dropTable(TABLE_NAME);
@@ -737,7 +751,7 @@ export function createWorkspaceLanceDbVectorRetriever(options: WorkspaceLanceDbV
     preferred: VECTOR_DB_DIR_NAME,
     legacy: LEGACY_VECTOR_DB_DIR_NAME,
   });
-  const vectorDbPath = options.vectorDbPath ? options.vectorDbPath : migrateLegacyVectorDbPath(vectorDbWritePath, vectorDbReadPath);
+  let vectorDbPath = options.vectorDbPath ?? vectorDbWritePath;
   const indexStatePath = options.indexStatePath ?? getReadableWorkspacePath(options.workspacePath, {
     preferred: INDEX_STATE_FILE_NAME,
     legacy: LEGACY_INDEX_STATE_FILE_NAME,
@@ -752,7 +766,7 @@ export function createWorkspaceLanceDbVectorRetriever(options: WorkspaceLanceDbV
   });
 
   return {
-    id: `lancedb:${options.embeddingRuntime.id}`,
+    get id() { return `lancedb:${options.embeddingRuntime.id}`; },
     async search(query: string, topK: number, searchOptions?: { signal?: AbortSignal; originalQuery?: string }): Promise<SearchResult[]> {
       const signal = searchOptions?.signal;
       const safeTopK = clampTopK(topK);
@@ -764,6 +778,29 @@ export function createWorkspaceLanceDbVectorRetriever(options: WorkspaceLanceDbV
         }
       };
       const fail = (): SearchResult[] => { observe('failed'); return []; };
+      // Resolve strict proof before legacy migration, connection creation or cache reuse.
+      const scopeCurrent = () => !signal?.aborted && (options.isScopeCurrent?.() ?? true);
+      if (!scopeCurrent()) return [];
+      generation = readIndexState(indexStatePath).generation_fingerprint ?? null;
+      try { await options.embeddingRuntime.prepareForSearch?.(); }
+      catch { return fail(); }
+      if (!scopeCurrent() || options.embeddingRuntime.canUsePersistentDenseIndex?.() === false) return fail();
+      const runtime = options.embeddingRuntime;
+      const scopedRuntime: EmbeddingRuntime = {
+        id: runtime.id, modelId: runtime.modelId, vectorDimension: runtime.vectorDimension,
+        async embedQuery(query) {
+          if (!scopeCurrent()) throw new Error('Vector retrieval scope changed.');
+          const vector = await runtime.embedQuery(query);
+          if (!scopeCurrent()) throw new Error('Vector retrieval scope changed.');
+          return vector;
+        },
+        async embedDocuments(documents) {
+          if (!scopeCurrent()) throw new Error('Vector retrieval scope changed.');
+          const vectors = await runtime.embedDocuments(documents);
+          if (!scopeCurrent()) throw new Error('Vector retrieval scope changed.');
+          return vectors;
+        },
+      };
       const embeddingReuse = getInternalEmbeddingReuse();
       const runSearch = async (): Promise<SearchResult[]> => {
         try {
@@ -772,7 +809,6 @@ export function createWorkspaceLanceDbVectorRetriever(options: WorkspaceLanceDbV
           }
           const rawIndexState = readIndexState(indexStatePath);
           generation = rawIndexState.generation_fingerprint ?? null;
-          await options.embeddingRuntime.prepareForSearch?.();
           // R3b2: never vector-index a path outside the canonical R3a
           // discovery manifest, even if a stale/independently-computed
           // index-state file claims it. See discoveryAdapter.ts for the
@@ -780,6 +816,8 @@ export function createWorkspaceLanceDbVectorRetriever(options: WorkspaceLanceDbV
           const indexState: IndexStateFile = {
             files: await filterIndexStateFilesToCanonicalManifest(options.workspacePath, rawIndexState.files),
           };
+          if (!scopeCurrent() || Object.keys(indexState.files).some(p => options.canReadPath?.(p) === false)) return [];
+          if (!options.vectorDbPath) vectorDbPath = migrateLegacyVectorDbPath(vectorDbWritePath, vectorDbReadPath);
           const existingVectorIndex = readVectorIndex(vectorIndexReadPath, options.embeddingRuntime);
           let refreshedVectorIndex: VectorIndexFile;
           try {
@@ -788,8 +826,9 @@ export function createWorkspaceLanceDbVectorRetriever(options: WorkspaceLanceDbV
               vectorDbPath,
               existingVectorIndex,
               indexState,
-              options.embeddingRuntime,
-              embeddingReuse
+              scopedRuntime,
+              embeddingReuse,
+              scopeCurrent
             );
           } catch (error) {
             throw toVectorSearchFailure('refresh', error);
@@ -800,7 +839,7 @@ export function createWorkspaceLanceDbVectorRetriever(options: WorkspaceLanceDbV
           // safely revertible mid-flight), but the on-disk index-state
           // artifact -- the thing future reads treat as the cache of
           // record -- is only written for still-active callers.
-          if (shouldPersistVectorIndex(existingVectorIndex, refreshedVectorIndex) && !signal?.aborted) {
+          if (shouldPersistVectorIndex(existingVectorIndex, refreshedVectorIndex) && scopeCurrent()) {
             safeWriteJson(vectorIndexWritePath, refreshedVectorIndex);
           }
           if (signal?.aborted) {
@@ -836,7 +875,7 @@ export function createWorkspaceLanceDbVectorRetriever(options: WorkspaceLanceDbV
           let queryEmbedding = getReusableEmbeddingVector(embeddingReuse, queryLookup);
           if (!queryEmbedding) {
             try {
-              const runtimeVector = await options.embeddingRuntime.embedQuery(query);
+              const runtimeVector = await scopedRuntime.embedQuery(query);
               const normalizedQueryEmbedding = normalizeEmbeddingVector(
                 runtimeVector,
                 options.embeddingRuntime.vectorDimension
@@ -863,10 +902,12 @@ export function createWorkspaceLanceDbVectorRetriever(options: WorkspaceLanceDbV
             ? strictHashIdentifier(searchOptions?.originalQuery ?? query) : null;
           const ranked = rows
             .filter((row) => {
+              if (!scopeCurrent() || typeof row.path !== 'string' || typeof row.content !== 'string' ||
+                !Object.prototype.hasOwnProperty.call(indexState.files, row.path) ||
+                options.canReadPath?.(row.path) === false ||
+                !evaluateContextResourcePolicy({ workspaceRoot: options.workspacePath, requestedPath: row.path }).allowed) return false;
               if (!exactIdentifier) return true;
-              if (typeof row.path !== 'string' || typeof row.content !== 'string' ||
-                  !Object.prototype.hasOwnProperty.call(indexState.files, row.path) ||
-                  !containsExactHashIdentifier(row.content, exactIdentifier)) return false;
+              if (!containsExactHashIdentifier(row.content, exactIdentifier)) return false;
               try {
                 if (options.isScopeCurrent && !options.isScopeCurrent()) return false;
                 if (options.canReadPath && !options.canReadPath(row.path)) return false;
@@ -901,6 +942,7 @@ export function createWorkspaceLanceDbVectorRetriever(options: WorkspaceLanceDbV
               return a.path.localeCompare(b.path);
             });
 
+          if (!scopeCurrent()) return [];
           observe('ready');
           return ranked.slice(0, safeTopK);
         } finally {
@@ -911,11 +953,13 @@ export function createWorkspaceLanceDbVectorRetriever(options: WorkspaceLanceDbV
       try {
         return await runSearch();
       } catch (firstError) {
+        if (!scopeCurrent()) return [];
         if (shouldAttemptNonDestructiveRetry(firstError)) {
           resetVectorConnection(vectorDbPath);
           try {
             return await runSearch();
           } catch (retryError) {
+            if (!scopeCurrent()) return [];
             if (shouldAttemptDestructiveRecovery(firstError) || shouldAttemptDestructiveRecovery(retryError)) {
               removeVectorArtifacts(vectorDbPath);
               try {

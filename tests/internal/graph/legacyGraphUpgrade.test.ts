@@ -59,6 +59,19 @@ describe('compatible legacy graph: isolated volatile projection', () => {
     fs.rmSync(root,{recursive:true,force:true});
   });
 
+  it('also rebuilds syntax-v2 artifacts from source without trusting or rewriting their rows',async()=>{
+    const file=path.join(root,GRAPH_METADATA_FILE_NAME);
+    const v1=JSON.parse(fs.readFileSync(file,'utf8'));
+    const engine='syntax-bound-symbol-graph-v2', matrix=store().getSnapshot().language_matrix;
+    const fingerprint=hash(JSON.stringify({files:[{path:relative,hash:hashIndexStateContent(source),language:'typescript'}],
+      featureFlagsSnapshot:v1.feature_flags_snapshot,graphEngineVersion:engine,languageMatrix:matrix}));
+    fs.writeFileSync(file,JSON.stringify({...v1,graph_engine_version:engine,language_matrix:matrix,source_fingerprint:fingerprint}));
+    const initial=tracked(), s=store();
+    expect((await s.hydrate(undefined,policy)).metadata.graph_status).toBe('ready');
+    expect(s.getSnapshot().upgrade_mode).toBe('verified_in_memory');
+    expect(s.getGraph()?.call_edges.some(e=>e.target_symbol_name==='currentInvoice')).toBe(true);
+    expect(tracked()).toEqual(initial);
+  });
   it('rebuilds only proven indexed paths from source without editing disk; indexing makes the upgrade durable', async () => {
     const initial=tracked(), s=store();
     const result=await s.hydrate(undefined, policy);

@@ -164,3 +164,8 @@ These links open the repository documentation even from a packed installation. U
 ## Current status
 
 The active retrieval runtime is `local_native`. Internal AI-assisted operations that need a model use the OpenAI session provider; this is separate from the model chosen in an MCP client. Legacy-provider references remain only for historical or compatibility purposes. See the live manifest for available tools and the changelog for release-specific changes.
+
+
+### Experimental evidence-guided coding workflow
+
+The Python 3.9+ [evidence-session adapter](scripts/evidence-session/adapter/v0.3/README.md) offers bounded, offline MCP navigation and exact source receipts. The optional [independent review gate](scripts/evidence-session/review-gate/README.md) checks receipt integrity and independent semantic review before releasing claims. Framework template indexing is separately opt-in; use only an isolated authorized workspace with a fresh index. Default clients need not change. Neither tool is an autonomous reasoning model or a guarantee of correctness.

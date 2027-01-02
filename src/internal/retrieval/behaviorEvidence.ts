@@ -86,3 +86,130 @@ export function rankBehaviorBodies(sites: readonly DefinitionSite[], source: str
   }
   return found.sort((a,b)=>b.score-a.score || a.site.start-b.site.start).slice(0,2);
 }
+
+// Rank the executable part of a declaration, not necessarily its first lines.
+// Concepts here are general software vocabulary, independent of any particular
+// question, filename, repository or implementation. Never emit synonyms as code.
+const TERM_GROUPS = [
+  'cancel abort interrupt interruption', 'error fail failure exception unsuccessful',
+  'success succeed successful complete completion', 'old previous prior existing',
+  'unavailable disabled missing offline', 'fallback degrade degraded alternative',
+  'eligible eligibility include inclusion', 'stale staleness freshness outdated',
+  'replace overwrite replacement', 'persist save publish publication commit',
+  'rule policy predicate', 'check validate verify guard', 'index indexing indexed reindex rebuild',
+  'job task background', 'remove delete deletion', 'exit terminate termination',
+  'retry repeat retries', 'select choose decide decision', 'cache memo memoize memoization',
+  'limit maximum bound cap', 'size length count', 'wait pending queue enqueue',
+  'write writer writing', 'parse parsing parser', 'encode encoding serialize serialization',
+  'decode decoding deserialize deserialization', 'read load fetch', 'file files',
+];
+const canon = new Map<string,string>();
+for (const group of TERM_GROUPS) {
+  const words = definitionConcepts(group);
+  for (const word of words) if (!canon.has(word)) canon.set(word,words[0]);
+}
+const canonical = (w:string) => canon.get(w) ?? w;
+const noise = new Set(definitionConcepts('happens happening engine whether instead same another through halfway way somewhere anywhere thing things exactly involved decides determine report').map(canonical));
+export function behaviorConcepts(words: readonly string[]): string[] {
+  return [...new Set(words.map(canonical).filter(w=>!noise.has(w)))];
+}
+
+/** Ephemeral source-derived positions. No source lines, snippets, literals or
+ * vocabulary strings are retained. Hash collisions can only nominate a window:
+ * the candidate set is bounded, and every returned range is always real code. */
+export interface BodyPositionIndex {
+  lines:number; weight:number; postings:Map<number,Uint16Array>; flags:Uint8Array;
+}
+function conceptId(term:string):number {
+  let h=2166136261;
+  for(let i=0;i<term.length;i++)h=Math.imul(h^term.charCodeAt(i),16777619);
+  return h>>>0;
+}
+export function prepareBodyPositions(source:string):BodyPositionIndex|undefined {
+  if(!source || source.length>512*1024)return;
+  const lines=source.split('\n');
+  if(lines.length>20000)return;
+  const temp=new Map<number,number[]>(),flags=new Uint8Array(lines.length);
+  let count=0;
+  for(let i=0;i<lines.length;i++){
+    const line=lines[i].slice(0,1000);
+    if(!/^\s*(?:\/\/|\/\*|\*|$)/.test(line)&&/[=();{}]/.test(line))flags[i]|=1;
+    if(/\b(?:if|unless|catch|throw|except|return|raise|match)\b/.test(line))flags[i]|=2;
+    for(const term of new Set(definitionConcepts(line).map(canonical))){
+      const id=conceptId(term); let rows=temp.get(id);
+      if(!rows){rows=[];temp.set(id,rows);}
+      if(rows[rows.length-1]!==i){rows.push(i);count++;}
+      if(count>100000||temp.size>20000)return;
+    }
+  }
+  return {lines:lines.length,weight:flags.byteLength+count*2+temp.size*128,
+    flags,postings:new Map([...temp].map(([id,rows])=>[id,Uint16Array.from(rows)]))};
+}
+export interface BodyWindow {site: DefinitionSite; start: number; end: number; anchorLine:number; score:number; terms:string[]}
+export function rankBodyWindows(sites: readonly DefinitionSite[], source: string, weights: WeightedConcept[], prepared?:BodyPositionIndex): BodyWindow[] {
+  if (source.length > 512*1024 || sites.length>8000) return [];
+  const keyWeights=new Map<string,number>();
+  for(const {term,weight} of weights) {
+    const t=canonical(term); if(!noise.has(t)) keyWeights.set(t, Math.max(keyWeights.get(t)??0,Math.max(.65, Math.min(3.25,weight))));
+  }
+  if(keyWeights.size<2) return [];
+  const idx=prepared??prepareBodyPositions(source);
+  if(!idx)return [];
+  const marks=new Map<number,string[]>();
+  for(const t of keyWeights.keys())for(const line of idx.postings.get(conceptId(t))??[]){
+    let at=marks.get(line);if(!at){at=[];marks.set(line,at);}at.push(t);
+  }
+  const paths=new Set(definitionConcepts(sites[0]?.path??'').map(canonical));
+  const found:BodyWindow[]=[];
+  let lineWork=Math.min(80000,idx.lines*4+4096);
+  const asksForView = [...keyWeights.keys()].some(t=>['format','warn','print','render','display','health','status','report'].includes(t));
+  for(const site of sites) {
+    if(!['function','method','const','variable'].includes(site.kind) || site.start<1 || site.end>idx.lines || site.end<=site.start) continue;
+    const span=site.end-site.start+1;
+    if(span>lineWork)continue;
+    lineWork-=span;
+    const names=new Set(definitionConcepts(site.name).map(canonical));
+    const uiRole=!asksForView && /^(?:print|format|display|render|describe|summarize)|(?:Warning|Report|Diagnostic|Health)(?:s|Text|Summary|ForStatus)?$/.test(site.name);
+    const secondary=/(?:^|\/)(?:evals?|benchmarks?|scripts\/ci|examples?)\//.test(site.path);
+    const siteMarks=new Set<string>();
+    for(let i=site.start-1;i<site.end;i++) for(const m of marks.get(i)??[]) siteMarks.add(m);
+    const total=[...keyWeights.values()].reduce((a,b)=>a+b,0);
+    const rows:BodyWindow[]=[];
+    for(let j=site.start-1;j<site.end;j+=6){
+      const finish=Math.min(site.end,j+20), counts=new Map<string,number>();
+      let executable=false, decision=0, anchorLine=j+1, best=-1;
+      for(let i=j;i<finish;i++) {
+        if(idx.flags[i]&1)executable=true;
+        if(idx.flags[i]&2)decision++;
+        const at=marks.get(i)??[];
+        for(const m of at)counts.set(m,(counts.get(m)??0)+1);
+        const value=at.reduce((a,m)=>a+(keyWeights.get(m)??0),0)+(at.length&&(idx.flags[i]&2)?.5:0);
+        if(value>best){best=value;anchorLine=i+1;}
+      }
+      if(!executable || counts.size<Math.min(2,keyWeights.size))continue;
+      let score=0;
+      for(const [t,w] of keyWeights)score+=w*(
+        (counts.has(t)?1+.14*Math.log2(Math.min(5,counts.get(t)!)):0)
+        +(siteMarks.has(t)?.18:0)+(names.has(t)?.38:0)+(paths.has(t)?.19:0));
+      score=score/total * (uiRole?.72:1) * (secondary?.70:1) * (.90+.16*Math.min(3,decision)/3) * (counts.size/keyWeights.size*.38+.62);
+      if(score<.44)continue;
+      rows.push({site,start:j+1,end:finish,anchorLine,score,terms:[...counts.keys()]});
+    }
+    rows.sort((a,b)=>b.score-a.score || a.start-b.start);
+    const selected:BodyWindow[]=[];
+    for(const r of rows){
+      if(!selected.some(f=>f.start<=r.end && r.start<=f.end)) {found.push(r); selected.push(r);}
+      if(selected.length>=3)break;
+    }
+  }
+  return found.sort((a,b)=>b.score-a.score || a.start-b.start).slice(0,12);
+}
+
+export function nominateBodyFiles(catalog: BehaviorCatalog, concepts: string[], allowed:(p:string)=>boolean) {
+  const words=behaviorConcepts(concepts);
+  const eligible=[...catalog].filter(([p,v])=>!v.test&&allowed(p));
+  const rows=eligible.map(([path,f])=>({path, terms:new Set([...f.terms].map(canonical)), pathTerms:new Set([...f.pathTerms].map(canonical))}));
+  const terms=words.map(term=>({term,weight:Math.log1p(rows.length/(1+rows.filter(r=>r.terms.has(term)).length))}));
+  const scores=rows.map(f=>({path:f.path,score:terms.reduce((a,t)=>a+(f.terms.has(t.term)?t.weight*(f.pathTerms.has(t.term)?1.38:1):0),0)/(1+.18*Math.log1p(f.terms.size/32))}));
+  return {terms,paths:scores.filter(s=>s.score>0).sort((a,b)=>b.score-a.score||a.path.localeCompare(b.path)).slice(0,40).map(s=>s.path)};
+}

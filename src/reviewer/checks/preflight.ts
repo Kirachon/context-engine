@@ -25,9 +25,8 @@ const CONFIG_PATTERNS: RegExp[] = [
 
 const TEST_PATTERNS: RegExp[] = [
   /^tests\//i,
-  /\/__tests__\//i,
-  /\.test\.[jt]s$/i,
-  /\.spec\.[jt]s$/i,
+  /(^|\/)__tests__\//i,
+  /\.(?:test|spec)\.(?:js|jsx|ts|tsx|mjs|cjs|mts|cts)$/i,
 ];
 
 const HOTZONE_PATTERNS: Array<{ id: string; pattern: RegExp }> = [

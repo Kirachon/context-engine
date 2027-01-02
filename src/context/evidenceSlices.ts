@@ -15,13 +15,36 @@ interface Line { lo: number; hi: number; hits: Set<string>; weight: number; anch
 interface Range { first: number; last: number; lo: number; hi: number; }
 export interface EvidenceSlice { text: string; lines: string; }
 
+// A final LF terminates the last line rather than adding an empty source line,
+// just as in the clipping loop below.
+function logicalLineCount(text: string): number {
+  let count = text.endsWith('\n') ? 0 : 1;
+  for (let lf = text.indexOf('\n'); lf >= 0; lf = text.indexOf('\n', lf + 1)) count++;
+  return count;
+}
+
+// Never infer absolute source positions from ambiguous, synthetic or inconsistent coordinates.
+function validatedSourceStart(sourceLines: string | undefined, lineCount: number, terminalLF: boolean): number | undefined {
+  if (typeof sourceLines !== 'string') return undefined;
+  const origin = /^(\d+)(?:-(\d+))?$/.exec(sourceLines);
+  if (!origin) return undefined;
+  const start = Number(origin[1]), end = Number(origin[2] ?? origin[1]);
+  if (!Number.isSafeInteger(start) || start < 1 || !Number.isSafeInteger(end) || end < start) return undefined;
+  const span = end - start + 1;
+  // Retain both previously accepted inclusive and terminal-newline conventions.
+  return span === lineCount || (terminalLF && span === lineCount + 1) ? start : undefined;
+}
+
 /** Actual costs are per emitted contiguous slice. The response envelope is not charged as source text. */
 export function selectEvidenceSlices(
   text: string, sourceLines: string | undefined, maxTokens: number, terms: ReadonlySet<string>,
   preferred?: { start: number; length: number }
 ): EvidenceSlice[] {
   if (!text || maxTokens < 1) return [];
-  if (estimateEvidenceTokens(text) <= maxTokens) return [{ text, lines: sourceLines || 'unknown' }];
+  if (estimateEvidenceTokens(text) <= maxTokens) {
+    const start = validatedSourceStart(sourceLines, logicalLineCount(text), text.endsWith('\n'));
+    return [{ text, lines: start !== undefined ? sourceLines! : 'unknown' }];
+  }
   const lines: Line[] = [];
   // Retain offsets in the original UTF-16 text, including CRLFs between adjacent lines.
   for (let lo = 0; lo < text.length;) {
@@ -138,13 +161,9 @@ export function selectEvidenceSlices(
     }
   }
 
-  const origin = /^(\d+)(?:-(\d+))?$/.exec(sourceLines ?? '');
-  const start = Number(origin?.[1]), end = Number(origin?.[2] ?? origin?.[1]);
-  // Never infer absolute source positions from ambiguous, synthetic or inconsistent coordinates.
-  const known = Number.isSafeInteger(start) && start >= 1 && Number.isSafeInteger(end) &&
-    (end - start + 1 === lines.length || (text.endsWith('\n') && end - start === lines.length));
+  const start = validatedSourceStart(sourceLines, lines.length, text.endsWith('\n'));
   return ranges.sort((a, b) => a.first - b.first).map(r => ({
     text: text.slice(r.lo, r.hi),
-    lines: known ? String(start + r.first) + '-' + String(start + r.last) : 'unknown',
+    lines: start !== undefined ? String(start + r.first) + '-' + String(start + r.last) : 'unknown',
   }));
 }

@@ -32,7 +32,7 @@ export const GRAPH_PAYLOAD_FILE_NAME = 'graph.json';
 // treated as schema drift (graph_rebuild_required) rather than silently
 // read as if the field were merely absent.
 export const GRAPH_ARTIFACT_SCHEMA_VERSION = 2;
-export const GRAPH_ENGINE_VERSION = 'syntax-bound-symbol-graph-v2';
+export const GRAPH_ENGINE_VERSION = 'typed-member-symbol-graph-v3';
 export const GRAPH_ARTIFACT_LAYOUT_VERSION = 1;
 
 export type SupportedGraphLanguage =
@@ -93,6 +93,8 @@ export interface GraphSymbolRecord {
   start_column?: number;
   exported?: boolean;
   callable?: boolean;
+  exported_concrete_class?: boolean;
+  instance_class_id?: string;
 }
 
 export interface GraphDefinitionRecord {
@@ -147,6 +149,7 @@ export interface GraphCallEdgeRecord {
   owner_identity?: string;
   target_imported_name?: string;
   syntax?: boolean;
+  typed_member?: boolean;
 }
 
 export interface GraphPayloadFile {
@@ -790,10 +793,59 @@ function buildReferencesAndCalls(
   return { references, call_edges: callEdges };
 }
 
+type ImportedMemberHint = {
+  edge: GraphCallEdgeRecord;
+  source: string;
+  imported: string;
+};
+
+/** A two-pass link over verified, already-indexed records only. No package
+ * resolution, path probing or external TypeScript compiler host. Hints are
+ * retained privately for incremental relinking, not served as edges. */
+function linkImportedMembers(
+  symbols: readonly GraphSymbolRecord[], files: readonly GraphFileRecord[],
+  hints: readonly ImportedMemberHint[], edges: GraphCallEdgeRecord[]
+): void {
+  const key = (a: string, b: string) => JSON.stringify([a,b]);
+  const stem = (f: string) => f.replace(/\.[cm]?[jt]sx?$/i,'');
+  const compatible = (specifier:string, target:string): boolean => {
+    const ext = path.posix.extname(specifier);
+    if (!ext) return true;
+    if (ext === '.js') return /\.(js|jsx|ts|tsx)$/.test(target);
+    if (ext === '.jsx') return /\.(jsx|tsx)$/.test(target);
+    if (ext === '.mjs') return /\.(mjs|mts)$/.test(target);
+    if (ext === '.cjs') return /\.(cjs|cts)$/.test(target);
+    return specifier === target || target.endsWith(ext) && supportsTypeScriptGraph(specifier);
+  };
+  const modulePaths = new Map<string,string|null>();
+  for (const f of files) {
+    if (!supportsTypeScriptGraph(f.path)) continue;
+    const k = stem(f.path);
+    modulePaths.set(k, modulePaths.has(k) || f.call_analysis !== 'syntax' ? null : f.path);
+  }
+  const classes = new Map<string,string|null>(), methods = new Map<string,string|null>();
+  for (const sym of symbols) {
+    if (sym.exported_concrete_class) {
+      const k=key(sym.path,sym.name);
+      classes.set(k,classes.has(k)?null:sym.id);
+    }
+    if (sym.instance_class_id) {
+      const k=key(sym.instance_class_id,sym.name);
+      methods.set(k,methods.has(k)?null:sym.id);
+    }
+  }
+  for (const hint of hints) {
+    const file = modulePaths.get(stem(path.posix.join(path.posix.dirname(hint.edge.path),hint.source)));
+    const cls = file && compatible(hint.source,file) && classes.get(key(file,hint.imported));
+    const id = cls && methods.get(key(cls,hint.edge.target_symbol_name));
+    if (id) edges.push({...hint.edge,target_symbol_id:id});
+  }
+}
+
 function buildSyntaxRecords(
   relativePath: string, language: SupportedGraphLanguage, syntax: SyntaxAnalysis,
   chunkSymbols: GraphSymbolRecord[]
-): { symbols: GraphSymbolRecord[]; imports: GraphImportRecord[]; references: GraphReferenceRecord[]; call_edges: GraphCallEdgeRecord[] } {
+): { symbols: GraphSymbolRecord[]; imports: GraphImportRecord[]; references: GraphReferenceRecord[]; call_edges: GraphCallEdgeRecord[]; memberHints: ImportedMemberHint[] } {
   const represented = new Map(chunkSymbols.map(row => [row.name + ':' + row.start_line, row]));
   const byKey = new Map<number, GraphSymbolRecord>();
   for (const declaration of syntax.symbols) {
@@ -811,6 +863,9 @@ function buildSyntaxRecords(
     // parsers agree; other syntax records never claim tree-sitter provenance.
     if (old?.parser_source === TREE_SITTER_CHUNK_PARSER_ID &&
         old.end_line === row.end_line && old.kind === row.kind) row.parser_source = old.parser_source;
+    if (declaration.exportedConcreteClass) row.exported_concrete_class = true;
+    const cls = declaration.instanceClassKey === undefined ? undefined : byKey.get(declaration.instanceClassKey);
+    if (cls) row.instance_class_id = cls.id;
     row.id = buildGraphSymbolId(row); byKey.set(declaration.key, row);
   }
   const symbols = [...byKey.values()].sort((a,b) => a.start_line-b.start_line || (a.start_column ?? 0)-(b.start_column ?? 0));
@@ -826,7 +881,7 @@ function buildSyntaxRecords(
       symbol_id: target?.id ?? null, source_symbol_id: row.ownerKey === undefined ? null : byKey.get(row.ownerKey)?.id ?? null,
       confidence: target ? 1 : 0.7 }];
   });
-  const call_edges = syntax.complete ? syntax.calls.flatMap(row => {
+  const call_edges: GraphCallEdgeRecord[] = syntax.complete ? syntax.calls.flatMap(row => {
     const target = row.localKey === undefined ? undefined : byKey.get(row.localKey);
     if (!target && !row.imported) return [];
     return [{ id: buildGraphEdgeId('call', {relativePath, line:row.line, column:row.column, name:row.name}),
@@ -836,7 +891,19 @@ function buildSyntaxRecords(
       source_symbol_id: row.ownerKey === undefined ? null : byKey.get(row.ownerKey)?.id ?? null,
       confidence: target ? 1 : 0.7 }];
   }) : [];
-  return { symbols, imports, references, call_edges };
+  const memberHints: ImportedMemberHint[] = [];
+  for (const call of syntax.complete ? syntax.memberCalls : []) {
+    const local = call.localMethodKey === undefined ? undefined : byKey.get(call.localMethodKey);
+    const edge: GraphCallEdgeRecord = {
+      id: buildGraphEdgeId('call',{relativePath,line:call.line,column:call.column,name:call.name}),
+      path:relativePath, language, line:call.line, column:call.column, syntax:true, typed_member:true,
+      owner_identity:call.ownerIdentity, target_symbol_id:local?.id ?? null, target_symbol_name:call.name,
+      source_symbol_id:call.ownerKey===undefined?null:byKey.get(call.ownerKey)?.id??null, confidence:1
+    };
+    if (local?.instance_class_id) call_edges.push(edge);
+    else if (call.receiverImport) memberHints.push({edge,...call.receiverImport});
+  }
+  return { symbols, imports, references, call_edges, memberHints };
 }
 
 function buildDefinitions(symbols: GraphSymbolRecord[]): GraphDefinitionRecord[] {
@@ -1042,7 +1109,7 @@ export function createWorkspacePersistentGraphStore(
   // Only a successful, local parse produces these offsets. Never infer them
   // from a disk payload, an index-sidecar hash, an mtime or a watcher event.
   // Retain no source text or duplicate graph rows.
-  let parsedFiles = new Map<string, { rawHash: string; symbolOffset: number }>();
+  let parsedFiles = new Map<string, { rawHash: string; symbolOffset: number; hints?: ImportedMemberHint[] }>();
   let publishedDigest: string | null = null;
   let volatileLease: { artifacts: () => boolean; assertScope: () => void } | undefined;
   let volatileRevoked = false;
@@ -1175,12 +1242,15 @@ export function createWorkspacePersistentGraphStore(
     // rematerialize its exact indexed projection from current verified
     // bytes, in memory only. Unknown schema/layout or unprovable ancestry
     // remains rebuild_required until an explicit reindex.
+    const priorEngine = metadataFromDisk.graph_engine_version;
+    const legacyV1 = priorEngine === PREVIOUS_GRAPH_ENGINE;
+    const priorLanguages = legacyV1 ? PREVIOUS_LANGUAGE_MATRIX : SUPPORTED_GRAPH_LANGUAGES;
     if (metadataFromDisk.version === GRAPH_ARTIFACT_SCHEMA_VERSION &&
-        metadataFromDisk.graph_engine_version === PREVIOUS_GRAPH_ENGINE &&
+        (legacyV1 || priorEngine === 'syntax-bound-symbol-graph-v2') &&
         metadataFromDisk.schema_version === GRAPH_ARTIFACT_SCHEMA_VERSION &&
         metadataFromDisk.artifact_layout_version === GRAPH_ARTIFACT_LAYOUT_VERSION &&
         metadataFromDisk.graph_status === 'ready' && metadataFromDisk.degraded_reason === null &&
-        JSON.stringify(metadataFromDisk.language_matrix) === JSON.stringify(PREVIOUS_LANGUAGE_MATRIX) &&
+        JSON.stringify(metadataFromDisk.language_matrix) === JSON.stringify(priorLanguages) &&
         metadataFromDisk.manifest_generation_fingerprint && featureFlagsSnapshot.index_state_store &&
         !featureFlagsSnapshot.rollout_kill_switch) {
       try {
@@ -1191,9 +1261,9 @@ export function createWorkspacePersistentGraphStore(
         assertCurrentUpgradeScope(indexGeneration);
         const files = [...previous.hashes].map(([p,h]) => ({ path:p, hash:h, language:toSupportedGraphLanguage(p) }))
           .sort((l,r) => l.path.localeCompare(r.path));
-        const legacyFiles = files.map(f => ({...f, language: f.language === 'javascript' || f.language === 'jsx' ? null : f.language}));
+        const legacyFiles = legacyV1 ? files.map(f => ({...f, language: f.language === 'javascript' || f.language === 'jsx' ? null : f.language})) : files;
         if (metadataFromDisk.source_fingerprint === buildMetadataSourceFingerprint(legacyFiles,
-          metadataFromDisk.feature_flags_snapshot, PREVIOUS_GRAPH_ENGINE, PREVIOUS_LANGUAGE_MATRIX)) {
+          metadataFromDisk.feature_flags_snapshot, priorEngine, priorLanguages)) {
           return await buildFromCollected({ files, rawHashes: previous.rawHashes, manifestUnavailable:false,
             manifestGenerationFingerprint: previous.boundManifest }, { forceRebuild: true }, {
               source: previous.text, indexGeneration,
@@ -1390,12 +1460,12 @@ export function createWorkspacePersistentGraphStore(
       files.push(graphFile);
       nextParsedFiles.set(sourceFile.path, { rawHash, symbolOffset: symbols.length });
 
-      // Graph v1 resolves symbols and imports within one file. Definitions
-      // parallel symbols in source order; the other arrays are sorted by ID.
-      // If cross-file resolution is introduced this reuse boundary must change.
+      // Reuse lexical records only. Cross-file method edges are rebound below
+      // using the full new set of accessible modules and declarations.
       const prior = parsedFiles.get(sourceFile.path);
       if (previous && prior?.rawHash === rawHash) {
         reused.add(sourceFile.path);
+        if (prior.hints) nextParsedFiles.get(sourceFile.path)!.hints = prior.hints;
         graphFile.call_analysis = previousFilesByPath.get(sourceFile.path)?.call_analysis;
         for (let i = prior.symbolOffset; previous.symbols[i]?.path === sourceFile.path; i++) {
           symbols.push(previous.symbols[i]);
@@ -1438,6 +1508,7 @@ export function createWorkspacePersistentGraphStore(
 
       const chunkSymbols = buildSymbolsFromChunks(sourceFile.path, sourceFile.language, chunks);
       const syntaxRecords = syntax ? buildSyntaxRecords(sourceFile.path, sourceFile.language, syntax, chunkSymbols) : undefined;
+      if (syntaxRecords?.memberHints.length) nextParsedFiles.get(sourceFile.path)!.hints = syntaxRecords.memberHints;
       graphFile.call_analysis = syntax ? syntax.complete ? 'syntax' : 'partial' : 'heuristic';
       const fileSymbols = syntaxRecords?.symbols ?? chunkSymbols;
       const fileImports = syntaxRecords?.imports ?? getImportRecords(sourceFile.path, sourceFile.language, content);
@@ -1454,13 +1525,18 @@ export function createWorkspacePersistentGraphStore(
           containments.length + callEdges.length > 300_000) throw new Error('Graph upgrade row budget exceeded.');
     }
 
+    const crossMemberHints = Array.from(nextParsedFiles.values()).flatMap(row=>row.hints ?? []);
+    const crossMemberIds = new Set(crossMemberHints.map(hint=>hint.edge.id));
     if (previous && reused.size) {
       for (const row of previous.references) if (reused.has(row.path)) references.push(row);
       for (const row of previous.imports) if (reused.has(row.path)) imports.push(row);
       for (const row of previous.containments) if (reused.has(row.path)) containments.push(row);
-      for (const row of previous.call_edges) if (reused.has(row.path)) callEdges.push(row);
+      for (const row of previous.call_edges) if (reused.has(row.path) && !crossMemberIds.has(row.id)) callEdges.push(row);
     }
 
+    linkImportedMembers(symbols,files,crossMemberHints,callEdges);
+    if (upgrade && files.length + symbols.length + definitions.length + references.length + imports.length +
+        containments.length + callEdges.length > 300_000) throw new Error('Graph upgrade row budget exceeded.');
     const graphStatus: GraphStatus = files.length ? 'ready' : unsupportedFiles ? 'degraded' : 'empty';
     const degradedReason: GraphDegradedReason | null =
       graphStatus === 'degraded' ? 'graph_unsupported_language' : null;

@@ -62,6 +62,18 @@ async function createTransformersModule(extractor: ReturnType<typeof createVecto
   } as never;
 }
 
+// These tests inject synthetic Transformers loaders to exercise legacy online-compatible
+// selection/degradation. The separate strict-local suite tests the offline gate.
+let savedOfflineMode: string | undefined;
+beforeEach(() => {
+  savedOfflineMode = process.env.CONTEXT_ENGINE_OFFLINE_ONLY;
+  process.env.CONTEXT_ENGINE_OFFLINE_ONLY = '0';
+});
+afterEach(() => {
+  if (savedOfflineMode === undefined) delete process.env.CONTEXT_ENGINE_OFFLINE_ONLY;
+  else process.env.CONTEXT_ENGINE_OFFLINE_ONLY = savedOfflineMode;
+});
+
 describe('reranker', () => {
   const originalCrossEncoderRerank = FEATURE_FLAGS.retrieval_cross_encoder_rerank_v1;
   const originalEnvironment = { ...process.env };

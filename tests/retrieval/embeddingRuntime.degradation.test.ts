@@ -17,6 +17,18 @@ function getFailureMetricCount(metricsText: string): number {
   return Number(match?.[1] ?? 0);
 }
 
+// These tests inject synthetic Transformers loaders to exercise legacy online-compatible
+// selection/degradation. The separate strict-local suite tests the offline gate.
+let savedOfflineMode: string | undefined;
+beforeEach(() => {
+  savedOfflineMode = process.env.CONTEXT_ENGINE_OFFLINE_ONLY;
+  process.env.CONTEXT_ENGINE_OFFLINE_ONLY = '0';
+});
+afterEach(() => {
+  if (savedOfflineMode === undefined) delete process.env.CONTEXT_ENGINE_OFFLINE_ONLY;
+  else process.env.CONTEXT_ENGINE_OFFLINE_ONLY = savedOfflineMode;
+});
+
 describe('embedding runtime degradation', () => {
   const originalMetrics = FEATURE_FLAGS.metrics;
   const originalLanceDb = FEATURE_FLAGS.retrieval_lancedb_v1;

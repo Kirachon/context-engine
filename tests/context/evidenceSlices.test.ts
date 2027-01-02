@@ -97,3 +97,53 @@ describe('exact source evidence under budget pressure', () => {
     }
   });
 });
+
+describe('source coordinates independent of available token budget', () => {
+  const source = 'a'.repeat(48) + '\nneedle\n' + 'z'.repeat(48);
+  const ample = estimateEvidenceTokens(source);
+  const tight = 2;
+
+  it.each([
+    undefined, '', 'unknown', 'unverified', '0-2', '-1-1', '3-1',
+    '3-3', '3', '3-4', '3-6', '1.5-3.5', '2e1-22', '15-17\n',
+    '9007199254740990-9007199254740992',
+    '9007199254740993-9007199254740995',
+    ['15-17'], { toString: () => '15-17' },
+  ])('does not attest untrustworthy coordinates (%p)', metadata => {
+    // At a runtime boundary malformed metadata can violate the static type.
+    const range = metadata as string | undefined;
+    expect(pick(source, range, ample, 'needle')).toEqual([{ text: source, lines: 'unknown' }]);
+    expect(pick(source, range, tight, 'needle')).toEqual([{ text: 'needle', lines: 'unknown' }]);
+  });
+
+  it.each(['\n', '\r\n'])('preserves both terminal newline conventions and exact bytes (%p)', separator => {
+    const text = ['a'.repeat(48), '', 'needle', 'z'.repeat(48), ''].join(separator);
+    const budget = estimateEvidenceTokens(text);
+    for (const valid of ['10-13', '10-14']) {
+      expect(pick(text, valid, budget, 'needle')).toEqual([{ text, lines: valid }]);
+      expect(pick(text, valid, tight, 'needle')).toEqual([{ text: separator + 'needle', lines: '11-12' }]);
+    }
+    for (const invalid of ['10-12', '10-15']) {
+      expect(pick(text, invalid, budget, 'needle')).toEqual([{ text, lines: 'unknown' }]);
+      expect(pick(text, invalid, tight, 'needle')).toEqual([{ text: separator + 'needle', lines: 'unknown' }]);
+    }
+  });
+
+  it('preserves valid single-line labels, including the highest safe integer', () => {
+    const text = '😀'.repeat(4) + 'needle' + '界'.repeat(32);
+    for (const label of ['7', '7-7', '9007199254740991']) {
+      expect(pick(text, label, estimateEvidenceTokens(text), 'needle')).toEqual([{ text, lines: label }]);
+      const [slice] = pick(text, label, tight, 'needle');
+      const location = label.includes('-') ? label : `${label}-${label}`;
+      expect(slice.lines).toBe(location);
+      expect(slice.text).toContain('needle');
+      expect(text).toContain(slice.text);
+      expect(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/.test(slice.text)).toBe(false);
+    }
+    for (const metadata of [7, null, false]) {
+      const range = metadata as unknown as string;
+      expect(pick(text, range, estimateEvidenceTokens(text), 'needle')).toEqual([{ text, lines: 'unknown' }]);
+      expect(pick(text, range, tight, 'needle')[0].lines).toBe('unknown');
+    }
+  });
+});

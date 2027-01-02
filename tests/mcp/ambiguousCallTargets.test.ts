@@ -80,6 +80,22 @@ it.each([false,true])('disambiguates bound call sites without widening scope; co
       expect(selection.callers.map(row=>row.callerSymbol)).toEqual([owner]);
     }
     await expect(call({declaration_column:7})).rejects.toThrow(/declaration_line/);
+    expect(await c.canProveAbsentSymbol('NewFutureFunction4102')).toBe(!disabled);
+    if (!disabled) {
+      // Only membership can be reused. File bytes, including same-size changes
+      // and restored mtimes, are checked on every negative query.
+      const known=path.join(root,'src','same.ts'), old=fs.readFileSync(known,'utf8'), st=fs.statSync(known);
+      const fake='NewFutureFunction4102';
+      fs.writeFileSync(known,'//'+fake+old.slice(2+fake.length));fs.utimesSync(known,st.atime,st.mtime);
+      expect(await c.canProveAbsentSymbol(fake)).toBe(false);
+      fs.writeFileSync(known,old);fs.utimesSync(known,st.atime,st.mtime);
+      expect(await c.canProveAbsentSymbol(fake,{bypassCache:true})).toBe(true);
+    }
+    fs.writeFileSync(path.join(root,'src','unindexed.ts'),'export function NewFutureFunction4102(){}');
+    expect(await c.canProveAbsentSymbol('NewFutureFunction4102')).toBe(false);
+    fs.writeFileSync(path.join(root,'src','unindexed.ts'),String.raw`export function NewFuture\u0046unction4102(){}`);
+    expect(await c.canProveAbsentSymbol('NewFutureFunction4102')).toBe(false);
+    fs.unlinkSync(path.join(root,'src','unindexed.ts'));
     await expect(handleImpactAnalysis({symbol:'FictionalUnseenSymbol847'},c)).rejects.toThrow(/No verified symbol.*risk not assessed/);
     await expect(handleTraceSymbol({symbol:'FictionalUnseenSymbol847'},c)).rejects.toThrow(/No verified symbol/);
     await expect(call({declaration_file:'../outside.ts'})).rejects.toThrow(/workspace-relative/);
