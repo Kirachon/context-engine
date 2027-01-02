@@ -45,6 +45,20 @@ describe('previous local bookmark checkpoint compatibility', () => {
   });
   afterEach(()=>fs.rmSync(workspace,{recursive:true,force:true}));
 
+  it('prefers a verified embedded checkpoint over unrelated opaque standalone files', async () => {
+    const other=path.join(workspace,'.context-engine','plan-checkpoints');
+    fs.mkdirSync(other,{recursive:true});fs.writeFileSync(path.join(other,'opaque.bin'),'PRIVATE_STANDALONE');
+    const before=read();
+    for(let i=0;i<2;i++){
+      initializePlanManagementServices(workspace);
+      const result=await parse(handleViewProgress({plan_id:id}));
+      expect(result.progress.percentage).toBe(50);
+      expect(result.run_id).toBe(record().checkpoint.revision);
+      expect(JSON.stringify(result)).not.toContain('PRIVATE_STANDALONE');
+    }
+    expect(read()).toBe(before);
+  });
+
   it('reads progress and private receipt only for a selected plan; migrates atomically on the next valid step',async()=>{
     const before=read();const old=record();
     expect(await listing()).not.toMatch(/checkpoint|unknown_private|FICTIONAL_PRIVATE_RECEIPT/);

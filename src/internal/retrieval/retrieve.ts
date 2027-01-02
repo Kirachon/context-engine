@@ -985,24 +985,22 @@ function resolveDenseProvider(
     : getConfiguredEmbeddingRuntime({
         fallbackRuntime: createHashEmbeddingRuntime(),
       });
+  const scope = {
+    isScopeCurrent: serviceClient.captureLookupAccessScope?.(),
+    canReadPath: typeof serviceClient.filterSearchResultsByScope === 'function'
+      ? (relativePath: string) => serviceClient.filterSearchResultsByScope(
+          [{ path: relativePath, content: '' }], { includePaths: settings.includePaths, excludePaths: settings.excludePaths }
+        ).length === 1
+      : undefined,
+  };
   if (featureEnabled('retrieval_lancedb_v1')) {
     return createWorkspaceLanceDbVectorRetriever({
-      workspacePath,
-      embeddingRuntime,
+      workspacePath, embeddingRuntime, ...scope,
       observationScope: serviceClient.getVectorSearchScopeKey?.(),
-      isScopeCurrent: serviceClient.captureLookupAccessScope?.(),
-      canReadPath: typeof serviceClient.filterSearchResultsByScope === 'function'
-        ? (relativePath) => serviceClient.filterSearchResultsByScope(
-            [{ path: relativePath, content: '' }], { includePaths: settings.includePaths, excludePaths: settings.excludePaths }
-          ).length === 1
-        : undefined,
     });
   }
 
-  return createWorkspaceDenseRetriever({
-    workspacePath,
-    embeddingRuntime,
-  });
+  return createWorkspaceDenseRetriever({ workspacePath, embeddingRuntime, ...scope });
 }
 
 export async function retrieve(

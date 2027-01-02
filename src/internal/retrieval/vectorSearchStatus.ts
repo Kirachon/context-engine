@@ -1,6 +1,7 @@
 import path from 'node:path';
 import {
   describeEmbeddingRuntimeSelection,
+  describeEmbeddingRuntimeConfigurationIdentity,
   describeEmbeddingRuntimeStatus,
   type EmbeddingRuntimeSelection,
   type EmbeddingRuntimeStatus,
@@ -33,7 +34,7 @@ function configurationKey(): string {
   const selection = describeEmbeddingRuntimeSelection(true);
   return JSON.stringify([
     selection.id, selection.modelId, selection.vectorDimension,
-    process.env.CE_RETRIEVAL_TRANSFORMER_LOCAL_MODEL_PATH ?? '',
+    describeEmbeddingRuntimeConfigurationIdentity(),
   ]);
 }
 function matchingObservation(workspace: string, generation: string | null, scope: string): Observation | undefined {

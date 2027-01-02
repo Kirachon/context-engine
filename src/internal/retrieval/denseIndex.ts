@@ -1,3 +1,4 @@
+import { evaluateContextResourcePolicy } from '../../security/contextPolicy.js';
 import * as fs from 'fs';
 import * as path from 'path';
 import type { SearchResult } from '../../mcp/serviceClient.js';
@@ -61,6 +62,8 @@ export interface WorkspaceDenseRetrieverOptions {
   embeddingRuntime: EmbeddingRuntime;
   denseIndexPath?: string;
   indexStatePath?: string;
+  isScopeCurrent?: () => boolean;
+  canReadPath?: (relativePath: string) => boolean;
 }
 
 function clampTopK(topK: number): number {
@@ -204,8 +207,10 @@ function sanitizePath(relativePath: string): string | null {
 function readDocumentContent(workspacePath: string, relativePath: string): string | null {
   const sanitized = sanitizePath(relativePath);
   if (!sanitized) return null;
-  const absolute = path.join(workspacePath, sanitized);
   try {
+    const policy = evaluateContextResourcePolicy({ workspaceRoot: workspacePath, requestedPath: sanitized });
+    if (!policy.allowed || !policy.resolvedPath) return null;
+    const absolute = policy.resolvedPath;
     const stat = fs.statSync(absolute);
     if (!stat.isFile()) return null;
     if (stat.size > 1_000_000) return null;
@@ -222,7 +227,8 @@ async function refreshDenseIndex(
   denseIndex: DenseIndexFile,
   indexState: IndexStateFile,
   embeddingRuntime: EmbeddingRuntime,
-  embeddingReuse: InternalEmbeddingReuse
+  embeddingReuse: InternalEmbeddingReuse,
+  scopeCurrent: () => boolean = () => true
 ): Promise<DenseIndexFile> {
   const refreshMaxDocs = envInt(
     'CE_DENSE_REFRESH_MAX_DOCS',
@@ -245,6 +251,7 @@ async function refreshDenseIndex(
   let refreshedDocs = 0;
 
   for (const [relativePath, stateEntry] of Object.entries(indexState.files)) {
+    if (!scopeCurrent()) throw new Error('Dense retrieval scope changed.');
     const safePath = sanitizePath(relativePath);
     if (!safePath || !stateEntry || typeof stateEntry.hash !== 'string') {
       continue;
@@ -304,7 +311,9 @@ async function refreshDenseIndex(
     for (let i = 0; i < toEmbedEntries.length; i += embedBatchSize) {
       const batchEntries = toEmbedEntries.slice(i, i + embedBatchSize);
       const batchStart = Date.now();
+      if (!scopeCurrent()) throw new Error('Dense retrieval scope changed before embedding.');
       const embeddings = await embeddingRuntime.embedDocuments(batchEntries.map((entry) => entry.content));
+      if (!scopeCurrent()) throw new Error('Dense retrieval scope changed during embedding.');
       observeDurationMs(
         'context_engine_dense_embed_batch_duration_seconds',
         { provider: embeddingRuntime.id },
@@ -380,9 +389,14 @@ export function createWorkspaceDenseRetriever(options: WorkspaceDenseRetrieverOp
   });
 
   return {
-    id: `dense:${options.embeddingRuntime.id}`,
+    get id() { return `dense:${options.embeddingRuntime.id}`; },
     async search(query: string, topK: number, searchOptions?: { signal?: AbortSignal }): Promise<SearchResult[]> {
       const signal = searchOptions?.signal;
+      const scopeCurrent = () => !signal?.aborted && (options.isScopeCurrent?.() ?? true);
+      if (!scopeCurrent()) return [];
+      try { await options.embeddingRuntime.prepareForSearch?.(); }
+      catch { return []; }
+      if (!scopeCurrent() || options.embeddingRuntime.canUsePersistentDenseIndex?.() === false) return [];
       const embeddingReuse = getInternalEmbeddingReuse();
       const safeTopK = clampTopK(topK);
       try {
@@ -394,23 +408,27 @@ export function createWorkspaceDenseRetriever(options: WorkspaceDenseRetrieverOp
         const indexState: IndexStateFile = {
           files: await filterIndexStateFilesToCanonicalManifest(options.workspacePath, rawIndexState.files),
         };
+        // A shared persistent index is not scoped per request. Decline this
+        // lane instead of reading denied documents or overwriting a full index.
+        if (!scopeCurrent() || Object.keys(indexState.files).some(p => options.canReadPath?.(p) === false)) return [];
         const existingDense = readDenseIndex(denseIndexReadPath, options.embeddingRuntime);
         const refreshedDense = await refreshDenseIndex(
           options.workspacePath,
           existingDense,
           indexState,
           options.embeddingRuntime,
-          embeddingReuse
+          embeddingReuse,
+          scopeCurrent
         );
         // R1b: never publish a refreshed on-disk index snapshot for a
         // search whose caller has already given up -- the in-memory
         // `refreshedDense` is still used below so this request's own
         // ranking stays correct, it just isn't persisted as an artifact.
-        if (!signal?.aborted) {
+        if (scopeCurrent()) {
           safeWriteJson(denseIndexWritePath, refreshedDense);
         }
-        if (signal?.aborted) {
-          throw new Error('Dense retrieval aborted before query embedding.');
+        if (!scopeCurrent()) {
+          throw new Error('Dense retrieval aborted or scope changed before query embedding.');
         }
 
         const queryLookup = createEmbeddingReuseLookup(
@@ -427,6 +445,7 @@ export function createWorkspaceDenseRetriever(options: WorkspaceDenseRetrieverOp
           if (!runtimeVector) {
             throw new Error(`Invalid query embedding returned by "${options.embeddingRuntime.id}".`);
           }
+          if (!scopeCurrent()) return [];
           queryEmbedding = runtimeVector;
           setReusableEmbeddingVector(embeddingReuse, queryLookup, queryEmbedding);
         }
@@ -450,7 +469,8 @@ export function createWorkspaceDenseRetriever(options: WorkspaceDenseRetrieverOp
           })
           .slice(0, safeTopK);
 
-        return ranked;
+        return scopeCurrent() ? ranked.filter(row => options.canReadPath?.(row.path) !== false &&
+          evaluateContextResourcePolicy({ workspaceRoot: options.workspacePath, requestedPath: row.path }).allowed) : [];
       } finally {
         await embeddingReuse.flush?.();
       }

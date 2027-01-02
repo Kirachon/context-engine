@@ -3196,6 +3196,136 @@ describe('ContextServiceClient', () => {
   });
 
   describe('Context For Prompt retrieval fast path', () => {
+    const cheapOpts = {
+      maxFiles: 5, tokenBudget: 500, includeMemories: false, includeRelated: false,
+      preferLocalSearch: true, bypassCache: true,
+    };
+
+    it('keeps a verified body evidence line at a tight budget rather than only a verbose lexical match', async () => {
+      const header = 'const label = "origin violet widget";';
+      const effect = 'if (shouldYield()) { releaseExclusiveQueue(); }', token = 'releaseExclusiveQueue';
+      const text = [header, ...Array.from({length: 40}, (_, i) => 'const number' + i + ' = doNothing();'), effect].join('\r\n');
+      const anchor = { start: text.indexOf(token), length: token.length };
+      const rows = Array.from({length:10}, (_, i) => ({
+        path: 'body' + i + '.ts', content: text, lines: '301-342', relevanceScore: 0.95,
+        ...(i === 0 ? {} : { bodyPassage: true }), // no verified lane tag on #0
+        bodyAnchor: i === 1 ? { start: text.length, length: 40 } :
+          i === 2 ? { start: header.length - 1, length: 3 } : anchor, // malformed or disconnected
+      }));
+      const search = jest.spyOn(client as any, 'localKeywordSearch').mockResolvedValue(rows);
+      const options = { ...cheapOpts, maxFiles: 10 };
+      const bundle = await client.getContextForPrompt('origin violet widget', options);
+      expect(bundle.files.map(f => f.path).sort()).toEqual(rows.map(r => r.path).sort());
+      // Ranking may promote body passages; test the identity of each input,
+      // not the position at which its file appears in the returned bundle.
+      for (const row of rows) {
+        const file = bundle.files.find(f => f.path === row.path)!;
+        const found = file.snippets.find(s => s.text.includes(effect));
+        const invalid = ['body0.ts', 'body1.ts', 'body2.ts'].includes(row.path);
+        if (invalid) { expect(found).toBeUndefined(); continue; }
+        expect(found).toBeDefined();
+        const [lo,hi] = found!.lines.split('-').map(Number);
+        expect(hi).toBe(342);
+        expect(text.split('\r\n').slice(lo - 301, hi - 300).join('\r\n')).toBe(found!.text);
+      }
+      expect(bundle.metadata.totalTokens).toBeLessThanOrEqual(500);
+
+      // Removing invalid anchors must not change selection, including indirect
+      // effects on budget redistribution to other verified source regions.
+      // Keep bodyPassage and every other ranking input identical.
+      const clean = rows.map(row => {
+        if (!['body0.ts', 'body1.ts', 'body2.ts'].includes(row.path)) return row;
+        const { bodyAnchor: _discarded, ...unanchored } = row;
+        return unanchored;
+      });
+      search.mockResolvedValue(clean);
+      const counterfactual = await client.getContextForPrompt('origin violet widget', options);
+      expect(counterfactual.files).toEqual(bundle.files);
+      expect(counterfactual.metadata.totalTokens).toEqual(bundle.metadata.totalTokens);
+      expect(counterfactual.metadata.truncationReasons).toEqual(bundle.metadata.truncationReasons);
+    });
+
+    it('uses the entire available budget for one surviving path without inventing source positions', async () => {
+      const content = Array.from({ length: 26 }, (_, i) => 'source line letter ' + i).join('\n');
+      jest.spyOn(client as any, 'localKeywordSearch').mockResolvedValue([
+        { path: 'main.ts', content, lines: '102-127', relevanceScore: 0.93 },
+        { path: 'skipped.ts', content: 'must not appear', relevanceScore: 0.10 },
+      ]);
+      const bundle = await client.getContextForPrompt('selection fixture', cheapOpts);
+      expect(bundle.files.map(f => f.path)).toEqual(['main.ts']);
+      expect(bundle.files[0].snippets.map(s => [s.text, s.lines])).toEqual([[content, '102-127']]);
+      expect(bundle.metadata.truncated).toBe(false);
+      expect(bundle.metadata.totalTokens).toBe(Math.ceil(content.length / 4));
+    });
+
+    it('redistributes unused shares across both short files and unequal same-file regions', async () => {
+      const first = 'tiny region', second = 'separate implementation line\n'.repeat(35).trimEnd();
+      const other = 'small independent file';
+      jest.spyOn(client as any, 'localKeywordSearch').mockResolvedValue([
+        { path: 'a.ts', content: first, lines: '5-5', relevanceScore: 0.95 },
+        { path: 'a.ts', content: second, lines: '401-435', relevanceScore: 0.91 },
+        { path: 'b.ts', content: other, lines: '8-8', relevanceScore: 0.88 },
+      ]);
+      const bundle = await client.getContextForPrompt('different fixtures', { ...cheapOpts, maxFiles: 2 });
+      expect(bundle.files[0].snippets.map(s => [s.text, s.lines])).toEqual([[first, '5-5'], [second, '401-435']]);
+      expect(bundle.files[1].snippets.map(s => s.text)).toEqual([other]);
+      expect(bundle.metadata.truncated).toBe(false);
+      expect(bundle.metadata.totalTokens).toBe([first,second,other].reduce((n, v) => n + Math.ceil(v.length/4), 0));
+    });
+
+    it('reuses the unused allowance of an indivisible result without emitting its partial source', async () => {
+      const content = 'another complete record\n'.repeat(66).trimEnd();
+      jest.spyOn(client as any, 'localKeywordSearch').mockResolvedValue([
+        { path: 'unsliceable.ts', content: 'x'.repeat(3000), lines: '2-2', relevanceScore: 0.95 },
+        { path: 'implementation.ts', content, lines: '110-175', relevanceScore: 0.91 },
+      ]);
+      const bundle = await client.getContextForPrompt('allocating', { ...cheapOpts, maxFiles: 2 });
+      expect(bundle.files.map(f => f.path)).toEqual(['implementation.ts']);
+      expect(bundle.files[0].snippets.map(s => [s.text,s.lines])).toEqual([[content,'110-175']]);
+      expect(bundle.metadata.truncated).toBe(true);
+      expect(bundle.metadata.totalTokens).toBeLessThanOrEqual(500);
+    });
+
+    it('does not evict the only source when one approved memory also fits', async () => {
+      const content = Array.from({ length: 170 }, (_, i) => 'hello source ' + i).join('\n');
+      jest.spyOn(client as any, 'localKeywordSearch').mockResolvedValue([
+        { path: 'own.ts', content, lines: '101-270', relevanceScore: 0.95 },
+      ]);
+      const memory = { content: 'Shared greeting local rule', category: 'facts' };
+      jest.spyOn(client as any, 'getRelevantMemories').mockReturnValue({ selected: [memory], candidateCount: 1, startupPackCount: 0 });
+      const bundle = await client.getContextForPrompt('hello', { ...cheapOpts, maxFiles: 1, includeMemories: true });
+      expect(bundle.files.map(f => f.path)).toEqual(['own.ts']);
+      expect(bundle.memories).toEqual([memory]);
+      expect(bundle.metadata.totalTokens).toBeLessThanOrEqual(500);
+      expect(bundle.metadata.totalTokens).toBe(bundle.files[0].tokenCount + Math.ceil(JSON.stringify(memory).length/4));
+    });
+
+    it('separates persistent local/default context lanes and refuses pre-allocator cache entries', async () => {
+      // Seed the previous key space with a sentinel and memoize newly written bundles.
+      const cache = new Map<string, unknown>();
+      jest.spyOn(client as any, 'getResultCacheFingerprint').mockReturnValue('example-fingerprint');
+      const get = jest.spyOn(client as any, 'getPersistentContextBundle').mockImplementation((...args) => {
+        const key = String(args[0]);
+        return key.includes('"sourceBudgetVersion":') ? (cache.get(key) || null) : { files: [{ path: 'old-cached.ts' }] };
+      });
+      jest.spyOn(client as any, 'setPersistentContextBundle').mockImplementation((...args) => { cache.set(String(args[0]), args[1]); });
+      const local = jest.spyOn(client as any, 'localKeywordSearch').mockResolvedValue([
+        { path: 'local.ts', content: 'local source', lines: '1-1', relevanceScore: 0.9 },
+      ]);
+      const semantic = jest.spyOn(client as any, 'semanticSearch').mockResolvedValue([
+        { path: 'semantic.ts', content: 'ranked source', lines: '2-2', relevanceScore: 0.9 },
+      ]);
+      const options = { ...cheapOpts, bypassCache: false };
+      const query = 'ordinary request about widgets';
+      const a = await client.getContextForPrompt(query, options);
+      const b = await client.getContextForPrompt(query, { ...options, preferLocalSearch: false });
+      const c = await client.getContextForPrompt(query, options);
+      expect([a, b, c].map(v => v.files[0]?.path)).toEqual(['local.ts','semantic.ts','local.ts']);
+      expect(local).toHaveBeenCalledTimes(1);
+      expect(semantic).toHaveBeenCalledTimes(1);
+      expect(new Set(get.mock.calls.map(call => call[0])).size).toBe(2);
+    });
+
     it('retains exact requested evidence across ten files at the minimum public token budget', async () => {
       const files = Array.from({ length: 10 }, (_, i) => {
         const name = 'sampleCap' + i, assignment = 'let ' + name + ' = ' + (19 + i);
@@ -3219,6 +3349,23 @@ describe('ContextServiceClient', () => {
           expect(files[i].content).toContain(file.snippets[0].text);
         }
       }
+    });
+
+    it('stops related-source reads after three verified distinct imports', async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ce-related-budget-'));
+      try {
+        fs.mkdirSync(path.join(dir, 'src'));
+        const imports = [0,0,1,2,3,4,5,6].map(i => "import './module" + i + "';").join('\n');
+        fs.writeFileSync(path.join(dir,'src','origin.ts'), imports);
+        for (let i=0; i<7; i++) fs.writeFileSync(path.join(dir,'src','module'+i+'.ts'), '// module');
+        fs.writeFileSync(path.join(dir,'src','module0.tsx'), '// not the resolution of module0');
+        const subject = new ContextServiceClient(dir);
+        const reads = jest.spyOn(subject, 'getFile');
+        const related = await (subject as any).findRelatedFiles('src/origin.ts', new Set(['src/origin.ts']));
+        expect(related.map((p: string) => p.replace(/\\/g,'/')))
+          .toEqual(['src/module0.ts','src/module1.ts','src/module2.ts']);
+        expect(reads).toHaveBeenCalledTimes(4);
+      } finally { fs.rmSync(dir,{recursive:true,force:true}); }
     });
 
     it('should prefer local keyword search first for operational docs queries', async () => {

@@ -296,7 +296,12 @@ export function execGitCommand(
 /**
  * Check git status of a directory
  */
-export async function getGitStatus(workspacePath: string): Promise<GitStatusResult> {
+export async function getGitStatus(
+  workspacePath: string,
+  // Internal consumers can derive a fingerprint from this same privacy-filtered
+  // snapshot; the public status return value never exposes the raw listing.
+  onPorcelain?: (value: string) => void,
+): Promise<GitStatusResult> {
   // Check if it's a git repo
   const revParse = await execGitCommand(['rev-parse', '--is-inside-work-tree'], workspacePath);
   
@@ -315,6 +320,7 @@ export async function getGitStatus(workspacePath: string): Promise<GitStatusResu
   // Check for uncommitted changes, parsing the XY index/worktree columns
   // explicitly so conflicted (unmerged) paths are never counted as staged.
   const statusResult = await execGitCommand(['status', '--porcelain'], workspacePath);
+  onPorcelain?.(statusResult.stdout);
   const entries = parseGitPorcelainStatus(statusResult.stdout);
   const file_counts = countGitStatusEntries(entries);
 

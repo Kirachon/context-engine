@@ -1,3 +1,4 @@
+import { strictLocalEmbeddingsRequested } from './localEmbeddingModel.js';
 import {
   InternalSearchResult,
   RankingGateDecision,
@@ -338,6 +339,7 @@ async function buildCrossEncoderRuntime(
 }
 
 async function resolveTransformerRuntime(options: TransformerRerankOptions): Promise<TransformerRuntime | null> {
+  if (strictLocalEmbeddingsRequested()) return null;
   const useCrossEncoder = featureEnabled('retrieval_cross_encoder_rerank_v1');
   const modelId = useCrossEncoder
     ? normalizeCrossEncoderModelId(options.modelId)

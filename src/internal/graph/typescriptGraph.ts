@@ -12,16 +12,20 @@ import path from 'node:path';
 const MAX_AST_BYTES = 2 * 1024 * 1024;
 export const supportsTypeScriptGraph = (file: string): boolean => /\.(?:[cm]?[jt]s|[jt]sx)$/i.test(file);
 
-export interface SyntaxSymbol { name: string; kind: string; line: number; column: number; endLine: number; key: number; callable: boolean; exported: boolean; }
+export interface SyntaxSymbol { name: string; kind: string; line: number; column: number; endLine: number; key: number; callable: boolean; exported: boolean; exportedConcreteClass?: boolean; instanceClassKey?: number; }
 export interface SyntaxImport { line: number; source: string; local: string; imported: string; }
 export interface SyntaxOccurrence {
   line: number; column: number; name: string; localKey?: number; imported?: SyntaxImport;
   ownerKey?: number; ownerIdentity: string; ownerName?: string;
 }
-export interface SyntaxAnalysis {
-  symbols: SyntaxSymbol[]; imports: SyntaxImport[]; references: SyntaxOccurrence[]; calls: SyntaxOccurrence[]; complete: boolean;
+export interface MemberCall extends Omit<SyntaxOccurrence, 'imported' | 'localKey'> {
+  receiverImport?: { source: string; imported: string };
+  localMethodKey?: number;
 }
-const empty = (): SyntaxAnalysis => ({ symbols: [], imports: [], references: [], calls: [], complete: false });
+export interface SyntaxAnalysis {
+  symbols: SyntaxSymbol[]; imports: SyntaxImport[]; references: SyntaxOccurrence[]; calls: SyntaxOccurrence[]; memberCalls: MemberCall[]; complete: boolean;
+}
+const empty = (): SyntaxAnalysis => ({ symbols: [], imports: [], references: [], calls: [], memberCalls: [], complete: false });
 function isNamedDeclaration(node: TsTypes.Node): node is TsTypes.Declaration & { name: TsTypes.Identifier } {
   const name = (node as TsTypes.NamedDeclaration).name;
   return !!name && ts.isIdentifier(name) && (
@@ -99,6 +103,9 @@ function analyzeSyntaxSource(source: TsTypes.SourceFile, checker: TsTypes.TypeCh
   const result = empty(); result.complete = complete;
   const records = new Map<TsTypes.Node, SyntaxSymbol>(), functions = new Map<TsTypes.Node, SyntaxSymbol>();
   const imports = new Map<TsTypes.Node, SyntaxImport>();
+  const typeImports = new Map<TsTypes.Node, {source: string; imported: string}>();
+  const has = (node: TsTypes.Node, flag: TsTypes.SyntaxKind): boolean =>
+    ts.canHaveModifiers(node) && !!ts.getModifiers(node)?.some(m => m.kind === flag);
   const where = (node: TsTypes.Node) => {
     const pos = source.getLineAndCharacterOfPosition(node.getStart(source));
     return { line: pos.line + 1, column: pos.character + 1 };
@@ -108,6 +115,17 @@ function analyzeSyntaxSource(source: TsTypes.SourceFile, checker: TsTypes.TypeCh
       const info: SyntaxSymbol = { name: node.name.text, kind: kind(node), ...where(node.name),
         endLine: source.getLineAndCharacterOfPosition(Math.max(node.getStart(source), node.getEnd()-1)).line + 1,
         key: node.name.getStart(source), callable: callable(node), exported: ts.canHaveModifiers(node) && !!ts.getModifiers(node)?.some(m => m.kind === ts.SyntaxKind.ExportKeyword) || ts.isVariableDeclaration(node) && ts.isVariableStatement(node.parent.parent) && !!ts.getModifiers(node.parent.parent)?.some(m => m.kind === ts.SyntaxKind.ExportKeyword) };
+      // Overload signatures have no executable body; the implementation owns calls.
+      if (ts.isMethodDeclaration(node) && !node.body) {
+        ts.forEachChild(node, declarations); return;
+      }
+      if (ts.isClassDeclaration(node) && node.parent === source && info.exported &&
+          !has(node, ts.SyntaxKind.DefaultKeyword)) info.exportedConcreteClass = true;
+      if (ts.isMethodDeclaration(node) && node.body && ts.isClassDeclaration(node.parent) &&
+          node.parent.name && !has(node, ts.SyntaxKind.StaticKeyword) &&
+          !has(node, ts.SyntaxKind.PrivateKeyword) && !has(node, ts.SyntaxKind.ProtectedKeyword)) {
+        info.instanceClassKey = node.parent.name.getStart(source);
+      }
       records.set(node, info); result.symbols.push(info);
       if (ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node) || ts.isGetAccessor(node) || ts.isSetAccessor(node)) {
         functions.set(node, info);
@@ -116,6 +134,11 @@ function analyzeSyntaxSource(source: TsTypes.SourceFile, checker: TsTypes.TypeCh
     }
     if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
       const clause = node.importClause;
+      if (clause?.namedBindings && ts.isNamedImports(clause.namedBindings) && /^\.{1,2}\//.test(node.moduleSpecifier.text)) {
+        for (const spec of clause.namedBindings.elements) typeImports.set(spec, {
+          source: node.moduleSpecifier.text, imported: (spec.propertyName ?? spec.name).text
+        });
+      }
       if (clause && !clause.isTypeOnly && clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
         for (const spec of clause.namedBindings.elements) {
           if (spec.isTypeOnly) continue;
@@ -152,6 +175,40 @@ function analyzeSyntaxSource(source: TsTypes.SourceFile, checker: TsTypes.TypeCh
     if (ts.isIdentifier(node) && knownNames.has(node.text) && !declarationIdentifier(node)) {
       const b = binding(node, false);
       if (b) result.references.push({ name: node.text, ...where(node), ...b, ...owner(node) });
+    }
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) &&
+        ts.isIdentifier(node.expression.name) && ts.isIdentifier(node.expression.expression)) {
+      const member = node.expression.name, receiver = node.expression.expression;
+      const decls = checker.getSymbolAtLocation(receiver)?.declarations;
+      const decl = decls?.length === 1 ? decls[0] : undefined;
+      // Never infer dispatch from a method name or the spelling of its receiver.
+      // Accept explicitly annotated parameters/variables, not arbitrary objects,
+      // calls, element access, interfaces, dynamic values or type assertions.
+      if (decl && (ts.isParameter(decl) || ts.isVariableDeclaration(decl)) && decl.type) {
+        const type = decl.type;
+        const names = ts.isTypeReferenceNode(type) && ts.isIdentifier(type.typeName)
+          ? checker.getSymbolAtLocation(type.typeName)?.declarations : undefined;
+        const reference = names?.length === 1 ? typeImports.get(names[0]) : undefined;
+        const occurrence = {name:member.text,...where(member),...owner(node)};
+        if (reference) {
+          result.memberCalls.push({...occurrence, receiverImport:reference});
+        } else {
+          // The isolated checker can follow local aliases, inherited members and
+          // overloads. Union arms must resolve to the same concrete method body.
+          const t = checker.getNonNullableType(checker.getTypeAtLocation(receiver));
+          const parts = t.isUnion() ? t.types : [t];
+          const targets = parts.map(part => {
+            if (!(part.flags & ts.TypeFlags.Object) || part.isIntersection()) return undefined;
+            const ds = checker.getPropertyOfType(part, member.text)?.declarations ?? [];
+            if (!ds.length || ds.some(d => !ts.isMethodDeclaration(d))) return undefined;
+            const bodies = ds.filter(d => ts.isMethodDeclaration(d) && !!d.body);
+            return bodies.length === 1 ? records.get(bodies[0])?.key : undefined;
+          });
+          if (targets[0] !== undefined && targets.every(id=>id===targets[0])) {
+            result.memberCalls.push({...occurrence, localMethodKey:targets[0]});
+          }
+        }
+      }
     }
     if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && knownNames.has(node.expression.text)) {
       const callee = node.expression, b = binding(callee, true);

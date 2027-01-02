@@ -399,7 +399,80 @@ function genericSyntaxProof(source: string, path: string, detections: Detections
     }
     return false;
   };
+  // A low-confidence suffix match can end after the *receiver identifier*
+  // of a multiline array predicate (e.g. xxxLikeToken = input\n.split(...).some(...)).
+  // Prove this narrow nonliteral case outside the excerpt only. Never mark
+  // the rest of the expression safe, or exempt the plain credential name.
+  const booleanReceiver = (n: TsTypes.VariableDeclaration) => {
+    if (!ts.isIdentifier(n.name) || !/^[a-z][a-zA-Z0-9]*LikeToken$/.test(n.name.text)
+        || !n.initializer || !ts.isCallExpression(n.initializer)) return;
+    let cur: TsTypes.Expression = n.initializer;
+    if (!ts.isCallExpression(cur) || !ts.isPropertyAccessExpression(cur.expression) || !['some','every'].includes(cur.expression.name.text)
+        || cur.arguments.length !== 1 || !ts.isArrowFunction(cur.arguments[0])) return;
+    // Never trust a method named "some" on a user object. Prove the
+    // receiver comes from a string parameter (possibly through local const
+    // aliases and built-in trim / replace-with-whitespace only). Work inside
+    // the same function's direct block; reject shadows and complex closures.
+    if (!ts.isVariableDeclarationList(n.parent) || !(n.parent.flags & ts.NodeFlags.Const)
+        || !ts.isVariableStatement(n.parent.parent) || !ts.isBlock(n.parent.parent.parent)) return;
+    const block=n.parent.parent.parent, fn=block.parent;
+    if (!ts.isFunctionDeclaration(fn) && !ts.isMethodDeclaration(fn) && !ts.isArrowFunction(fn) && !ts.isFunctionExpression(fn))return;
+    const defs=new Map<string,TsTypes.Expression | true>();
+    for(const p of fn.parameters) if(ts.isIdentifier(p.name) && p.type?.kind===ts.SyntaxKind.StringKeyword)defs.set(p.name.text,true);
+    for(const st of block.statements) {
+      if(st===n.parent.parent)break;
+      if(!ts.isVariableStatement(st) || !(st.declarationList.flags & ts.NodeFlags.Const))continue;
+      for(const d of st.declarationList.declarations)if(ts.isIdentifier(d.name) && d.initializer)defs.set(d.name.text,d.initializer);
+    }
+    const fromString=(x:TsTypes.Expression,depth=0):boolean=>{
+      if(depth>8)return false;
+      if(ts.isIdentifier(x)){
+        const decl=defs.get(x.text);return decl===true || !!decl && fromString(decl,depth+1);
+      }
+      if(!ts.isCallExpression(x) || !ts.isPropertyAccessExpression(x.expression))return false;
+      const name=x.expression.name.text;
+      return (name==='trim' && x.arguments.length===0 || name==='replace' && x.arguments.length===2
+        && x.arguments[0].kind===ts.SyntaxKind.RegularExpressionLiteral && ts.isStringLiteral(x.arguments[1])
+        && /^\s*$/.test(x.arguments[1].text)) && fromString(x.expression.expression,depth+1);
+    };
+    const safePredicate=(cb:TsTypes.Expression):boolean=>{
+      if (!ts.isArrowFunction(cb) || cb.parameters.length!==1 ||!ts.isIdentifier(cb.parameters[0].name)||ts.isBlock(cb.body))return false;
+      const param=cb.parameters[0].name.text;
+      const plain=(node:TsTypes.Expression,depth:number):boolean=>{
+        if(depth>8)return false;
+        if(ts.isIdentifier(node))return node.text===param;
+        if(ts.isNumericLiteral(node))return /^\d{1,2}$/.test(node.text);
+        if(ts.isPropertyAccessExpression(node))return ts.isIdentifier(node.expression)&&node.expression.text===param&&node.name.text==='length';
+        if(ts.isCallExpression(node)&&ts.isPropertyAccessExpression(node.expression)){
+          const prop=node.expression;
+          if(ts.isIdentifier(prop.expression)&&prop.expression.text===param)
+            return ['trim','toLowerCase','toUpperCase'].includes(prop.name.text)&&node.arguments.length===0;
+          return prop.expression.kind===ts.SyntaxKind.RegularExpressionLiteral &&
+            prop.name.text==='test' && node.arguments.length===1 && ts.isIdentifier(node.arguments[0])&&node.arguments[0].text===param;
+        }
+        return ts.isBinaryExpression(node) && [ts.SyntaxKind.BarBarToken,ts.SyntaxKind.AmpersandAmpersandToken,
+          ts.SyntaxKind.GreaterThanEqualsToken,ts.SyntaxKind.GreaterThanToken,ts.SyntaxKind.LessThanToken,
+          ts.SyntaxKind.LessThanEqualsToken,ts.SyntaxKind.EqualsEqualsEqualsToken].includes(node.operatorToken.kind) &&
+          plain(node.left,depth+1)&&plain(node.right,depth+1);
+      };
+      return plain(cb.body,0);
+    };
+    let sawSplit=false;
+    for(let depth=0;depth<8 && ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression);depth++) {
+      const prop=cur.expression;
+      if(sawSplit || cur.arguments.length!==1) return;
+      if(prop.name.text==='split') {
+        if(cur.arguments[0].kind!==ts.SyntaxKind.RegularExpressionLiteral) return;
+        sawSplit=true;
+      } else if(!(['some','every','map','filter'].includes(prop.name.text) && (safePredicate(cur.arguments[0])
+        || prop.name.text==='filter' && ts.isIdentifier(cur.arguments[0]) && cur.arguments[0].text==='Boolean')))return;
+      cur=prop.expression;
+    }
+    if(sawSplit && ts.isIdentifier(cur) && fromString(cur) && /^\s*\r?\n\s*\./.test(source.slice(cur.end,cur.end+100)))
+      add(n.name,cur,true); // visibleDefault remains false.
+  };
   const visit = (node: TsTypes.Node) => {
+    if (ts.isVariableDeclaration(node)) booleanReceiver(node);
     if (ts.isVariableDeclaration(node) || ts.isParameter(node) || ts.isPropertyDeclaration(node) || ts.isPropertySignature(node)) {
       const n = node as TsTypes.VariableDeclaration | TsTypes.ParameterDeclaration | TsTypes.PropertyDeclaration;
       if (n.type) add(n.name, n.type, safeType(n.type));
@@ -465,4 +538,20 @@ export function isSafeDefinitionExcerpt(source: string, excerpt: string, path = 
   } catch {
     return false;
   }
+}
+
+/** Whole-source proof for behavioral windows (no exception for a visible
+ * low-confidence detection). The caller may cache the boolean only by verified
+ * digest, graph, policy and path; it must check the actual window separately. */
+export function isSafeBehaviorSource(source:string,path:string):boolean {
+  try {
+    if (!source || Buffer.byteLength(source)>512*1024) return false;
+    const {detectedSecrets:d}=scrubber.scrub(source);
+    if(d.length>256 || d.some(x=>x.confidence!=='low'||x.patternName!=='generic_secret'))return false;
+    return !d.length || genericSyntaxProof(source,path,d,[],0);
+  } catch { return false; }
+}
+export function isSafeBehaviorWindow(excerpt:string):boolean {
+  try { return !!excerpt && Buffer.byteLength(excerpt)<=8192 && !scrubber.scrub(excerpt).detectedSecrets.length; }
+  catch { return false; }
 }

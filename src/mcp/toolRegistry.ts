@@ -118,7 +118,31 @@ function bindClient<TArgs>(
 }
 
 export function buildToolRegistryEntries(serviceClient: ContextServiceClient): ToolRegistryEntry[] {
+  const extra: ToolRegistryEntry[] = (process.env.CE_FRAMEWORK_TEMPLATES === '1' && process.env.CONTEXT_ENGINE_OFFLINE_ONLY === '1' ? [{
+      tool: applyToolDiscoverability({
+        name: 'locate_indexed_template',
+        description: 'Locate up to 12 exact template paths in the pinned healthy index; metadata only.',
+        inputSchema: {
+          type: 'object', additionalProperties: false,
+          properties: {
+            paths: { type: 'array', minItems: 1, maxItems: 12, items: { type: 'string' } },
+            generation: { type: 'string' },
+            include_paths: { type: 'array', items: { type: 'string' } },
+            exclude_paths: { type: 'array', items: { type: 'string' } },
+          },
+          required: ['paths', 'generation'],
+        }
+      }),
+      handler: async (raw: unknown) => {
+        const a = raw as { paths: string[]; generation: string; include_paths?: string[]; exclude_paths?: string[] };
+        const matches = serviceClient.locateIndexedTemplatePaths(a.paths, a.generation, {
+          includePaths: a.include_paths, excludePaths: a.exclude_paths,
+        });
+        return JSON.stringify({ matches });
+      },
+    }] : []);
   return [
+    ...extra,
     { tool: applyToolDiscoverability(indexWorkspaceTool), handler: bindClient(serviceClient, handleIndexWorkspace) },
     { tool: applyToolDiscoverability(codebaseRetrievalTool), handler: bindClient(serviceClient, handleCodebaseRetrieval) },
     { tool: applyToolDiscoverability(semanticSearchTool), handler: bindClient(serviceClient, handleSemanticSearch) },

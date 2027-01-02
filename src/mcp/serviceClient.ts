@@ -17,6 +17,7 @@ import { analyzeTypeScriptGraph, supportsTypeScriptGraph } from '../internal/gra
  */
 
 import * as crypto from 'crypto';
+import { selectBudgetedSources } from '../context/sourceBudget.js';
 import { evidenceQueryTerms, estimateEvidenceTokens, selectEvidenceSlices } from '../context/evidenceSlices.js';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -73,7 +74,9 @@ import {
   type IndexStateLoadMetadata,
   type IndexStateLoadResult,
   publishIndexFile,
+  readIndexFileRevision,
 } from './indexStateStore.js';
+import { IndexPublicationBusyError, IndexPublicationReleaseError, withIndexLifecyclePublication } from './indexPublicationGuard.js';
 import { isMemorySuggestionPath, MEMORY_SUGGESTIONS_DIR, MemorySuggestionStore } from './memorySuggestionStore.js';
 import { filterDefaultMemories } from './memoryQuarantine.js';
 import {
@@ -92,7 +95,11 @@ import type { EmbeddingRuntimeStatus } from '../internal/retrieval/embeddingRunt
 import { describeVectorEmbeddingRuntime, getVectorSearchStatus, forgetVectorSearchStatus, type VectorSearchStatus } from '../internal/retrieval/vectorSearchStatus.js';
 import { scoreLexicalCandidates } from '../internal/retrieval/lexical.js';
 import { definitionGraphProof } from '../internal/retrieval/definitionGraphProof.js';
-import { createBehaviorCatalog, nominateBehaviorFiles, rankBehaviorBodies, type BehaviorCatalog } from '../internal/retrieval/behaviorEvidence.js';
+import { questionFacets, linkedCallSites, pairedMethodCalls, failureOutcomes, behaviorQuestionPlan } from '../internal/retrieval/behaviorLinks.js';
+import { definitionConcepts, isSafeBehaviorSource, isSafeBehaviorWindow } from '../internal/retrieval/definitionEvidence.js';
+import { createEvidenceRelationIndex, nominateRelatedEvidence, composeConnectedEvidence, containsGuardEffect, selectDiverseEvidence, newEvidenceSyntaxCache, type EvidenceRelationIndex, type EvidenceSyntaxCache } from '../internal/retrieval/evidenceComposition.js';
+import { attachVerifiedPassageHints, readVerifiedPassageHints, buildVerifiedPassageLexicalIndex, nominateVerifiedPassages, verifiedPassageQueryTerms, type VerifiedPassageSource } from '../internal/retrieval/verifiedPassageLexical.js';
+import { behaviorConcepts, createBehaviorCatalog, nominateBodyFiles, prepareBodyPositions, rankBodyWindows, type BodyPositionIndex, type BehaviorCatalog } from '../internal/retrieval/behaviorEvidence.js';
 import { createDefinitionCatalog, parseDefinitionQuery, selectDefinitionSites, selectSourceDefinition, sourceDefinitionSnippet, isSafeDefinitionExcerpt, type DefinitionCatalog } from '../internal/retrieval/definitionEvidence.js';
 import { parseQuestionEvidence, hasQuestionBasename, questionEvidenceOffset, questionEvidenceAnchor } from '../internal/retrieval/questionEvidence.js';
 import { lowercaseIndexToSourceOffset, sliceKeywordSourceWindow } from '../internal/retrieval/keywordSourceWindow.js';
@@ -160,6 +167,9 @@ export interface SearchResult {
   chunkId?: string;
   /** Internal local snippets whose ranking already uses term proximity. */
   questionPassage?: true;
+  /** Verified contiguous source body range, not necessarily a declaration header. */
+  bodyPassage?: true;
+  bodyAnchor?: {start:number;length:number};
   /** A named decision body, not just a text window mentioning the topic. */
   decisionPassage?: true;
   /** Verified source declaration; internal evidence anchor, not a semantic score. */
@@ -213,6 +223,8 @@ export interface IndexResult {
   skipped: number;
   errors: string[];
   duration: number;
+  /** Internal outcome for lifecycle reporting: the authoritative artifact was replaced. */
+  publication?: 'committed';
   /**
    * Total number of indexable (non-ignored, supported) files discovered for the run.
    * Useful when indexing is optimized to skip unchanged files.
@@ -1558,6 +1570,26 @@ const DEFAULT_EXCLUDED_PATTERNS = [
   '*.stamp',
 ];
 
+// Experimental opt-in: application PHP templates in exactly the root-level
+// Laravel convention; other resources remain hard-excluded. Ordinary ignore,
+// roots, protected paths and regular-file checks still apply independently.
+const frameworkTemplatesEnabled = () => process.env.CE_FRAMEWORK_TEMPLATES === '1' &&
+  process.env.CONTEXT_ENGINE_OFFLINE_ONLY === '1';
+function excludeSourceDirectory(relativePath: string): boolean {
+  const segments = relativePath.replace(/\\/g, '/').split('/');
+  const basename = segments[segments.length - 1];
+  if (frameworkTemplatesEnabled() && segments[0] === 'resources') {
+    if (segments.length === 1) return false;
+    if (segments[1] !== 'views') return true;
+  }
+  return DEFAULT_EXCLUDED_DIRS.has(basename);
+}
+function allowedFrameworkResourceFile(relativePath: string): boolean {
+  const normalized = relativePath.replace(/\\/g, '/');
+  if (!frameworkTemplatesEnabled() || !normalized.startsWith('resources/')) return true;
+  return normalized.startsWith('resources/views/') && normalized.endsWith('.php');
+}
+
 /** File extensions to index - organized by category for maintainability */
 const INDEXABLE_EXTENSIONS = new Set([
   // === TypeScript/JavaScript ===
@@ -1936,7 +1968,13 @@ export class ContextServiceClient {
   private readonly freshnessQuestions: boolean;
   private readonly questionEvidence: boolean;
   private readonly definitionEvidence: boolean;
-  private definitionCatalog?: { key: string; store: object; catalog: DefinitionCatalog; behaviors?: BehaviorCatalog | null };
+  private definitionCatalog?: { key: string; store: object; catalog: DefinitionCatalog; behaviors?: BehaviorCatalog | null; relations?: EvidenceRelationIndex | null; compositionSyntax?: EvidenceSyntaxCache; safeBodies?: Map<string,boolean>; positions?:Map<string,BodyPositionIndex>; positionBytes?:number };
+  // Directory membership only: a per-client, bounded optimization. It is
+  // never proof that a name is absent or that previously seen file bytes stand.
+  private symbolWalk?: {
+    until:number; root:string; rules:string; legacy:string; access:()=>boolean;
+    directories:Array<[string,fs.BigIntStats]>; entries:string[];
+  };
   private keywordFallbackSearchCacheGeneration = 0;
   private keywordFallbackSearchCache: Map<string, CacheEntry<SearchResult[]>> = new Map();
   private keywordFallbackSearchInFlight: Map<string, KeywordFallbackSearchInFlightRequest> = new Map();
@@ -1952,7 +1990,7 @@ export class ContextServiceClient {
         return (file, directory) => {
           const name = path.basename(file);
           return !(name.startsWith('.') && !INDEXABLE_FILES_BY_NAME.has(name)) &&
-            !(directory && DEFAULT_EXCLUDED_DIRS.has(name)) &&
+            !(directory && excludeSourceDirectory(file)) &&
             !this.shouldIgnorePath(file, directory, rules, patterns) &&
             (directory || this.shouldIndexFile(file));
         };
@@ -2163,13 +2201,47 @@ export class ContextServiceClient {
       for (let i = 0; i < segments.length; i++) {
         current = path.join(current, segments[i]);
         const directory = i !== segments.length - 1;
-        if (directory && (segments[i].startsWith('.') || DEFAULT_EXCLUDED_DIRS.has(segments[i]))) return false;
+        if (directory && (segments[i].startsWith('.') || excludeSourceDirectory(current))) return false;
         if (this.shouldIgnorePath(current, directory, rules)) return false;
       }
       return this.shouldIndexFile(relative);
     } catch {
       return false;
     }
+  }
+
+  /** Experimental, metadata-only exact template locator on a pinned healthy index. */
+  public locateIndexedTemplatePaths(paths: string[], generation: string, scope: PathScopeOptions): string[] {
+    const reject = () => { throw new Error('Indexed template discovery unavailable or generation unverifiable.'); };
+    if (!frameworkTemplatesEnabled() || !this.isOfflineMode() ||
+        this.getActiveRetrievalProviderId() !== 'local_native' || watchedPolicy(this) ||
+        !Array.isArray(paths) || paths.length < 1 || paths.length > 12) return reject();
+    // No globs, traversal, hidden names, arbitrary extensions, or filesystem listing.
+    if (!paths.every(p => typeof p === 'string' && p.length <= 450 &&
+        p.split('/').every(x => /^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(x) && !x.endsWith('.')) &&
+        /(^|\/)(views|templates)\/.+\.(php|html?|twig|ejs|hbs|handlebars|pug|jade|erb|jsp)$/.test(p))) return reject();
+    const pinned = () => {
+      const x = this.getIndexStatus();
+      return !!generation && x.status === 'idle' && !!x.lastIndexed && x.fileCount > 0 &&
+        !x.isStale && !x.freshnessCheckIncomplete && !x.freshnessCheckUnavailable &&
+        !x.lastError && x.indexedGenerationFingerprint === generation && x.currentGenerationFingerprint === generation;
+    };
+    if (!pinned() || !this.lookupPolicyVerified) return reject();
+    const store = this.getIndexStateStore();
+    if (!store) return reject();
+    const loaded = store.loadWithMetadata({ forUpdate: true });
+    const files = this.indexStateForActiveProvider(loaded).files;
+    if (!loaded.revision || computeIndexGenerationFingerprint(files) !== generation) return reject();
+    const sourceScope = this.captureSourceReadScope();
+    const selected = this.filterPathsByScope([...new Set(paths)], scope);
+    const matches = selected.filter(p => {
+      if (!Object.prototype.hasOwnProperty.call(files,p) || !this.isLookupPathAllowed(p,sourceScope)) return false;
+      const check = this.readFileContents(p, files[p].hash, sourceScope);
+      return check.outcome === 'full_content' && check.content !== null && this.hashContent(check.content) === files[p].hash;
+    });
+    this.assertSourceReadScope(sourceScope);
+    if (store.revision() !== loaded.revision || !pinned()) return reject();
+    return matches;
   }
 
   public filterSearchResultsByScope<T extends SearchResult>(results: T[], scope?: PathScopeOptions): T[] {
@@ -2356,7 +2428,8 @@ export class ContextServiceClient {
   }
 
   private getCurrentIndexStateFeatureFlagsSnapshot(): string {
-    return JSON.stringify(snapshotRetrievalV2FeatureFlags());
+    const flags = snapshotRetrievalV2FeatureFlags();
+    return JSON.stringify(frameworkTemplatesEnabled() ? { ...flags, frameworkTemplates: true } : flags);
   }
 
   private indexStateForActiveProvider(loaded: IndexStateLoadResult): IndexStateFile {
@@ -2373,7 +2446,7 @@ export class ContextServiceClient {
     if (loaded.state.provider_id === this.retrievalProviderId) {
       const workspaceMatches = loaded.state.workspace_fingerprint === this.getCurrentIndexStateWorkspaceFingerprint();
       const featureFlagsMatch =
-        typeof loaded.state.feature_flags_snapshot !== 'string'
+        (!frameworkTemplatesEnabled() && typeof loaded.state.feature_flags_snapshot !== 'string')
         || loaded.state.feature_flags_snapshot === this.getCurrentIndexStateFeatureFlagsSnapshot();
       if (workspaceMatches && featureFlagsMatch) {
         if (path.sep === '\\') {
@@ -2494,7 +2567,7 @@ export class ContextServiceClient {
         if (entry.name.startsWith('.') && !INDEXABLE_FILES_BY_NAME.has(entry.name)) {
           continue;
         }
-        if (entry.isDirectory() && DEFAULT_EXCLUDED_DIRS.has(entry.name)) {
+        if (entry.isDirectory() && excludeSourceDirectory(relativePath)) {
           continue;
         }
         if (this.shouldIgnorePath(relativePath, entry.isDirectory(), rules, localPatterns)) {
@@ -2502,7 +2575,7 @@ export class ContextServiceClient {
         }
         if (entry.isDirectory()) {
           files.push(...this.discoverFilesSync(fullPath, relativeTo, rules, localPatterns));
-        } else if (entry.isFile() && this.shouldIndexFile(entry.name)) {
+        } else if (entry.isFile() && this.shouldIndexFile(frameworkTemplatesEnabled() ? relativePath : entry.name)) {
           files.push(relativePath);
         }
       }
@@ -3066,7 +3139,7 @@ export class ContextServiceClient {
    * Check if a file should be indexed based on extension or name
    */
   private shouldIndexFile(filePath: string): boolean {
-    if (isProtectedSourcePath(filePath) || isApprovedMemoryStatePath(filePath)) return false;
+    if (isProtectedSourcePath(filePath) || isApprovedMemoryStatePath(filePath) || !allowedFrameworkResourceFile(filePath)) return false;
     const fileName = path.basename(filePath);
 
     // Check if file matches by exact name first (Makefile, Dockerfile, etc.)
@@ -3084,7 +3157,7 @@ export class ContextServiceClient {
    */
   private async discoverFiles(
     dirPath: string, relativeTo: string = dirPath, rules?: CompiledIgnoreRules, requireComplete = false,
-    localPatterns?: string[]
+    localPatterns?: string[], proofWalk?: {directory: (dir:string)=>void; legacy?: string[]}
   ): Promise<string[]> {
     if (!rules && !localPatterns) this.loadIgnorePatterns();
 
@@ -3093,6 +3166,7 @@ export class ContextServiceClient {
     const files: string[] = [];
 
     try {
+      proofWalk?.directory(dirPath);
       const entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
 
       for (const entry of entries) {
@@ -3105,7 +3179,7 @@ export class ContextServiceClient {
         }
 
         // Skip default excluded directories
-        if (entry.isDirectory() && DEFAULT_EXCLUDED_DIRS.has(entry.name)) {
+        if (entry.isDirectory() && excludeSourceDirectory(relativePath)) {
           if (debugIndex) {
             console.error(`Skipping excluded directory: ${relativePath}`);
           }
@@ -3113,7 +3187,8 @@ export class ContextServiceClient {
         }
 
         // Check against loaded ignore patterns
-        if (this.shouldIgnorePath(relativePath, entry.isDirectory(), rules, localPatterns)) {
+        if (this.shouldIgnorePath(relativePath, entry.isDirectory(), rules, localPatterns) ||
+            (proofWalk?.legacy && this.shouldIgnorePath(relativePath,entry.isDirectory(),undefined,proofWalk.legacy))) {
           if (debugIndex) {
             console.error(`Skipping ignored path: ${relativePath}`);
           }
@@ -3121,9 +3196,9 @@ export class ContextServiceClient {
         }
 
         if (entry.isDirectory()) {
-          const subFiles = await this.discoverFiles(fullPath, relativeTo, rules, requireComplete, localPatterns);
+          const subFiles = await this.discoverFiles(fullPath, relativeTo, rules, requireComplete, localPatterns,proofWalk);
           files.push(...subFiles);
-        } else if (entry.isFile() && this.shouldIndexFile(entry.name)) {
+        } else if (entry.isFile() && this.shouldIndexFile(frameworkTemplatesEnabled() ? relativePath : entry.name)) {
           files.push(relativePath);
         }
       }
@@ -3160,7 +3235,7 @@ export class ContextServiceClient {
     let dir = '';
     for (const segment of relative.split(path.sep)) {
       dir = path.join(dir, segment);
-      if (segment.startsWith('.') || DEFAULT_EXCLUDED_DIRS.has(segment) ||
+      if (segment.startsWith('.') || excludeSourceDirectory(dir) ||
           this.shouldIgnorePath(dir, true, rules, localPatterns)) return false;
       const stat = fs.lstatSync(path.join(this.workspacePath, dir));
       if (!stat.isDirectory()) return false;
@@ -3169,7 +3244,8 @@ export class ContextServiceClient {
   }
 
   private async discoverWorkspaceFiles(
-    rules = watchedPolicy(this)?.rules, requireComplete = false, localPatterns?: string[]
+    rules = watchedPolicy(this)?.rules, requireComplete = false, localPatterns?: string[],
+    proofWalk?: {directory: (dir:string)=>void; legacy?: string[]}
   ): Promise<string[]> {
     // A subroot skip must use the exact same legacy snapshot as the walk.
     // Local caller-managed caches may predate a new ignore control, so for
@@ -3183,7 +3259,7 @@ export class ContextServiceClient {
 
     for (const indexingRoot of indexingRoots) {
       if (!this.isDiscoveryRootAllowed(indexingRoot, rules, localPatterns)) continue;
-      const files = await this.discoverFiles(indexingRoot, this.workspacePath, rules, requireComplete, localPatterns);
+      const files = await this.discoverFiles(indexingRoot, this.workspacePath, rules, requireComplete, localPatterns,proofWalk);
       for (const filePath of files) {
         discovered.add(filePath);
       }
@@ -3440,7 +3516,8 @@ export class ContextServiceClient {
   }
 
   private async refreshGraphStore(
-    options?: { indexedFiles?: Record<string, { hash: string; indexed_at?: string }> }
+    options?: { indexedFiles?: Record<string, { hash: string; indexed_at?: string }> },
+    checkPublication = false
   ): Promise<void> {
     // The canonical graph manifest and artifact describe the entire workspace.
     // A narrower local index is not authority to read, hydrate or publish that
@@ -3450,6 +3527,12 @@ export class ContextServiceClient {
       return;
     }
     await this.graphAccess.refresh(options);
+    // Graph access normally catches I/O errors and invalidates its cache. For
+    // a generation publisher that did request a refresh, a missing snapshot
+    // is a failed auxiliary step, not proof that the primary save failed.
+    if (checkPublication && this.canAccessWorkspaceGraph() && this.graphAccess.peekCachedSnapshot().snapshot === null) {
+      throw new Error('Graph refresh did not return an artifact.');
+    }
   }
 
   async getGraphNavigationSnapshot(): Promise<ServiceClientGraphNavigationSnapshot> {
@@ -3572,6 +3655,110 @@ export class ContextServiceClient {
       return null;
     }
     return roots === this.rootsManager?.getAllowedRoots() ? snippets : null;
+  }
+
+  /**
+   * A graph miss alone is never evidence of absence. For small, complete
+   * allowed file sets, a live lexical scan is cheaper than repeated ranking
+   * and parsing. No negative answer is stored or shared across requests.
+   */
+  async canProveAbsentSymbol(
+    symbol: string, scope?: PathScopeInput & {bypassCache?:boolean}, knownState?: ServiceClientGraphNavigationSnapshot
+  ): Promise<boolean> {
+    if (!/^[a-zA-Z_$][\w$]{2,127}$/.test(symbol) || !this.canAccessWorkspaceGraph()) return false;
+    const state = knownState ?? await this.getGraphNavigationSnapshot();
+    const graph = state.payload;
+    if (!graph || state.snapshot?.graph_status !== 'ready' || state.isCurrent?.() === false) return false;
+    if (graph.symbols.some(r => r.name === symbol) || graph.references.some(r => r.symbol_name === symbol) ||
+        graph.call_edges.some(r => r.target_symbol_name === symbol)) return false;
+    try {
+      const lookup = this.captureLookupAccessScope(), restricted = this.captureRestrictedSymbolScope();
+      const source = this.captureSourceReadScope(), {rules} = this.symbolReadScope();
+      const patterns = watchedPolicy(this) ? undefined : this.readIgnorePatterns(true);
+      const current = () => lookup() && restricted() && state.isCurrent?.() !== false
+        && rules.ruleFingerprint === this.symbolReadScope().rules.ruleFingerprint
+        && (!patterns || JSON.stringify(this.readIgnorePatterns(true)) === JSON.stringify(patterns));
+      const same = (a:fs.BigIntStats,b:fs.BigIntStats) => a.dev===b.dev && a.ino===b.ino && a.size===b.size &&
+        a.mtimeNs===b.mtimeNs && a.ctimeNs===b.ctimeNs;
+      const dirsCurrent = (dirs:Array<[string,fs.BigIntStats]>) => dirs.every(([dir,stat])=>{
+        const live=fs.lstatSync(dir,{bigint:true,throwIfNoEntry:false});
+        return !!live && live.isDirectory() && same(stat,live);
+      });
+      const legacy=JSON.stringify(patterns??null), previous=this.symbolWalk;
+      if (!current()) return false;
+      let directories:Array<[string,fs.BigIntStats]>, discovered:string[];
+      if (!scope?.bypassCache && previous && previous.until>Date.now() && previous.root===source.root &&
+          previous.rules===rules.ruleFingerprint && previous.legacy===legacy && previous.access() &&
+          dirsCurrent(previous.directories)) {
+        ({directories,entries:discovered}=previous);
+      } else {
+        this.symbolWalk=undefined; directories=[];
+        const proofWalk = {legacy:patterns,directory:(dir:string)=>{
+          const stat=fs.lstatSync(dir,{bigint:true});
+          if (!stat.isDirectory() || directories.length>=2048) throw new Error('Incomplete traversal');
+          directories.push([dir,stat]);
+        }};
+        discovered=await this.discoverWorkspaceFiles(rules,true,patterns,proofWalk);
+      }
+      const paths=this.filterPathsByScope(discovered.map(f=>this.normalizeGraphPath(f)),normalizePathScopeInput(scope));
+      if (!paths.length || paths.length>2048 || !current()) return false;
+      const witnesses:Array<[string,fs.BigIntStats]> = [];
+      const controlPaths = ['.gitignore',...CONTEXT_IGNORE_FILES].map(name=>path.join(this.workspacePath,name));
+      const controlStats = controlPaths.map(file=>fs.lstatSync(file,{bigint:true,throwIfNoEntry:false}));
+      const controlsCurrent = () => lookup() && restricted() && controlPaths.every((file,i)=>{
+        const before=controlStats[i], after=fs.lstatSync(file,{bigint:true,throwIfNoEntry:false});
+        return before && after ? same(before,after) : before===after;
+      });
+      if (!current()) return false;
+      const needle = symbol.toLowerCase();
+      let bytes = 0;
+      for (const file of paths) {
+        if (this.rootsManager?.isRelativePathAllowed(file) === false || isProtectedSourcePath(file) ||
+            isApprovedMemoryStatePath(file)) return false;
+        const safe = this.resolveReadableSourcePath(file,source,true);
+        const before = fs.statSync(safe,{bigint:true});
+        bytes += Number(before.size);
+        if (!before.isFile() || before.nlink!==1n || before.size > BigInt(MAX_FILE_SIZE) || bytes > 32*1024*1024 || !controlsCurrent()) return false;
+        const fd=fs.openSync(safe,fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW??0) | (fs.constants.O_NONBLOCK??0));
+        let raw:string;
+        try {
+          if (!same(before,fs.fstatSync(fd,{bigint:true})) || this.resolveReadableSourcePath(file,source,true)!==safe ||
+              !same(before,fs.lstatSync(safe,{bigint:true})) || !controlsCurrent()) return false;
+          const data=Buffer.allocUnsafe(Number(before.size)+1);
+          let count=0;
+          while(count<data.length){
+            const n=fs.readSync(fd,data,count,data.length-count,count);
+            if (!n) break;
+            count+=n;
+          }
+          if (count!==Number(before.size) || !same(before,fs.fstatSync(fd,{bigint:true}))) return false;
+          raw=new TextDecoder('utf-8',{fatal:true}).decode(data.subarray(0,count));
+        } finally {fs.closeSync(fd);}
+        // Binary/unsupported text is not evidence of absence. Recognize
+        // escaped identifier spellings without interpreting executable code.
+        if (raw.includes('\0') || raw.toLowerCase().includes(needle)) return false;
+        if (raw.includes('\\u') && raw.replace(/\\u(?:\{([a-f\d]{1,6})\}|([a-f\d]{4}))/gi,
+            (all,a:string,b:string) => {
+              const cp=Number.parseInt(a??b,16);
+              return cp<=0x10ffff?String.fromCodePoint(cp):all;
+            }).toLowerCase().includes(needle)) return false;
+        if (!same(before,fs.statSync(safe,{bigint:true}))) return false;
+        witnesses.push([file,before]);
+      }
+      // Recheck membership and file identities to reject changes during
+      // discovery/reading. Never use mtimes as a substitute for a byte read.
+      if (!current()) return false;
+      if (!dirsCurrent(directories)) return false;
+      for (const [file, before] of witnesses) {
+        if (!same(before,fs.statSync(this.resolveReadableSourcePath(file,source,true),{bigint:true}))) return false;
+      }
+      if (!current()) return false;
+      if (!scope?.bypassCache && discovered.length<=2048) {
+        this.symbolWalk={until:Date.now()+30_000,root:source.root,rules:rules.ruleFingerprint,legacy,
+          access:()=>lookup()&&restricted(),directories,entries:discovered};
+      }
+      return true;
+    } catch { this.symbolWalk=undefined; return false; }
   }
 
   private async symbolFallback(
@@ -3996,7 +4183,7 @@ export class ContextServiceClient {
     }
   }
 
-  private writeIndexFingerprintFile(fingerprint: string): void {
+  private writeIndexFingerprintFile(fingerprint: string, stagingPath?: string): void {
     const fingerprintPath = this.getPreferredWorkspaceArtifactPath(INDEX_FINGERPRINT_FILE_NAME);
     try {
       const tmpPath = `${fingerprintPath}.tmp`;
@@ -4005,10 +4192,15 @@ export class ContextServiceClient {
         fingerprint,
         updatedAt: new Date().toISOString(),
       };
-      fs.writeFileSync(tmpPath, JSON.stringify(payload), 'utf-8');
-      fs.renameSync(tmpPath, fingerprintPath);
-    } catch {
-      // Best-effort; ignore failures.
+      if (stagingPath) {
+        publishIndexFile(fingerprintPath, JSON.stringify(payload), undefined, stagingPath);
+      } else {
+        fs.writeFileSync(tmpPath, JSON.stringify(payload), 'utf-8');
+        fs.renameSync(tmpPath, fingerprintPath);
+      }
+    } catch (error) {
+      if (stagingPath) throw error;
+      // Best-effort outside a generation's publication transaction.
     }
   }
 
@@ -4054,7 +4246,8 @@ export class ContextServiceClient {
       return null;
     }
     return JSON.stringify([protectedPathFingerprint(), this.retrievalProviderId, current, this.semanticSearchCacheGeneration,
-      this.commitCacheEnabled ? this.currentCommitHash : null, this.handlerMemoRevision, this.definitionEvidence]);
+      this.commitCacheEnabled ? this.currentCommitHash : null, this.handlerMemoRevision, this.definitionEvidence, "connected-evidence-v2",
+      envBool('CE_RETRIEVAL_CONNECTED_EVIDENCE_V2',false),envBool('CE_RETRIEVAL_VERIFIED_PASSAGE_LEXICAL',false)]);
   }
 
   // Reuse the snapshot already checked by MCP. A handler memo outlives the
@@ -4078,7 +4271,9 @@ export class ContextServiceClient {
     const marker = this.getIndexFingerprint();
     if (marker === 'no-state' || marker === 'unknown') return null;
     let key = (checked ? `${marker}:corpus=${current}` : marker) + ':privacy=' + protectedPathFingerprint()
-      + ':source-snippets-v4:definitions-v4=' + this.definitionEvidence;
+      + ':source-snippets-v5:definitions-v6=' + this.definitionEvidence
+      + ':connected-v2=' + envBool('CE_RETRIEVAL_CONNECTED_EVIDENCE_V2',false)
+      + ':verified-passages-v1=' + envBool('CE_RETRIEVAL_VERIFIED_PASSAGE_LEXICAL',false);
     // Both parsers can accept the same question. Their selection also depends
     // on the requested limit, so namespace the evidence mode independently.
     if (this.questionEvidence && query && parseQuestionEvidence(query)) key += ':question-evidence-v2';
@@ -4281,7 +4476,7 @@ export class ContextServiceClient {
     maxOutputLength?: number
   ): string {
     const retrievalProvider = providerId ?? this.getActiveRetrievalProviderId();
-    return serializeSemanticSearchCacheIdentity({
+    const key=serializeSemanticSearchCacheIdentity({
       keyVersion: SEMANTIC_SEARCH_CACHE_KEY_VERSION,
       retrievalProvider,
       query,
@@ -4293,10 +4488,11 @@ export class ContextServiceClient {
         ? this.currentCommitHash.substring(0, 12)
         : undefined,
     });
+    return envBool('CE_RETRIEVAL_VERIFIED_PASSAGE_LEXICAL',false)?key+':verified-passages-v1':key;
   }
 
   private getKeywordFallbackSearchCacheKey(query: string, topK: number, scope?: PathScopeOptions): string {
-    const baseKey = `keyword:${query}:${topK}:${this.getPathScopeCacheFragment(scope)}:exactPathHints=${exactPathHintRescueEnabled()}`;
+    const baseKey = `keyword:${query}:${topK}:${this.getPathScopeCacheFragment(scope)}:exactPathHints=${exactPathHintRescueEnabled()}:verifiedPassages=${envBool('CE_RETRIEVAL_VERIFIED_PASSAGE_LEXICAL',false)}`;
     if (this.commitCacheEnabled && this.currentCommitHash) {
       return reactiveCommitNamespace(this.currentCommitHash) + baseKey;
     }
@@ -4441,7 +4637,7 @@ export class ContextServiceClient {
     return normalized;
   }
 
-  private writeLocalNativeStateMarker(indexedAtIso: string, beforePublish?: () => void, fileCount?: number): void {
+  private writeLocalNativeStateMarker(indexedAtIso: string, beforePublish?: () => void, fileCount?: number, stagingPath?: string): void {
     const stateFilePath = this.getStateFilePath();
     const payload = {
       version: 1,
@@ -4450,11 +4646,26 @@ export class ContextServiceClient {
       ...(fileCount !== undefined ? { fileCount } : {}),
     };
     try {
-      publishIndexFile(stateFilePath, JSON.stringify(payload), beforePublish);
+      publishIndexFile(stateFilePath, JSON.stringify(payload), beforePublish, stagingPath);
     } catch (error) {
-      if (beforePublish) throw error;
+      if (beforePublish || stagingPath) throw error;
       // Auxiliary marker only when a committed state store exists.
     }
+  }
+
+  private recordCommittedIndexFailure(
+    step: string, indexedAtIso: string, fileCount: number, fileCountKnown: boolean
+  ): string {
+    const message = 'Replacement index was published, but ' + step +
+      ' failed. ' + (step.includes('claim cleanup')
+        ? 'Check file access and restart the writer before retrying indexing.'
+        : 'Retry indexing to repair the incomplete finalization.');
+    // Do not reuse previous-generation results after a failed ancillary step.
+    // Mark committed count/time explicitly so a catch cannot restore prior status.
+    this.updateIndexStatus({ status: 'error', lastError: message, lastIndexed: indexedAtIso, fileCount, fileCountKnown });
+    this.clearGraphStoreCache();
+    this.clearCache();
+    return message;
   }
 
   private async indexWorkspaceLocalNativeFallback(
@@ -4486,7 +4697,7 @@ export class ContextServiceClient {
     const roots = localPatterns ? this.rootsManager?.getAllowedRoots() : undefined;
     if (!rules && !localPatterns) this.loadIgnorePatterns();
     const store = this.getIndexStateStore();
-    const expectedRevision = store?.revision();
+    const expectedRevision = store ? store.revision() : readIndexFileRevision(this.getReadableStateFilePath());
     const prior = store ? this.indexStateForActiveProvider(store.loadWithMetadata()) : null;
     const filePaths = await this.discoverWorkspaceFiles(rules, true, localPatterns);
     checkCancelled();
@@ -4552,43 +4763,65 @@ export class ContextServiceClient {
     if (policy && (scope !== watchedScope(this) || policy.readRules().ruleFingerprint !== rules?.ruleFingerprint)) {
       throw new Error('Watcher scope or rule files changed during discovery');
     }
-    if (store) {
-      store.save({
-        version: typeof prior?.version === 'number' ? prior.version + 1 : 2,
-        provider_id: this.retrievalProviderId,
-        updated_at: indexedAtIso,
-        feature_flags_snapshot: this.getCurrentIndexStateFeatureFlagsSnapshot(),
-        generation_fingerprint: computeIndexGenerationFingerprint(nextFiles),
-        files: nextFiles,
-      }, { throwOnError: true, expectedRevision, beforePublish: () => {
-        if (localPatterns) {
-          if (roots !== this.rootsManager?.getAllowedRoots()) throw new Error('Workspace roots changed during discovery.');
-          this.checkLocalIgnorePatterns(localPatterns);
+    let committed = false;
+    let step = 'primary publication';
+    let finalizationError: string | undefined;
+    try {
+      await withIndexLifecyclePublication(this.workspacePath, async (publicationLease) => {
+        if (store) {
+          store.save({
+            version: typeof prior?.version === 'number' ? prior.version + 1 : 2,
+            provider_id: this.retrievalProviderId,
+            updated_at: indexedAtIso,
+            feature_flags_snapshot: this.getCurrentIndexStateFeatureFlagsSnapshot(),
+            generation_fingerprint: computeIndexGenerationFingerprint(nextFiles),
+            files: nextFiles,
+          }, { throwOnError: true, publicationLease, expectedRevision, beforePublish: () => {
+            if (localPatterns) {
+              if (roots !== this.rootsManager?.getAllowedRoots()) throw new Error('Workspace roots changed during discovery.');
+              this.checkLocalIgnorePatterns(localPatterns);
+            }
+            checkCancelled();
+            this.assertSourceReadScope(sourceScope);
+          } });
+        } else {
+          // Without a JSON state store, the marker is the primary artifact.
+          this.writeLocalNativeStateMarker(indexedAtIso, () => {
+            if (readIndexFileRevision(this.getReadableStateFilePath()) !== expectedRevision) {
+              throw new Error('Index changed during the rebuild. The replacement was not published.');
+            }
+            checkCancelled();
+            this.assertSourceReadScope(sourceScope);
+          }, filePaths.length - skipped, publicationLease.stagingPath);
         }
-        checkCancelled();
-        this.assertSourceReadScope(sourceScope);
-      } });
-    } else {
-      // Without a JSON state store, the marker is the primary artifact.
-      this.writeLocalNativeStateMarker(indexedAtIso, () => { checkCancelled(); this.assertSourceReadScope(sourceScope); }, filePaths.length - skipped);
-    }
-    // No await between the last validation, atomic state replace and the
-    // in-process revision swap. Search continues on the prior rules until here.
-    if (policy && rules) policy.publish(rules);
-    if (localPatterns) this.acceptIgnorePatterns(localPatterns);
+        // No await between the last validation, atomic state replace and the
+        // in-process revision swap. Search continues on the prior rules until here.
+        committed = true;
+        step = 'in-process policy update';
+        if (policy && rules) policy.publish(rules);
+        if (localPatterns) this.acceptIgnorePatterns(localPatterns);
 
-    await finalizeLocalNativeIndexLifecycle({
-      indexedAtIso,
-      fileCount: store ? Object.keys(nextFiles).length : filePaths.length - skipped,
-      status: 'idle',
-      lastError: undefined,
-      writeStateMarker: (nextIndexedAtIso) => { if (store) this.writeLocalNativeStateMarker(nextIndexedAtIso, undefined, Object.keys(nextFiles).length); },
-      writeFingerprint: () => this.writeIndexFingerprintFile(crypto.randomUUID()),
-      updateIndexStatus: (partial) => this.updateIndexStatus({ ...partial, fileCountKnown: true }),
-      clearCache: () => this.clearCache(),
-      refreshGraphStore: (graphOptions) => this.refreshGraphStore(graphOptions),
-      graphIndexedFiles: store ? nextFiles : undefined,
-    });
+        await finalizeLocalNativeIndexLifecycle({
+          indexedAtIso,
+          fileCount: store ? Object.keys(nextFiles).length : filePaths.length - skipped,
+          status: 'idle',
+          lastError: undefined,
+          writeStateMarker: (nextIndexedAtIso) => { step = 'state marker refresh'; if (store) this.writeLocalNativeStateMarker(nextIndexedAtIso, undefined, Object.keys(nextFiles).length, publicationLease.stagingPath); },
+          writeFingerprint: () => { step = 'cache fingerprint refresh'; this.writeIndexFingerprintFile(crypto.randomUUID(), publicationLease.stagingPath); },
+          updateIndexStatus: (partial) => { step = 'status refresh'; this.updateIndexStatus({ ...partial, fileCountKnown: true }); },
+          clearCache: () => { step = 'cache reset'; this.clearCache(); },
+          refreshGraphStore: (graphOptions) => { step = 'graph refresh'; return this.refreshGraphStore(graphOptions, true); },
+          graphIndexedFiles: store ? nextFiles : undefined,
+        });
+      });
+    } catch (error) {
+      if (!committed) throw error;
+      finalizationError = this.recordCommittedIndexFailure(
+        error instanceof IndexPublicationReleaseError
+          ? (error.priorStepFailed ? step + ' and publication claim cleanup' : 'publication claim cleanup') : step,
+        indexedAtIso, store ? Object.keys(nextFiles).length : filePaths.length - skipped, true
+      );
+    }
 
     const skipReasonTotal = Object.values(skipReasons).reduce((sum, count) => sum + (count ?? 0), 0);
     const fileOutcomeTotal = Object.values(fileOutcomes).reduce((sum, count) => sum + (count ?? 0), 0);
@@ -4596,7 +4829,8 @@ export class ContextServiceClient {
     return {
       indexed,
       skipped: skipped + unchangedSkipped,
-      errors: [],
+      errors: finalizationError ? [finalizationError] : [],
+      publication: 'committed',
       duration: Date.now() - startTime,
       totalIndexable: filePaths.length - skipped,
       unchangedSkipped,
@@ -4671,6 +4905,7 @@ export class ContextServiceClient {
 
     const indexedAtIso = new Date().toISOString();
     const store = this.getIndexStateStore();
+    const expectedMarkerRevision = store ? undefined : readIndexFileRevision(this.getReadableStateFilePath());
     const snapshot = store?.loadWithMetadata({ forUpdate: true });
     const prior = snapshot ? this.indexStateForActiveProvider(snapshot) : null;
     const nextFiles: Record<string, { hash: string; indexed_at: string }> = prior ? { ...prior.files } : {};
@@ -4794,35 +5029,56 @@ export class ContextServiceClient {
         fileOutcomes: { unchanged: identicalTextFiles }, fileOutcomeTotal: identicalTextFiles,
       };
     }
-    if (store && prior && snapshot) {
-      store.save({
-        version: typeof prior.version === 'number' ? prior.version + 1 : 2,
-        provider_id: this.retrievalProviderId,
-        updated_at: indexedAtIso,
-        feature_flags_snapshot: this.getCurrentIndexStateFeatureFlagsSnapshot(),
-        generation_fingerprint: computeIndexGenerationFingerprint(nextFiles),
-        files: nextFiles,
-      }, { throwOnError: true, expectedRevision: snapshot.revision ?? null, beforePublish: checkScope });
-    } else {
-      this.writeLocalNativeStateMarker(indexedAtIso, checkScope);
-    }
-    if (policy && rules) policy.publish(rules);
-    if (localPatterns) this.acceptIgnorePatterns(localPatterns);
-
     const updated = indexed > 0 || removed > 0;
-    await finalizeLocalNativeIndexLifecycle({
-      indexedAtIso,
-      fileCount: store ? Object.keys(nextFiles).length : Math.max(this.indexStatus.fileCount, indexed),
-      status: updated ? 'idle' : 'error',
-      lastError: updated ? undefined : 'No indexable file changes provided',
-      writeStateMarker: (nextIndexedAtIso) => { if (store) this.writeLocalNativeStateMarker(nextIndexedAtIso, undefined, Object.keys(nextFiles).length); },
-      writeFingerprint: () => this.writeIndexFingerprintFile(crypto.randomUUID()),
-      updateIndexStatus: (partial) => this.updateIndexStatus({ ...partial, fileCountKnown: !!store }),
-      clearCache: () => this.clearCache(),
-      refreshGraphStore: (graphOptions) => this.refreshGraphStore(graphOptions),
-      graphIndexedFiles: store ? nextFiles : undefined,
-      shouldRefreshGraph: updated,
-    });
+    let committed = false;
+    let step = 'primary publication';
+    let finalizationError: string | undefined;
+    try {
+      await withIndexLifecyclePublication(this.workspacePath, async (publicationLease) => {
+        if (store && prior && snapshot) {
+          store.save({
+            version: typeof prior.version === 'number' ? prior.version + 1 : 2,
+            provider_id: this.retrievalProviderId,
+            updated_at: indexedAtIso,
+            feature_flags_snapshot: this.getCurrentIndexStateFeatureFlagsSnapshot(),
+            generation_fingerprint: computeIndexGenerationFingerprint(nextFiles),
+            files: nextFiles,
+          }, { throwOnError: true, publicationLease, expectedRevision: snapshot.revision ?? null, beforePublish: checkScope });
+        } else {
+          this.writeLocalNativeStateMarker(indexedAtIso, () => {
+            if (expectedMarkerRevision !== undefined && readIndexFileRevision(this.getReadableStateFilePath()) !== expectedMarkerRevision) {
+              throw new Error('Index changed during the incremental update. Retry indexing.');
+            }
+            checkScope();
+          }, undefined, publicationLease.stagingPath);
+        }
+        committed = true;
+        step = 'in-process policy update';
+        if (policy && rules) policy.publish(rules);
+        if (localPatterns) this.acceptIgnorePatterns(localPatterns);
+
+        await finalizeLocalNativeIndexLifecycle({
+          indexedAtIso,
+          fileCount: store ? Object.keys(nextFiles).length : Math.max(this.indexStatus.fileCount, indexed),
+          status: updated ? 'idle' : 'error',
+          lastError: updated ? undefined : 'No indexable file changes provided',
+          writeStateMarker: (nextIndexedAtIso) => { step = 'state marker refresh'; if (store) this.writeLocalNativeStateMarker(nextIndexedAtIso, undefined, Object.keys(nextFiles).length, publicationLease.stagingPath); },
+          writeFingerprint: () => { step = 'cache fingerprint refresh'; this.writeIndexFingerprintFile(crypto.randomUUID(), publicationLease.stagingPath); },
+          updateIndexStatus: (partial) => { step = 'status refresh'; this.updateIndexStatus({ ...partial, fileCountKnown: !!store }); },
+          clearCache: () => { step = 'cache reset'; this.clearCache(); },
+          refreshGraphStore: (graphOptions) => { step = 'graph refresh'; return this.refreshGraphStore(graphOptions, true); },
+          graphIndexedFiles: store ? nextFiles : undefined,
+          shouldRefreshGraph: updated,
+        });
+      });
+    } catch (error) {
+      if (!committed) throw error;
+      finalizationError = this.recordCommittedIndexFailure(
+        error instanceof IndexPublicationReleaseError
+          ? (error.priorStepFailed ? step + ' and publication claim cleanup' : 'publication claim cleanup') : step,
+        indexedAtIso, store ? Object.keys(nextFiles).length : Math.max(this.indexStatus.fileCount, indexed), !!store
+      );
+    }
 
     const skipReasonTotal = Object.values(skipReasons).reduce((sum, count) => sum + (count ?? 0), 0);
     const fileOutcomeTotal = Object.values(fileOutcomes).reduce((sum, count) => sum + (count ?? 0), 0);
@@ -4830,7 +5086,8 @@ export class ContextServiceClient {
     return {
       indexed,
       skipped,
-      errors: updated ? [] : ['No indexable file changes provided'],
+      errors: finalizationError ? [finalizationError] : updated ? [] : ['No indexable file changes provided'],
+      publication: 'committed',
       duration: Date.now() - startTime,
       skipReasons: Object.keys(skipReasons).length > 0 ? skipReasons : undefined,
       skipReasonTotal: skipReasonTotal > 0 ? skipReasonTotal : undefined,
@@ -5270,6 +5527,9 @@ export class ContextServiceClient {
         await this.retrievalProvider.clearIndex();
         if (policy) policy.publish(policy.rules);
       } catch (cause) {
+        // Guard contention means cleanup never started; do not discard the
+        // known good status or misreport the previous generation as damaged.
+        if (cause instanceof IndexPublicationBusyError) throw cause;
         // Cleanup may have removed only part of the previous generation.
         // Do not certify it as either healthy or fully cleared.
         this.indexStatusDiskHydrated = false;
@@ -5286,34 +5546,35 @@ export class ContextServiceClient {
     if (options?.localNative) {
       console.error('[clearIndex] Clearing local_native retrieval metadata.');
     }
-    this.indexStatusDiskHydrated = false;
-
-    await clearLocalNativeIndexLifecycle({
-      fingerprintPath: path.join(this.workspacePath, INDEX_FINGERPRINT_FILE_NAME),
-      stateStorePaths: [
-        path.join(this.workspacePath, '.context-engine-index-state.json'),
-        path.join(this.workspacePath, '.augment-index-state.json'),
-      ],
-      stateFilePaths: [
-        this.getStateFilePath(),
-        this.getReadableStateFilePath(),
-      ],
-      clearCache: () => this.clearCache(),
-      resetIgnorePatterns: () => {
-        this.ignorePatternsLoaded = false;
-        this.ignorePatterns = [];
-        this.ignoreGlobMatchers.clear();
-      },
-      clearGraphArtifacts: () => this.graphAccess.clearArtifacts(),
-      updateIndexStatus: (partial) => this.updateIndexStatus({ ...partial, fileCountKnown: true }),
-      logInfo: (message) => console.error(message),
-      logError: (message, error) => console.error(message, error),
+    await withIndexLifecyclePublication(this.workspacePath, async () => {
+      this.indexStatusDiskHydrated = false;
+      await clearLocalNativeIndexLifecycle({
+        fingerprintPath: path.join(this.workspacePath, INDEX_FINGERPRINT_FILE_NAME),
+        stateStorePaths: [
+          path.join(this.workspacePath, '.context-engine-index-state.json'),
+          path.join(this.workspacePath, '.augment-index-state.json'),
+        ],
+        stateFilePaths: [
+          this.getStateFilePath(),
+          this.getReadableStateFilePath(),
+        ],
+        clearCache: () => this.clearCache(),
+        resetIgnorePatterns: () => {
+          this.ignorePatternsLoaded = false;
+          this.ignorePatterns = [];
+          this.ignoreGlobMatchers.clear();
+        },
+        clearGraphArtifacts: () => this.graphAccess.clearArtifacts(),
+        updateIndexStatus: (partial) => this.updateIndexStatus({ ...partial, fileCountKnown: true }),
+        logInfo: (message) => console.error(message),
+        logError: (message, error) => console.error(message, error),
+      });
+      // The preferred marker can mask a legacy marker until removal. Never
+      // silently expand this clear to paths that were not originally selected.
+      if (fs.existsSync(this.getReadableStateFilePath())) {
+        throw new Error('A retrieval state marker is still present.');
+      }
     });
-    // The preferred marker can mask a legacy marker until removal. Never
-    // silently expand this clear to paths that were not originally selected.
-    if (fs.existsSync(this.getReadableStateFilePath())) {
-      throw new Error('A retrieval state marker is still present.');
-    }
   }
 
   /**
@@ -5399,7 +5660,11 @@ export class ContextServiceClient {
       }
     }
 
-    const indexFingerprint = bypassCache ? null : this.getResultCacheFingerprint(query);
+    // The internal Symbol hints are deliberately omitted from the disk
+    // representation; don't replay a stripped semantic candidate in the
+    // opt-in experiment. In-memory entries have a separate flag namespace.
+    const needsPassageHints=envBool('CE_RETRIEVAL_VERIFIED_PASSAGE_LEXICAL',false)&&!normalizedScope&&!!verifiedPassageQueryTerms(query);
+    const indexFingerprint = bypassCache||needsPassageHints ? null : this.getResultCacheFingerprint(query);
     const commitRevision = this.commitCacheEnabled ? this.handlerMemoRevision : undefined;
     const diskNamespace = this.commitCacheEnabled ? reactiveCommitNamespace(this.currentCommitHash) : '';
     const persistentCacheKey = indexFingerprint ? `${diskNamespace}${indexFingerprint}:${memoryCacheKey}` : null;
@@ -5642,9 +5907,11 @@ export class ContextServiceClient {
    * Every returned definition is re-read under current source authorization.
    */
   async prioritizeDefinitionEvidence(query: string, baseline: SearchResult[], topK: number,
-    options?: { includePaths?: string[]; excludePaths?: string[]; signal?: AbortSignal }): Promise<SearchResult[]> {
+    options?: { includePaths?: string[]; excludePaths?: string[]; signal?: AbortSignal; fileLimit?: number }): Promise<SearchResult[]> {
     if (!this.definitionEvidence || !Number.isInteger(topK) || topK < 1 || topK > 100) return baseline;
-    const plan = parseDefinitionQuery(query);
+    const general=behaviorQuestionPlan(query);
+    const declaration=parseDefinitionQuery(query);
+    const plan=declaration && ('exact' in declaration || declaration.shortLabel && !general) ? declaration : declaration && !('exact' in declaration) && !declaration.shortLabel ? declaration : general??declaration;
     if (!plan) return baseline;
     options?.signal?.throwIfAborted();
     // Exact-looking queries may match a literal identifier usage, but never
@@ -5658,8 +5925,13 @@ export class ContextServiceClient {
     if (!verified()) return base;
     // Keep the experimental decision/unit passages and explicit references on
     // their own established route; a declaration name does not prove behavior.
-    if (!('exact' in plan) && (this.questionPassages || parseFreshnessQuestion(query) ||
+    if (!('exact' in plan) && (this.questionPassages ||
       parseQuestionEvidence(query)?.literal || parseQuestionEvidence(query)?.clamp)) return base;
+    // A dedicated local decision window is already evidence for this request.
+    // Allow verified body/relationship companions, but never replace it with
+    // a name-only definition or a second relaxed lexical scan if none survives.
+    const dedicatedDecision = !('exact' in plan) && this.freshnessQuestions &&
+      parseFreshnessQuestion(query) && base.find(row => row.questionPassage && row.decisionPassage);
     try {
       const store = await this.getGraphStore();
       if (!store || !verified()) return base;
@@ -5731,35 +6003,51 @@ export class ContextServiceClient {
           return;
         }
       };
-      for (const site of sites) {
-        const item = await inspect(site.path, site);
-        if (item) {
-          hits.push(item.hit); paths.add(site.path);
-          if (hits.length >= wanted) break;
-        }
-      }
       // Descriptive behavior queries often name several things performed by a
       // declaration without naming it. Re-rank verified declaration bodies
       // from a bounded graph-nominated file window instead of rescanning up to
       // 540 keyword candidate files. No extra reads for identifier/label lookups.
-      const behavioral = !('exact' in plan) && !plan.shortLabel && !plan.wantsTests && !plan.wantsTypes && plan.concepts.length >= 6;
+      const behavioral = !('exact' in plan) && !plan.shortLabel && !plan.wantsTests && !plan.wantsTypes &&
+        !!general && plan.concepts.length>=3 && !(plan.concepts.length<=3 && /^\s*(?:where|which)\b/i.test(query));
       const behaviorHits: SearchResult[] = [];
+      const connectedEnabled=envBool('CE_RETRIEVAL_CONNECTED_EVIDENCE_V2',false);
+      let promotedEvidenceCount=0;
+      const verifiedEvidenceDocs=new Map<string,{lines:string[];sites:NonNullable<ReturnType<typeof catalog.byPath.get>>}>();
       if (behavioral && verified()) {
         const holder = this.definitionCatalog;
         if (holder.behaviors === undefined) {
           const graph = store.getGraph();
           holder.behaviors = graph ? createBehaviorCatalog(graph, catalog) ?? null : null;
         }
-        if (holder.behaviors) {
-          const {paths: candidates, terms} = nominateBehaviorFiles(holder.behaviors, plan.concepts, plan.wantsTests, allowedPath);
-          const choices: Array<{ score: number; hit: SearchResult }> = [];
+        if (connectedEnabled && holder.relations === undefined) {
+          const graph = store.getGraph();
+          holder.relations = graph ? createEvidenceRelationIndex(graph, catalog) ?? null : null;
+        }
+        const candidates = holder.behaviors && nominateBodyFiles(holder.behaviors, plan.concepts, allowedPath);
+        if (candidates && candidates.terms.length >= 2) {
+          const safeBodies = holder.safeBodies ??= new Map();
+          const facets=questionFacets(query);
+          const docs=verifiedEvidenceDocs;
+          const choices: Array<{ score: number; terms:string[]; hit: SearchResult; owner:string; site:typeof sites[number]; refs:Set<string>; companion?:SearchResult }> = [];
           let remaining = 2 * 1024 * 1024;
           const sourceScope = this.captureSourceReadScope();
-          for (const file of candidates) {
+          // A name-only graph is not a complete candidate generator. Fuse
+          // independently nominated files from each source, retaining caps and
+          // revalidating policy and source bytes below before returning text.
+          const relationPaths=connectedEnabled&&holder.relations ? nominateRelatedEvidence(holder.relations,candidates.terms,sites,base,candidates.paths,
+            p=>allowedPath(p)&&holder.behaviors?.get(p)?.test===false) : [];
+          const passageHints=envBool('CE_RETRIEVAL_VERIFIED_PASSAGE_LEXICAL',false)&&!dedicatedDecision ? readVerifiedPassageHints(base)
+            .filter(h=>allowedPath(h.path)&&catalog.byPath.get(h.path)?.[0]?.hash===h.hash&&Number.isFinite(h.score)) : [];
+          const hintPaths=[...new Set(passageHints.map(h=>h.path))].slice(0,6),hintHits:Array<{hit:SearchResult;score:number}>=[];
+          const lanes=hintPaths.length?
+            [candidates.paths.slice(0,4),base.slice(0,5).map(x=>x.path),hintPaths,sites.slice(0,5).map(x=>x.path),relationPaths,candidates.paths]:
+            [candidates.paths.slice(0,7),base.slice(0,6).map(x=>x.path),sites.slice(0,5).map(x=>x.path),relationPaths,candidates.paths];
+          const window=[...new Set(lanes.flat())].filter(p=>allowedPath(p)&&catalog.byPath.has(p)&&holder.behaviors?.get(p)?.test===false).slice(0,44);
+          for (const file of window) {
             if (!verified() || remaining <= 0) break;
             options?.signal?.throwIfAborted();
-            const sites = catalog.byPath.get(file);
-            if (!sites?.length || !this.isLookupPathAllowed(file) || !allowed(file) ||
+            const fileSites = catalog.byPath.get(file);
+            if (!fileSites?.length || !this.isLookupPathAllowed(file) || !allowed(file) ||
                 !(await checkPathEligibility(this.workspacePath, file, rules)).eligible) continue;
             try {
               const safePath = this.resolveReadableSourcePath(file, sourceScope, true);
@@ -5767,37 +6055,272 @@ export class ContextServiceClient {
               let content: string;
               try {
                 const st = fs.fstatSync(fd);
-                if (!st.isFile() || !st.size || st.size > Math.min(remaining, 160 * 1024)) continue;
-                remaining -= st.size; // reserve bytes on the opened file, before any content read
+                if (!st.isFile() || !st.size || st.size > Math.min(remaining, 512 * 1024)) continue;
+                remaining -= st.size;
                 const bytes = Buffer.alloc(st.size);
                 if (fs.readSync(fd, bytes, 0, bytes.length, 0) !== bytes.length ||
                     fs.fstatSync(fd).size !== bytes.length) continue;
                 content = bytes.toString('utf8');
               } finally { fs.closeSync(fd); }
               this.assertSourceReadScope(sourceScope);
-              if (!verified() || this.hashContent(content) !== sites[0].hash) continue;
-              for (const {site, score} of rankBehaviorBodies(sites, content, terms)) {
-                const snippet = sourceDefinitionSnippet(site, content);
-                if (!snippet || !isSafeDefinitionExcerpt(content, snippet.content, file)) continue;
-                choices.push({score, hit:{path:file, content:snippet.content, lines:snippet.lines, relevanceScore:Math.min(0.95, score),
-                  matchType:'keyword', retrievedAt:new Date().toISOString(),
-                  definitionPassage:{symbol:site.name, offset:snippet.symbolOffset}}});
+              const digest=this.hashContent(content);
+              if (!verified() || digest !== fileSites[0].hash) continue;
+              // Memoize only a whole-file safety decision on this catalog and
+              // verified digest. No source, fragments, snippets or queries.
+              const safeKey=file+'\0'+digest;
+              let safe=safeBodies.get(safeKey);
+              if(safe===undefined){
+                safe=isSafeBehaviorSource(content,file);
+                if(safeBodies.size<5000) safeBodies.set(safeKey,safe);
+              }
+              if(!safe)continue;
+              const textLines=content.split('\n');
+              docs.set(file,{lines:textLines,sites:fileSites});
+              // A volatile hint is a nomination, never content. Construct the
+              // source range only after live eligibility, matching digest and
+              // whole-source secret checks above. All ranges are integer and
+              // bounded against the actual current original source lines.
+              for(const h of passageHints){
+                if(h.path!==file||h.hash!==digest||![h.start,h.end,h.anchorLine].every(Number.isSafeInteger)||
+                    h.start<1||h.end<h.start||h.end>textLines.length||h.anchorLine<h.start||h.anchorLine>h.end||h.end-h.start>64)continue;
+                const owner=fileSites.filter(s=>['function','method','const','variable'].includes(s.kind)&&s.start<=h.anchorLine&&s.end>=h.anchorLine)
+                  .sort((a,b)=>(a.end-a.start)-(b.end-b.start))[0];
+                const whole=owner&&owner.end-owner.start<=55&&textLines.slice(owner.start-1,owner.end).join('\n').length<=3600;
+                const start=whole?owner.start:Math.max(owner?.start??1,h.start-4),end=whole?owner.end:Math.min(owner?.end??textLines.length,h.end+6);
+                if(start>h.anchorLine||end<h.anchorLine||end>textLines.length)continue;
+                const snippet=textLines.slice(start-1,end).join('\n');
+                if(Buffer.byteLength(snippet)>4200||!isSafeBehaviorWindow(snippet))continue;
+                const line=textLines[h.anchorLine-1],length=line.trim().length;
+                const offset=textLines.slice(start-1,h.anchorLine-1).reduce((n,l)=>n+l.length+1,0)+line.length-line.trimStart().length;
+                const hit:SearchResult={path:file,lines:start+'-'+end,content:snippet,relevanceScore:Math.max(.4,h.score/(.65+h.score)),
+                  bodyPassage:true,matchType:'keyword',retrievedAt:new Date().toISOString()};
+                if(length&&offset+length<=snippet.length)hit.bodyAnchor={start:offset,length};
+                hintHits.push({hit,score:h.score});
+              }
+              const positions=holder.positions??=new Map();
+              let index=positions.get(safeKey);
+              if(!index){
+                index=prepareBodyPositions(content);
+                if(!index)continue;
+                // FIFO eviction: never grow the storage with query cardinality.
+                // We still authorize, read the current file and check its actual
+                // digest every call, even when a positions table is available.
+                while(positions.size && (positions.size>=128 || (holder.positionBytes??0)+index.weight>12*1024*1024)){
+                  const oldest=positions.keys().next().value!;
+                  holder.positionBytes=(holder.positionBytes??0)-positions.get(oldest)!.weight;
+                  positions.delete(oldest);
+                }
+                positions.set(safeKey,index);
+                holder.positionBytes=(holder.positionBytes??0)+index.weight;
+              }
+              for (const row of rankBodyWindows(fileSites, content, candidates.terms,index)) {
+                // Short routines are a single unit of reasoning: include all
+                // branches, including the return/catch that follows the match.
+                // Larger methods use a bounded halo around the matched lines.
+                const whole=row.site.end-row.site.start<90 && textLines.slice(row.site.start-1,row.site.end).join('\n').length<4000;
+                const start=whole ? row.site.start : Math.max(row.site.start,row.start-8);
+                const end=whole ? row.site.end : Math.min(row.site.end,row.end+9);
+                const make=(a:number,b:number):SearchResult|undefined=>{
+                  const snippet=textLines.slice(a-1,b).join('\n');
+                  if(!isSafeBehaviorWindow(snippet) || Buffer.byteLength(snippet)>5000)return;
+                  return {path:file,lines:a+'-'+b,content:snippet,relevanceScore:0.98,matchType:'keyword',retrievedAt:new Date().toISOString(),bodyPassage:true};
+                };
+                const hit=make(start,end);
+                if(!hit)continue;
+                // The validated span remains relative to this exact string
+                // when the consumer has a smaller per-file token budget.
+                const bestLine=row.anchorLine;
+                if(textLines[bestLine-1]?.trim()){
+                  const at=textLines.slice(start-1,bestLine-1).reduce((n,l)=>n+l.length+1,0);
+                  const text=textLines[bestLine-1];
+                  hit.bodyAnchor={start:at+text.length-text.trimStart().length,length:Math.max(1,text.trim().length)};
+                }
+                const rowLength=row.site.end-row.site.start;
+                let companion:SearchResult|undefined;
+                if(rowLength>75 && rowLength<=240){
+                  // The entry guard and publication/return boundary are often
+                  // separated. Attach a disjoint range from the same owner.
+                  const late=start-row.site.start>rowLength*.5;
+                  const a=late?row.site.start:row.site.end-53, b=late?row.site.start+43:row.site.end;
+                  if(b<start || a>end) companion=make(a,b);
+                }
+                const refs=new Set((hit.content.match(/\b[A-Za-z_$][\w$]{4,}\b/g)??[]).filter(x=>/[a-z][A-Z]|_/.test(x)));
+                choices.push({score:row.score,terms:row.terms,site:row.site,owner:row.site.path+':'+row.site.start,hit,refs,companion});
               }
             } catch { options?.signal?.throwIfAborted(); }
           }
-          choices.sort((a,b)=>b.score-a.score || a.hit.path.localeCompare(b.hit.path));
-          const seen = new Set<string>();
-          for (const c of choices) {
-            if (seen.has(c.hit.path)) continue;
-            seen.add(c.hit.path); behaviorHits.push(c.hit);
-            if (behaviorHits.length === 4) break;
+          // MMR: allow multiple non-overlapping regions in a large file, but
+          // prefer independently grounded evidence about a different facet.
+          const seenText=new Set<string>(), seenRegions=new Map<string,Array<[number,number]>>(), seenRefs=new Set<string>();
+          const refFiles=new Map<string,Set<string>>();
+          for(const c of choices)for(const r of c.refs){let f=refFiles.get(r);if(!f){f=new Set();refFiles.set(r,f);}f.add(c.hit.path);}
+          let companion:SearchResult|undefined;
+          const facetHits:SearchResult[]=[], facetSites:Array<typeof sites[number]>=[];
+          for(const f of facets){
+            const rank=(c:typeof choices[number])=>{
+              const names=new Set(behaviorConcepts(definitionConcepts(c.site.name)));
+              const all=new Set(behaviorConcepts(definitionConcepts(c.hit.content)));
+              const raw=f.map(t=>({t,w:candidates.terms.find(v=>v.term===t)?.weight??1}));
+              const den=raw.reduce((a,t)=>a+t.w,0);
+              return raw.reduce((a,{t,w})=>a+w*(Number(all.has(t))+.95*Number(names.has(t))),0)/den + .22*c.score;
+            };
+            const winner=choices.map(c=>({c,score:rank(c)})).sort((a,b)=>b.score-a.score)[0];
+            if(winner && winner.score>.9){facetHits.push(winner.c.hit);facetSites.push(winner.c.site);}
+          }
+          const decision=facets.length?undefined:base.find(r=>r.decisionPassage);
+          const linkedHits:SearchResult[]=[];
+          const makeLink=(ref:ReturnType<typeof linkedCallSites>[number]):SearchResult|undefined=>{
+            const data=docs.get(ref.path)!;const content=data.lines.slice(ref.start-1,ref.end).join('\n');
+            if(!isSafeBehaviorWindow(content) || Buffer.byteLength(content)>5000)return;
+            const at=data.lines.slice(ref.start-1,ref.line-1).reduce((n,l)=>n+l.length+1,0)+data.lines[ref.line-1].indexOf(ref.name);
+            if(at<0||content.slice(at,at+ref.name.length)!==ref.name)return;
+            return {path:ref.path,lines:ref.start+'-'+ref.end,content,relevanceScore:.69,bodyPassage:true,
+              bodyAnchor:{start:at,length:ref.name.length},matchType:'keyword',retrievedAt:new Date().toISOString()};
+          };
+          if(facetSites.length){
+            for(const fs of facetSites){
+              const data=docs.get(fs.path);if(!data)continue;
+              const paired=pairedMethodCalls(data,fs,query).map(makeLink).filter((r):r is SearchResult=>!!r);
+              if(paired.length===2){linkedHits.push(...paired);break;}
+            }
+          }
+          if(/^where\b/i.test(query) || facetSites.length){
+            const coord=Number(decision?.lines?.split('-')[0]), src=decision&&docs.get(decision.path);
+            const primary=src?.sites.filter(s=>['function','method'].includes(s.kind)&&s.start<=coord&&s.end>=coord).sort((a,b)=>(a.end-a.start)-(b.end-b.start))[0];
+            const seeds=primary?[primary]:facetSites.length?facetSites:[...choices].sort((a,b)=>b.score-a.score).slice(0,18).map(c=>c.site);
+            const g=store.getGraph();
+            if(g){
+              const unique=[...new Map(seeds.map(s=>[s.path+':'+s.start,s])).values()].slice(0,5);
+              const links=unique.flatMap(s=>linkedCallSites(g,s,docs,query)).sort((a,b)=>b.score-a.score||a.start-b.start);
+              for(const ref of links){const hit=makeLink(ref);if(hit){linkedHits.push(hit);break;}}
+            }
+          }
+          const connected=connectedEnabled&&holder.relations && !dedicatedDecision ? composeConnectedEvidence(holder.relations,docs,candidates.terms,
+            [...choices].sort((a,b)=>b.score-a.score),base,topK,holder.compositionSyntax??=newEvidenceSyntaxCache()) : [];
+          const conditional=failureOutcomes(docs,query).map(makeLink).filter((r):r is SearchResult=>!!r);
+          const seenTerms=new Set<string>(), owners=new Set<string>(), fileCounts=new Map<string,number>();
+          for(let rank=0;rank<6 && choices.length;rank++) {
+            const score=(c:typeof choices[number])=> {
+              let bridge=0;
+              for(const ref of c.refs)if(seenRefs.has(ref) && (refFiles.get(ref)?.size??0)>1)bridge+=1/(refFiles.get(ref)!.size);
+              return c.score*(1+(fileCounts.has(c.hit.path)?0:Math.min(.58,bridge*.22)))*(1 + .12*c.terms.filter(t=>!seenTerms.has(t)).length/Math.max(1,c.terms.length))
+              / (1+.14*(fileCounts.get(c.hit.path)??0)+.35*Number(owners.has(c.owner)));
+            };
+            choices.sort((a,b)=>score(b)-score(a) || a.hit.path.localeCompare(b.hit.path));
+            const selected=choices.shift()!;
+            const [a,b]=selected.hit.lines!.split('-').map(Number), priorRegions=seenRegions.get(selected.hit.path)??[];
+            if (seenText.has(selected.hit.content) || priorRegions.some(([x,y])=>Math.max(0,Math.min(b,y)-Math.max(a,x)+1)>.65*Math.min(b-a+1,y-x+1)) || (fileCounts.get(selected.hit.path)??0)>=2){rank--;continue;}
+            if(!rank)companion=selected.companion;
+            selected.refs.forEach(r=>seenRefs.add(r));seenText.add(selected.hit.content);priorRegions.push([a,b]);seenRegions.set(selected.hit.path,priorRegions);
+            for(const t of selected.terms)seenTerms.add(t);
+            owners.add(selected.owner);fileCounts.set(selected.hit.path,(fileCounts.get(selected.hit.path)??0)+1);
+            selected.hit.relevanceScore=selected.score/(.65+selected.score);
+            behaviorHits.push(selected.hit);
+          }
+          if(facetHits.length)behaviorHits.unshift(...facetHits);
+          if(linkedHits.length)behaviorHits.unshift(...linkedHits);
+          if(conditional.length){
+            // Keep the unchecked/backend selection and the actual recovery
+            // routine; don't fill all five slots with health/reporting wrappers.
+            const chooser=behaviorHits.find(r=>/\bif\s*\([^)]{2,240}\)\s*\{?\s*[\w.]+\.(?:push|add|append)\s*\(/.test(r.content) && !/health|status|diagnostic/i.test(r.path));
+            behaviorHits.splice(1,0,...conditional,...(chooser?[chooser]:[]));
+          }
+          if(connected.length>=2){
+            // A connected cluster is complementary evidence, not a license to
+            // replace independently useful implementations (including disjoint
+            // decisions in the same file). Promote a cluster only when it
+            // supplies a source file missing from the requested coverage, and
+            // retain the strongest prior regions within the same result cap.
+            const earlier=behaviorHits.slice();
+            const firstPaths=new Set([...new Set(earlier.slice(0,topK).map(h=>h.path))].slice(0,options?.fileLimit??topK));
+            const guards=earlier.slice(0,Math.min(8,topK)).filter(h=>containsGuardEffect(h.content));
+            const strongPrior=[...linkedHits,...conditional,...guards];
+            const overlaps=(h:SearchResult,prior:SearchResult)=>{
+              if(prior.path!==h.path)return false;
+              const [a,b]=(h.lines??'').split('-').map(Number);
+              const [x,y]=(prior.lines??'').split('-').map(Number);
+              return Math.min(b,y)-Math.max(a,x)+1>=Math.min(b-a+1,y-x+1)*.5;
+            };
+            const sharesVerifiedRole=connected.some(h=>strongPrior.some(prior=>overlaps(h,prior)));
+            const independentGuards=guards.filter(g=>!connected.some(h=>overlaps(h,g)));
+            // An unrelated structural cluster must not outrank a previously
+            // established, verified decision/exception/caller proof merely
+            // because its file would be the sixth in the original results.
+            const addsPath=connected.some(h=>!firstPaths.has(h.path))&&
+              (!strongPrior.length||sharesVerifiedRole)&&independentGuards.length+connected.length<=topK;
+            const keep=Math.min(Math.max(2,independentGuards.length),Math.max(0,topK-connected.length),
+              Math.max(0,(options?.fileLimit??topK)-new Set(connected.map(h=>h.path)).size));
+            const prefix:SearchResult[]=[];
+            for(const row of [...independentGuards,...earlier]){
+              if(prefix.length>=keep)break;
+              if(!prefix.includes(row)&&(!prefix.some(h=>h.path===row.path)||independentGuards.includes(row)))prefix.push(row);
+            }
+            // A lexical filler and a second nearly identical result must not
+            // consume the slot reserved for the last linked implementation.
+            const selected=addsPath?[...prefix,...connected,...earlier.filter(h=>!prefix.includes(h))]:[...earlier,...connected];
+            if(addsPath)promotedEvidenceCount=Math.min(topK,prefix.length+connected.length);
+            behaviorHits.length=0;
+            for(const row of selected){
+              const [a,b]=(row.lines??'').split('-').map(Number);
+              const covered=behaviorHits.findIndex(h=>{
+                if(h.path!==row.path)return false;
+                const [x,y]=(h.lines??'').split('-').map(Number);
+                return a>=x&&b<=y;
+              });
+              if(covered>=0)continue;
+              const contained=behaviorHits.findIndex(h=>{
+                if(h.path!==row.path)return false;
+                const [x,y]=(h.lines??'').split('-').map(Number);
+                return x>=a&&y<=b;
+              });
+              // Preserve the earlier rank, but wider verified source can add
+              // the adjacent condition/effect. Partial/disjoint overlap is
+              // kept rather than treating one range as proof of the other.
+              if(contained>=0){
+                behaviorHits[contained]={...row,relevanceScore:Math.max(row.relevanceScore??0,behaviorHits[contained].relevanceScore??0)};
+              }else{
+                behaviorHits.push(row);
+              }
+            }
+          }
+          if(hintHits.length){
+            const nominated:SearchResult[]=[];
+            for(const {hit} of hintHits.sort((a,b)=>b.score-a.score)){
+              if(nominated.some(r=>r.path===hit.path))continue;
+              const [a,b]=(hit.lines??'').split('-').map(Number);
+              if(behaviorHits.some(r=>{const [x,y]=(r.lines??'').split('-').map(Number);return r.path===hit.path&&a>=x&&b<=y;}))continue;
+              nominated.push(hit);if(nominated.length>=2)break;
+            }
+            // The optional direct-passage lane repairs missing lexical
+            // anchors without displacing established linked/exception/guard
+            // proof. It contributes a bounded pair ahead of weak fillers.
+            if(nominated.length){
+              const priorProof=connected.length||linkedHits.length||conditional.length||behaviorHits.slice(0,2).some(h=>containsGuardEffect(h.content));
+              const position=priorProof?Math.min(Math.max(3,promotedEvidenceCount),behaviorHits.length):Math.min(1,behaviorHits.length);
+              behaviorHits.splice(position,0,...nominated);
+              promotedEvidenceCount=Math.max(promotedEvidenceCount,Math.min(topK,position+nominated.length));
+            }
+          }
+          if(companion&&!facets.length&&!behaviorHits.some(r=>r.path===companion!.path && r.lines===companion!.lines)){
+            companion.relevanceScore=(behaviorHits[0]?.relevanceScore??0)*.92; behaviorHits.splice(3,0,companion);
+          }
+        }
+      }
+      // Don't scan and parse unrelated declaration snippets before a body
+      // search; only fall back to verified declarations when no body survived.
+      if (!behaviorHits.length && !dedicatedDecision) {
+        for (const site of sites) {
+          const item = await inspect(site.path, site);
+          if (item) {
+            hits.push(item.hit); paths.add(site.path);
+            if (hits.length >= wanted) break;
           }
         }
       }
       // When identifier/path concepts are insufficient, use a bounded second
       // local keyword window with only meaningful terms and verify definitions
       // in its strongest files. No whole-repository reread or external model.
-      if (!('exact' in plan) && !plan.shortLabel && !behaviorHits.length && hits.length < wanted && plan.concepts.length >= 3 && verified()) {
+      if (!('exact' in plan) && !plan.shortLabel && !behaviorHits.length && !dedicatedDecision && hits.length < wanted && plan.concepts.length >= 3 && verified()) {
         const originalDiagnostics = this.getLastSearchDiagnostics();
         try {
           const secondary = await this.keywordFallbackSearch(plan.concepts.join(' '), 18, {
@@ -5829,12 +6352,29 @@ export class ContextServiceClient {
       if (behaviorHits.length) {
         const combined: SearchResult[] = [], seen = new Set<string>();
         const append = (r: SearchResult) => {
-          const k = r.path + '\0' + (r.definitionPassage?.symbol ?? '');
-          if (!seen.has(k) && !(r.definitionPassage === undefined && combined.some(h => h.path === r.path))) {
-            seen.add(k); combined.push(r);
-          }
+          const k = r.path+'\0'+r.lines;
+          if (!seen.has(k)) { seen.add(k); combined.push(r); }
         };
-        for (const r of [...hits.slice(0, 1), ...behaviorHits.slice(0, 2), ...hits.slice(1, 2), ...behaviorHits, ...hits, ...base]) append(r);
+        // Keep an already verified dedicated decision first. Otherwise body
+        // intervals should outrank isolated headings for behavioral questions.
+        const decision = questionFacets(query).length?undefined:base.find(r=>r.decisionPassage);
+        // Keep independent, already retrieved evidence in the answer rather
+        // than suppressing an entire source whenever a body matched.
+        const fromBase=base.find(r=>!behaviorHits.some(h=>h.path===r.path)&&!['docs','tests','artifacts','scripts','evals'].includes(r.path.split('/')[0]) &&
+          /\.(?:[cm]?[jt]sx?|rs|go|py|java|kt|cs|c|cpp|h)$/i.test(r.path));
+        const windowSize=Math.max(questionFacets(query).length?5:4,promotedEvidenceCount);
+        const merged=[...(decision?[decision]:[]),...behaviorHits.slice(0,windowSize),...(fromBase?[fromBase]:[]),...behaviorHits.slice(windowSize),...hits,...base];
+        // The experimental lanes share the existing output budget. Normalize
+        // overlaps across all contributing routes, then refill distinct files.
+        // Default and opt-in dedicated decision routes remain unchanged.
+        if(!dedicatedDecision&&(connectedEnabled||envBool('CE_RETRIEVAL_VERIFIED_PASSAGE_LEXICAL',false)))
+          return selectDiverseEvidence(merged,verifiedEvidenceDocs,topK);
+        for(const r of merged){
+          const [a,b]=(r.lines??'').split('-').map(Number);
+          if(combined.some(h=>{const [x,y]=(h.lines??'').split('-').map(Number);
+            return r.path===h.path && a>=x && b<=y;}))continue;
+          append(r);
+        }
         return combined.slice(0,topK);
       }
       if (!hits.length) return base;
@@ -6649,7 +7189,7 @@ export class ContextServiceClient {
     const accessCurrent = () => lookupCurrent() && scopeCurrent();
     if (!accessCurrent()) return empty;
     const coverage = (callers: CallRelationshipsCallerEntry[], callees: CallRelationshipsCalleeEntry[], syntax: boolean) => ({
-      direct_scope: syntax ? 'bound_named_calls_only' : 'bounded_fallback_candidates',
+      direct_scope: syntax ? 'bound_named_and_typed_member_calls' : 'bounded_fallback_candidates',
       complete: false as const,
       possibly_truncated: callers.length >= topK || callees.length >= topK,
       distinct_caller_owners: direction !== 'callees' && callers.every(row => row.callerKey !== undefined)
@@ -6734,6 +7274,10 @@ export class ContextServiceClient {
       } else {
         fallbackReason = 'graph_call_edge_not_found';
       }
+    }
+
+    if (graph && await this.canProveAbsentSymbol(trimmedSymbol,options,graphState)) {
+      return emptyTarget('not_found',[],false,'graph');
     }
 
     let callers: CallRelationshipsCallerEntry[] = [];
@@ -7644,6 +8188,45 @@ export class ContextServiceClient {
           ? window.filter(item => /^artifacts[\\/]/i.test(item.filePath)) : window;
         const retrievedAt = new Date().toISOString();
         const scoredResults: Array<SearchResult & { __score: number }> = [];
+        // Experimental secondary nomination lane from the *same* already
+        // authorized fallback reads. Never inflate the incumbent scan cap
+        // or replace its output. The body composer must reread selected
+        // paths and verify digest/scope. No source retained across queries.
+        const generation = this.indexStatus.currentGenerationFingerprint;
+        const accessCurrent = this.captureLookupAccessScope();
+        const scopedBehavior = envBool('CE_RETRIEVAL_VERIFIED_PASSAGE_LEXICAL',false) &&
+          !question && !evidence?.literal && !evidence?.clamp && !normalizedScope && !options?.liveSymbolFiles &&
+          !includeArtifacts && !includeDocs && !includeJson && !retainedIndexedHits.length
+          && Boolean(verifiedPassageQueryTerms(rawQuery));
+        const current = () => this.lookupPolicyVerified===true && this.canUseSavedRetrievalIndexes() &&
+          this.isLocalNativeRetrievalProvider() && !this.indexStatus.isStale && Boolean(generation) &&
+          generation===this.indexStatus.currentGenerationFingerprint && generation===this.indexStatus.indexedGenerationFingerprint &&
+          accessCurrent() && options?.signal?.aborted!==true;
+        let passage:undefined|{
+          hashes:Map<string,string>; sources:VerifiedPassageSource[];
+          store:JsonIndexStateStore; revision:string; policy:string; allowed:(p:string)=>boolean;
+        };
+        if (allowHardExclusions && scopedBehavior && topK>=3 &&
+            current()) {
+          try {
+            const store=this.getIndexStateStore();
+            const loaded=store?.loadWithMetadata({forUpdate:true});
+            if(store&&loaded?.revision){
+              const indexed=this.indexStateForActiveProvider(loaded).files;
+              if(computeIndexGenerationFingerprint(indexed)===generation){
+                const {rules,allowed}=this.symbolReadScope();
+                const paths=new Set(candidates.slice(0,96).map(c=>c.filePath.replace(/\\/g,'/')));
+                const hashes=new Map<string,string>();
+                for(const [p,f] of Object.entries(indexed)) {
+                  const normal=p.replace(/\\/g,'/');
+                  if(paths.has(normal)&&allowed(normal)&&!isProtectedSourcePath(normal)&&!isApprovedMemoryStatePath(normal)&&
+                    /\.(?:[cm]?[jt]sx?|py|go|rs|java|cs)$/i.test(normal))hashes.set(normal,f.hash);
+                }
+                if(hashes.size)passage={hashes,sources:[],store,revision:loaded.revision,policy:rules.ruleFingerprint,allowed};
+              }
+            }
+          } catch { /* optional candidate lane declines when proof is unavailable */ }
+        }
 
         const scoreCandidate = async (
           candidate: { filePath: string; score: number; named?: boolean }
@@ -7652,6 +8235,13 @@ export class ContextServiceClient {
             if (options?.liveSymbolScopeCurrent?.() === false) return null;
             const content = await this.getFallbackSearchFileContent(candidate.filePath, bypassCache, options?.signal);
             if (content === null || options?.liveSymbolScopeCurrent?.() === false) return null;
+            const p=candidate.filePath.replace(/\\/g,'/');
+            if(passage)try{
+              if(passage.hashes.has(p)&&current()&&content.length<=128*1024&&Buffer.byteLength(content)<=128*1024&&
+                  passage.allowed(p)&&this.isLookupPathAllowed(p)&&this.hashContent(content)===passage.hashes.get(p)){
+                passage.sources.push({path:p,source:content,chunks:createHeuristicChunkParser().parse(content,{path:p})});
+              }
+            }catch{ /* leave the incumbent route untouched */ }
             if (question) {
               const passage = questionPassage(question, candidate.filePath.replace(/\\/g, '/'), content);
               return passage ? { ...passage, questionPassage: true, matchType: 'keyword', retrievedAt } : null;
@@ -7744,12 +8334,27 @@ export class ContextServiceClient {
             }
           }
         }
-        return {
-          rankedResults: scoredResults
-            .sort((a, b) => b.__score - a.__score || a.path.localeCompare(b.path))
-            .slice(0, topK),
-          filteredPathsCount,
-        };
+        const rankedResults=scoredResults
+          .sort((a,b)=>b.__score-a.__score||a.path.localeCompare(b.path)).slice(0,topK);
+        if(passage && rankedResults.length && current()){
+          try{
+            const now=()=>current()&&this.getIndexStateStore()===passage!.store&&
+              passage!.store.revision()===passage!.revision&&this.symbolReadScope().rules.ruleFingerprint===passage!.policy;
+            if(now()){
+              // Sorting removes asynchronous batch completion order as a
+              // source of tie instability. Each source is capped at 128 KiB.
+              passage.sources.sort((a,b)=>a.path.localeCompare(b.path));
+              const permit=(p:string)=>passage!.hashes.has(p)&&passage!.allowed(p)&&this.isLookupPathAllowed(p);
+              const index=buildVerifiedPassageLexicalIndex(passage.sources,passage.hashes,permit);
+              if(index && now()){
+                const nomination=nominateVerifiedPassages(index,rawQuery,passage.hashes,permit,6);
+                if(now()&&nomination.anchors.length)attachVerifiedPassageHints(rankedResults[0],nomination.anchors);
+              }
+            }
+          }catch{/* optional optimization; incumbent output stays intact */}
+          finally{passage.sources.length=0;}
+        }
+        return {rankedResults,filteredPathsCount};
       };
 
       const firstPass = await runPass(true);
@@ -8029,11 +8634,14 @@ export class ContextServiceClient {
         const extensions = ['.ts', '.tsx', '.js', '.jsx', ''];
         for (const ext of extensions) {
           const testPath = resolvedPath + ext;
+          // A repeated import resolved to this path already; do not try a sibling extension.
+          if (relatedFiles.includes(testPath)) break;
           if (!existingPaths.has(testPath)) {
             try {
               if (!(await allowed(testPath))) continue;
               await this.getFile(testPath);
               relatedFiles.push(testPath);
+              if (relatedFiles.length === 3) return scopeCurrent() ? relatedFiles : [];
               break;
             } catch {
               // File doesn't exist with this extension
@@ -8334,11 +8942,15 @@ export class ContextServiceClient {
 
     const watchScope = watchedScope(this);
     const normalizedCacheOptions = {
-      snippetSelectionVersion: 5,
+      snippetSelectionVersion: 6,
+      connectedEvidenceV2: envBool('CE_RETRIEVAL_CONNECTED_EVIDENCE_V2',false),
+      verifiedPassageLexical: envBool('CE_RETRIEVAL_VERIFIED_PASSAGE_LEXICAL',false),
       definitionEvidenceSelection: this.definitionEvidence,
       questionEvidenceSelection: this.questionEvidence,
       exactPathHints: exactPathHintRescueEnabled(),
       watchScope,
+      sourceBudgetVersion: 1,
+      preferLocalSearch,
       maxFiles,
       tokenBudget,
       includeRelated,
@@ -8394,12 +9006,17 @@ export class ContextServiceClient {
         : this.semanticSearch(q, k, { priority, ...normalizedScope });
 
     const useLocalKeywordSearchFirst = preferLocalSearch || isOperationalDocsQuery(query);
+    // Dedicated decision evidence is intentionally bounded to 10. Overfetch
+    // for file grouping must not silently disable that lane for the same
+    // question (maxFiles=5 previously requested 15 search hits).
+    const acquisitionWidth=this.freshnessQuestions && !normalizedScope && maxFiles<=10 && parseFreshnessQuestion(query)
+      ? Math.min(10,maxFiles*3) : maxFiles*3;
     const runDefaultSearch = () => (
       useLocalKeywordSearchFirst
-        ? this.localKeywordSearch(query, maxFiles * 3, { ...normalizedScope, bypassCache })
-            .then(results => (results.length > 0 ? results : semanticSearch(query, maxFiles * 3)))
-            .catch(() => semanticSearch(query, maxFiles * 3))
-        : semanticSearch(query, maxFiles * 3)
+        ? this.localKeywordSearch(query, acquisitionWidth, { ...normalizedScope, bypassCache })
+            .then(results => (results.length > 0 ? results : semanticSearch(query, acquisitionWidth)))
+            .catch(() => semanticSearch(query, acquisitionWidth))
+        : semanticSearch(query, acquisitionWidth)
     );
     const explicitLookup = this.canUseSavedRetrievalIndexes() && featureEnabled('retrieval_declaration_routing_v1')
       ? resolveLookupIntent(query)
@@ -8493,7 +9110,7 @@ export class ContextServiceClient {
 
     const { results: rankedSearchResults, routingDiagnostics } = await searchPlanPromise;
     const searchResults = await this.prioritizeDefinitionEvidence(query, rankedSearchResults, maxFiles * 3,
-      { ...normalizedScope });
+      { ...normalizedScope, fileLimit: maxFiles });
 
     // Filter by minimum relevance
     const relevantResults = this.filterSearchResultsByScope(searchResults, normalizedScope).filter(
@@ -8518,7 +9135,7 @@ export class ContextServiceClient {
 
     // Sort files by relevance and take top files
     const definitionOrder = new Map<string, number>();
-    for (const result of searchResults) if (result.definitionPassage && !definitionOrder.has(result.path))
+    for (const result of searchResults) if ((result.definitionPassage || result.bodyPassage || result.decisionPassage) && !definitionOrder.has(result.path))
       definitionOrder.set(result.path, definitionOrder.size);
     const sortedFiles = Array.from(fileMap.entries())
       .sort((a, b) => {
@@ -8533,10 +9150,46 @@ export class ContextServiceClient {
     const truncationReasons = new Set<ContextTruncationReason>();
     const existingPaths = new Set(sortedFiles.map(([p]) => p));
 
-    // Calculate per-file budget upfront for parallel processing
-    const perFileBudget = Math.floor(tokenBudget / maxFiles);
+    if (!accessCurrent()) throw new Error('Lookup policy changed; retry after the source rules are verified.');
+    const memoryRetrieval = includeMemories ? this.getRelevantMemories(query, 5)
+      : { selected: [], candidateCount: 0, startupPackCount: 0 };
+    const draftMemoryRetrieval = includeDraftMemories && draftSessionId
+      ? this.getRelevantDraftMemories(draftSessionId, 3)
+      : { selected: [], candidateCount: 0, startupPackCount: 0 };
+    const availableMemories = [...memoryRetrieval.selected, ...draftMemoryRetrieval.selected];
+    const selectMemories = (limit: number) => {
+      const memories: MemoryEntry[] = [];
+      let memoryTokens = 0;
+      for (const memory of availableMemories) {
+        const cost = this.estimateTokens(JSON.stringify(memory));
+        if (memoryTokens + cost <= limit) { memories.push(memory); memoryTokens += cost; }
+      }
+      return { memories, memoryTokens };
+    };
+    // Reserve only actual selected memories (up to 1/4) before sizing code.
+    // Otherwise a single high-value file filling the code budget could be
+    // evicted wholesale by even one short approved memory.
+    let { memories, memoryTokens } = selectMemories(sortedFiles.length ? Math.floor(tokenBudget / 4) : tokenBudget);
     const queryTerms = evidenceQueryTerms(query);
     const evidencePlan = this.questionEvidence && !normalizedScope ? parseQuestionEvidence(query) : undefined;
+    const selectedSources = selectBudgetedSources(
+      sortedFiles.map(([, results]) => results), tokenBudget - memoryTokens,
+      result => this.estimateTokens(result.content),
+      (result, allowance) => {
+        const definition = result.definitionPassage;
+        // Body offsets refer only to this authorized contiguous result, never
+        // a filename, a different companion passage, or an inferred line.
+        const body = result.bodyPassage === true ? result.bodyAnchor : undefined;
+        const validBody = body && Number.isSafeInteger(body.start) && Number.isSafeInteger(body.length)
+          && body.start >= 0 && body.length > 0 && body.start + body.length <= result.content.length
+          && !/[\r\n]/.test(result.content.slice(body.start, body.start + body.length)) ? body : undefined;
+        const anchor = definition && result.content.slice(definition.offset, definition.offset + definition.symbol.length) === definition.symbol
+          ? { start: definition.offset, length: definition.symbol.length }
+          : validBody ?? (evidencePlan ? questionEvidenceAnchor(evidencePlan, result.path, result.content) : undefined);
+        return selectEvidenceSlices(result.content, result.lines, allowance, queryTerms, anchor);
+      },
+      text => this.estimateTokens(text),
+    );
 
     // =========================================================================
     // PARALLELIZATION: Process all files concurrently using Promise.all
@@ -8550,20 +9203,14 @@ export class ContextServiceClient {
      */
     const processFileContext = async (
       filePath: string,
-      results: SearchResult[]
+      sources: typeof selectedSources[number]
     ): Promise<FileContext | null> => {
       // Build snippets with smart extraction
       const snippets: SnippetInfo[] = [];
       let fileTokens = 0;
 
-      for (const result of results) {
-        const snippetBudget = Math.floor(perFileBudget / results.length);
-        const definition = result.definitionPassage;
-        const anchor = definition && result.content.slice(definition.offset, definition.offset + definition.symbol.length) === definition.symbol
-          ? { start: definition.offset, length: definition.symbol.length }
-          : evidencePlan ? questionEvidenceAnchor(evidencePlan, result.path, result.content) : undefined;
-        const slices = selectEvidenceSlices(result.content, result.lines, snippetBudget, queryTerms, anchor);
-        if (this.estimateTokens(result.content) > snippetBudget) {
+      for (const { item: result, slices, truncated: clipped } of sources) {
+        if (clipped) {
           truncated = true;
           truncationReasons.add('token_budget');
         }
@@ -8617,7 +9264,7 @@ export class ContextServiceClient {
 
     // Process all files in parallel
     const fileContextResults = await Promise.all(
-      sortedFiles.map(([filePath, results]) => processFileContext(filePath, results))
+      sortedFiles.map(([filePath], i) => processFileContext(filePath, selectedSources[i]))
     );
 
     // Filter out null results and collect valid file contexts
@@ -8657,22 +9304,8 @@ export class ContextServiceClient {
     const externalGrounding = await fetchExternalGrounding(externalSources);
     if (!accessCurrent()) throw new Error('Lookup policy changed; retry after the source rules are verified.');
 
-    const memoryRetrieval = includeMemories ? this.getRelevantMemories(query, 5)
-      : { selected: [], candidateCount: 0, startupPackCount: 0 };
-    const draftMemoryRetrieval = includeDraftMemories && draftSessionId
-      ? this.getRelevantDraftMemories(draftSessionId, 3)
-      : { selected: [], candidateCount: 0, startupPackCount: 0 };
-    // Keep the new dedicated lane within the existing estimated context token
-    // budget; reserve at most a quarter for memories when code is also present.
-    const memoryBudget = files.length ? Math.floor(tokenBudget / 4) : tokenBudget;
-    const memories: MemoryEntry[] = [];
-    let memoryTokens = 0;
-    for (const memory of [...memoryRetrieval.selected, ...draftMemoryRetrieval.selected]) {
-      const cost = this.estimateTokens(JSON.stringify(memory));
-      if (memoryTokens + cost > memoryBudget) { truncated = true; truncationReasons.add('token_budget'); continue; }
-      memories.push(memory);
-      memoryTokens += cost;
-    }
+    if (!files.length && sortedFiles.length) ({ memories, memoryTokens } = selectMemories(tokenBudget));
+    if (memories.length < availableMemories.length) { truncated = true; truncationReasons.add('token_budget'); }
     while (files.length && totalTokens + memoryTokens > tokenBudget) {
       totalTokens -= files.pop()!.tokenCount;
       truncated = true;

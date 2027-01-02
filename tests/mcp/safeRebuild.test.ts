@@ -5,6 +5,8 @@ import path from 'node:path';
 import { FEATURE_FLAGS } from '../../src/config/features.js';
 import { ContextServiceClient } from '../../src/mcp/serviceClient.js';
 import { JsonIndexStateStore, hashIndexStateContent } from '../../src/mcp/indexStateStore.js';
+import { withIndexLifecyclePublication } from '../../src/mcp/indexPublicationGuard.js';
+import { handleGetFile } from '../../src/mcp/tools/file.js';
 import { handleIndexWorkspace } from '../../src/mcp/tools/index.js';
 import { handleCodebaseRetrieval } from '../../src/mcp/tools/codebaseRetrieval.js';
 import { handleClearIndex, handleReindexWorkspace } from '../../src/mcp/tools/lifecycle.js';
@@ -384,6 +386,104 @@ describe('safe local full rebuild publication', () => {
     expect(fs.readdirSync(root).filter(name => name.startsWith('.context-engine-index-state.json.') && name.endsWith('.tmp'))).toEqual([]);
   });
 
+  it('keeps live claims outside both freshness enumeration and direct source reads', async () => {
+    const initial = client.getIndexStatus();
+    await withIndexLifecyclePublication(root, async () => {
+      const dir = '.context-engine-index-claims';
+      const [activeClaim] = fs.readdirSync(path.join(root, dir));
+      expect(activeClaim).toBeTruthy();
+      const source = dir + '/' + activeClaim;
+      await expect(handleGetFile({ path: source }, client)).rejects.toThrow(/protected/i);
+      const status = new ContextServiceClient(root).getIndexStatus();
+      expect(status.currentGenerationFingerprint).toBe(initial.currentGenerationFingerprint);
+      expect(status.isStale).toBe(false);
+      expect(await (client as any).discoverWorkspaceFiles()).not.toContain(source);
+    });
+  });
+
+  it('does not let clear_index remove any saved artifact while another publisher is active', async () => {
+    await withIndexLifecyclePublication(root, async () => {
+      const other = new ContextServiceClient(root);
+      const initial = other.getIndexStatus();
+      await expect(other.clearIndex()).rejects.toThrow(/publication is busy/i);
+      expect(other.getIndexStatus()).toMatchObject({ status: initial.status, fileCount: initial.fileCount });
+      expect(fs.readFileSync(indexPath)).toEqual(original);
+      expect(new ContextServiceClient(root).getIndexStatus().fileCount).toBe(1);
+    });
+    await new ContextServiceClient(root).clearIndex();
+    expect(fs.existsSync(indexPath)).toBe(false);
+  });
+
+  it('does not replace a newer marker-only generation if publication occurs during a scan', async () => {
+    Object.assign(FEATURE_FLAGS, { index_state_store: false });
+    const subject = client as any;
+    const marker = subject.getStateFilePath();
+    const originalRead = subject.readFileContentsAsync.bind(client);
+    let first = true;
+    jest.spyOn(subject, 'readFileContentsAsync').mockImplementation(async (...args: unknown[]) => {
+      if (first) {
+        first = false;
+        expect((await new ContextServiceClient(root).indexWorkspace({ force: true })).errors).toEqual([]);
+      }
+      return originalRead(...args);
+    });
+    const result = JSON.parse(await handleReindexWorkspace({}, client));
+    expect(result.success).toBe(false);
+    expect(result.errors[0]).toMatch(/index changed/i);
+    expect(JSON.parse(fs.readFileSync(marker, 'utf8')).fileCount).toBe(1);
+  });
+
+  it('reports a committed generation when the awaited graph stage throws, with a repairable status', async () => {
+    fs.writeFileSync(path.join(root, 'new.ts'), 'export const ReplacementValue = true;\n');
+    const graph = jest.spyOn(client as any, 'refreshGraphStore').mockRejectedValueOnce(new Error('fixture graph failure'));
+    const response = JSON.parse(await handleReindexWorkspace({}, client));
+    expect(response).toMatchObject({ success: false, indexed: 2, index_status: 'error' });
+    expect(response.message).toMatch(/published.*finalization/i);
+    expect(response.errors[0]).toMatch(/published.*graph refresh/i);
+    expect(pathsOnDisk()).toEqual(['first.ts', 'new.ts']);
+    expect(new ContextServiceClient(root).getIndexStatus().fileCount).toBe(2);
+    expect(client.getIndexStatus().fileCount).toBe(2);
+    graph.mockRestore();
+    expect(JSON.parse(await handleReindexWorkspace({}, client))).toMatchObject({ success: true, index_status: 'idle' });
+  });
+
+  it.each([['.context-engine-context-state.json', 'state marker'], ['.context-engine-index-fingerprint.json', 'cache fingerprint']])
+  ('reports a committed generation on a real failed ancillary rename (%s)', async (file, step) => {
+    fs.writeFileSync(path.join(root, 'new.ts'), 'export const ReplacementValue = true;\n');
+    const target = path.join(root, file);
+    const priorBytes = fs.readFileSync(target);
+    fs.renameSync(target, target + '.held');
+    fs.mkdirSync(target);
+    try {
+      const response = JSON.parse(await handleReindexWorkspace({}, client));
+      expect(response).toMatchObject({ success: false, indexed: 2, index_status: 'error' });
+      expect(response.message).toMatch(/published.*finalization/i);
+      expect(response.errors[0]).toContain(step);
+      expect(pathsOnDisk()).toEqual(['first.ts', 'new.ts']);
+      expect(fs.readFileSync(target + '.held')).toEqual(priorBytes);
+      expect(fs.readdirSync(root).filter(name => name.startsWith('.context-engine-index-state.json.'))).toEqual([]);
+    } finally {
+      fs.rmdirSync(target);
+      fs.renameSync(target + '.held', target);
+    }
+    expect(JSON.parse(await handleReindexWorkspace({}, client))).toMatchObject({ success: true, index_status: 'idle' });
+  });
+
+  it('preserves a committed generation when cancelled during postcommit finalization', async () => {
+    fs.writeFileSync(path.join(root, 'new.ts'), 'export const ReplacementValue = true;\n');
+    const manager = createTaskManager();
+    const task = manager.createTask({ kind: 'reindex_workspace' });
+    const graph = (client as any).refreshGraphStore.bind(client);
+    jest.spyOn(client as any, 'refreshGraphStore').mockImplementation(async (...args: unknown[]) => {
+      manager.cancelTask(task.id);
+      await graph(...args);
+    });
+    const taskResult = await executeIndexingTask(task.id, client, { reindex: true }, manager);
+    expect(taskResult?.status).toBe('cancelled');
+    expect(taskResult?.progress.message).toMatch(/cancelled after.*published/i);
+    expect(pathsOnDisk()).toEqual(['first.ts', 'new.ts']);
+  });
+
   it('does not publish if a background rebuild is cancelled during a read', async () => {
     fs.writeFileSync(path.join(root, 'new.ts'), 'export const ReplacementValue = true;\n');
     const manager = createTaskManager();
@@ -398,5 +498,12 @@ describe('safe local full rebuild publication', () => {
     const result = await executeIndexingTask(task.id, client, { reindex: true }, manager);
     expect(result?.status).toBe('cancelled');
     expect(fs.readFileSync(indexPath)).toEqual(original);
+    const baseline = JSON.parse(original.toString());
+    for (const c of [client, new ContextServiceClient(root)]) {
+      const status = c.getIndexStatus();
+      expect(status.indexedGenerationFingerprint).toBe(baseline.generation_fingerprint);
+      expect(status.isStale).toBe(true); // New file is visible, not published.
+    }
+    expect(Object.keys(new JsonIndexStateStore(root).load().files)).toEqual(['first.ts']);
   });
 });

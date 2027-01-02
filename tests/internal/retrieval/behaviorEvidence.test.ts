@@ -50,3 +50,19 @@ describe('bounded declaration body evidence', () => {
     }
   });
 });
+
+describe('behavior windows',()=>{
+  it('finds distant source bodies in a long function, without inventing declarations',async()=>{
+    const {rankBodyWindows,nominateBodyFiles}=await import('../../../src/internal/retrieval/behaviorEvidence.js');
+    const source=['function updateBalance(){',...Array(180).fill('  tick();'),'  if (reservation.isPending) {',
+      '    return compareReservationBalances();','  }','}'].join('\n');
+    const site={path:'src/work.ts',name:'updateBalance',kind:'function',hash:'a',start:1,end:source.split('\n').length};
+    const weights=definitionConcepts('compare pending reservation balances').map(term=>({term,weight:2}));
+    const found=rankBodyWindows([site],source,weights);
+    expect(found[0]?.start).toBeGreaterThan(100);expect(found[0]?.end).toBeGreaterThanOrEqual(183);
+    expect(rankBodyWindows([site],source,[{term:'nonexistent',weight:1}])).toEqual([]);
+    const graph=fixture(), defs=createDefinitionCatalog(graph,p=>!p.startsWith('private/'))!;
+    const catalog=createBehaviorCatalog(graph,defs)!;
+    expect(nominateBodyFiles(catalog,['read','ledger'],()=>false).paths).toEqual([]);
+  });
+});

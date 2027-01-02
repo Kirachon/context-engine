@@ -284,13 +284,21 @@ export async function executeIndexingTask(
       isCancelled: () => taskManager.isTaskCancelled(taskId),
     });
     if (taskManager.isTaskCancelled(taskId)) {
+      if (result.publication === 'committed') {
+        return taskManager.updateTaskProgress(taskId, {
+          message: 'Cancelled after the replacement index was published.' +
+            (result.errors.length ? ' ' + result.errors[0] : ''),
+        });
+      }
       return taskManager.getTask(taskId);
     }
     if (result.errors.length) {
       return taskManager.markTaskFailed(taskId, result.errors[0]);
     }
 
-    return taskManager.markTaskCompleted(taskId, result, buildIndexingProgress(result));
+    // Keep the internal commit marker out of the existing task result schema.
+    const { publication: _publication, ...taskResult } = result;
+    return taskManager.markTaskCompleted(taskId, taskResult, buildIndexingProgress(result));
   } catch (error) {
     if (taskManager.isTaskCancelled(taskId)) {
       return taskManager.getTask(taskId);

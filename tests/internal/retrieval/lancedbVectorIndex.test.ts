@@ -15,6 +15,18 @@ function writeJson(filePath: string, value: unknown): void {
   fs.writeFileSync(filePath, JSON.stringify(value), 'utf8');
 }
 
+// These tests inject synthetic Transformers loaders to exercise legacy online-compatible
+// selection/degradation. The separate strict-local suite tests the offline gate.
+let savedOfflineMode: string | undefined;
+beforeEach(() => {
+  savedOfflineMode = process.env.CONTEXT_ENGINE_OFFLINE_ONLY;
+  process.env.CONTEXT_ENGINE_OFFLINE_ONLY = '0';
+});
+afterEach(() => {
+  if (savedOfflineMode === undefined) delete process.env.CONTEXT_ENGINE_OFFLINE_ONLY;
+  else process.env.CONTEXT_ENGINE_OFFLINE_ONLY = savedOfflineMode;
+});
+
 describe('createWorkspaceLanceDbVectorRetriever', () => {
   const originalEnv = { ...process.env };
 

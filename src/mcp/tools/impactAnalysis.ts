@@ -291,6 +291,10 @@ export async function handleImpactAnalysis(
     }
   };
   checkScope();
+  if (await serviceClient.canProveAbsentSymbol?.(symbol,{includePaths,excludePaths,bypassCache})) {
+    checkScope();
+    throw new Error('No verified symbol target in the allowed candidate scope; impact risk not assessed. Verify the symbol or inspect call_relationships.');
+  }
   const definition = await serviceClient.symbolDefinition(symbol, {
     bypassCache,
     includePaths,

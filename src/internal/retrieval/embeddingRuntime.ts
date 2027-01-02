@@ -1,5 +1,7 @@
 import { featureEnabled } from '../../config/features.js';
 import { envInt, envString } from '../../config/env.js';
+import { strictLocalEmbeddingsRequested, inspectVerifiedLocalModel, LOCAL_MODEL_MANIFEST_ENV, type VerifiedLocalModelDescriptor } from './localEmbeddingModel.js';
+import { buildLocalEmbeddingPipeline, retainLocalEmbeddingWorker } from './localEmbeddingWorker.js';
 import { incCounter } from '../../metrics/metrics.js';
 import { createHashEmbeddingProvider, type EmbeddingProvider } from './embeddingProvider.js';
 import {
@@ -17,6 +19,10 @@ export interface EmbeddingRuntime extends EmbeddingProvider {
   modelId: string;
   vectorDimension: number;
   prepareForSearch?: () => Promise<void>;
+  /** A failed strict local model must not overwrite persisted vector artifacts
+   * with differently sized hash fallback vectors. */
+  canUsePersistentDenseIndex?: () => boolean;
+  isAvailable?: () => boolean;
 }
 
 export interface EmbeddingRuntimeSelection {
@@ -48,6 +54,7 @@ export interface ConfiguredEmbeddingRuntimeOptions {
   transformerModelId?: string;
   transformerVectorDimension?: number;
   localModelPath?: string;
+  localModelManifestPath?: string;
   loadTransformersModule?: () => Promise<TransformersModule>;
   fallbackRuntime?: EmbeddingRuntime;
 }
@@ -104,25 +111,48 @@ function resolveTransformerEmbeddingSettingsFromEnv(): Required<
   };
 }
 
-function resolveConfiguredEmbeddingRuntimeOptions(
-  options: ConfiguredEmbeddingRuntimeOptions = {}
-): Required<Pick<ConfiguredEmbeddingRuntimeOptions, 'preferTransformers'>> &
-  Required<Pick<ConfiguredEmbeddingRuntimeOptions, 'transformerModelId' | 'transformerVectorDimension'>> & {
+type ResolvedEmbeddingOptions = Required<Pick<ConfiguredEmbeddingRuntimeOptions,
+  'preferTransformers' | 'transformerModelId' | 'transformerVectorDimension'>> & {
     fallbackRuntime: EmbeddingRuntime;
     localModelPath?: string;
+    localModelManifestPath?: string;
     loadTransformersModule?: TransformersLoader;
-  } {
-  const envSettings = resolveTransformerEmbeddingSettingsFromEnv();
+    strictLocal: boolean;
+    localModel?: VerifiedLocalModelDescriptor;
+    runtimeId: string;
+  };
+
+function resolveConfiguredEmbeddingRuntimeOptions(options: ConfiguredEmbeddingRuntimeOptions = {}): ResolvedEmbeddingOptions {
+  const settings = resolveTransformerEmbeddingSettingsFromEnv();
+  const preferTransformers = options.preferTransformers ?? featureEnabled('retrieval_transformer_embeddings_v1');
+  const transformerModelId = normalizeTransformerModelId(options.transformerModelId ?? settings.transformerModelId);
+  const transformerVectorDimension = normalizeVectorDimension(options.transformerVectorDimension ?? settings.transformerVectorDimension);
+  const localModelPath = options.localModelPath ?? settings.localModelPath;
+  const localModelManifestPath = options.localModelManifestPath ?? envString(LOCAL_MODEL_MANIFEST_ENV);
+  const strictLocal = preferTransformers && strictLocalEmbeddingsRequested(localModelPath, localModelManifestPath);
+  let localModel: VerifiedLocalModelDescriptor | undefined;
+  if (strictLocal) {
+    try {
+      localModel = inspectVerifiedLocalModel({
+        modelPath: localModelPath, manifestPath: localModelManifestPath,
+        modelId: transformerModelId, dimension: transformerVectorDimension,
+      });
+    } catch { /* Invalid/missing assets fail to the non-persisting local fallback below. */ }
+  }
+  const runtimeId = `${DEFAULT_TRANSFORMER_RUNTIME_ID_PREFIX}:${transformerModelId}` +
+    (strictLocal ? (localModel ? ':local-sha256=' + localModel.fingerprint : ':local-unverified') : '');
   return {
-    preferTransformers: options.preferTransformers ?? featureEnabled('retrieval_transformer_embeddings_v1'),
-    transformerModelId: normalizeTransformerModelId(options.transformerModelId ?? envSettings.transformerModelId),
-    transformerVectorDimension: normalizeVectorDimension(
-      options.transformerVectorDimension ?? envSettings.transformerVectorDimension
-    ),
-    localModelPath: options.localModelPath ?? envSettings.localModelPath,
-    loadTransformersModule: options.loadTransformersModule,
+    preferTransformers, transformerModelId, transformerVectorDimension, localModelPath, localModelManifestPath,
+    strictLocal, localModel, runtimeId, loadTransformersModule: options.loadTransformersModule,
     fallbackRuntime: options.fallbackRuntime ?? createHashEmbeddingRuntime(),
   };
+}
+
+/** The vector-search observation is invalid if local proof changes, even if a
+ * different file still advertises the same logical model ID. */
+export function describeEmbeddingRuntimeConfigurationIdentity(): string {
+  const options = resolveConfiguredEmbeddingRuntimeOptions();
+  return buildConfiguredRuntimeCacheKey(options);
 }
 
 function createRuntimeSelection(id: string, modelId: string, vectorDimension: number): EmbeddingRuntimeSelection {
@@ -240,25 +270,15 @@ function createTransformerFallbackRuntime(fallbackRuntime: EmbeddingRuntime): Em
   };
 }
 
-function buildConfiguredRuntimeCacheKey(
-  options: Required<Pick<ConfiguredEmbeddingRuntimeOptions, 'transformerModelId' | 'transformerVectorDimension'>> & {
-    preferTransformers: boolean;
-    localModelPath?: string;
-    fallbackRuntime?: EmbeddingRuntime;
-  }
-): string {
-  const fallbackRuntime = options.fallbackRuntime;
-  const fallbackSignature = fallbackRuntime
-    ? `${fallbackRuntime.id}|${fallbackRuntime.modelId}|${fallbackRuntime.vectorDimension}`
-    : `hash-${DEFAULT_HASH_VECTOR_DIMENSION}`;
-  const localModelPath = options.localModelPath?.trim() ?? '';
-  return [
+function buildConfiguredRuntimeCacheKey(options: ResolvedEmbeddingOptions): string {
+  const fallback = options.fallbackRuntime;
+  return JSON.stringify([
     options.preferTransformers ? 'transformers' : 'fallback',
-    options.transformerModelId,
-    options.transformerVectorDimension,
-    localModelPath,
-    fallbackSignature,
-  ].join('|');
+    options.runtimeId, options.transformerVectorDimension,
+    options.strictLocal, options.localModelPath ?? '', options.localModelManifestPath ?? '',
+    options.localModel?.cacheIdentity ?? '',
+    fallback.id, fallback.modelId, fallback.vectorDimension,
+  ]);
 }
 
 function getRuntimeCache(loadTransformersModule?: TransformersLoader): Map<string, EmbeddingRuntime> {
@@ -298,31 +318,33 @@ function markRuntimeStatusObserved(cacheKey: string, loadTransformersModule?: Tr
   };
 }
 
-async function buildTransformersEmbeddingRuntime(
-  modelId: string,
-  vectorDimension: number,
-  localModelPath: string | undefined,
-  loadTransformersModule: TransformersLoader
-): Promise<EmbeddingRuntime> {
-  const extractor = await getSharedFeatureExtractionPipeline({
-    modelId,
-    localModelPath,
-    loadTransformersModule,
-  });
-  const extractNormalizedVectors = async (input: string | string[]): Promise<number[][]> =>
-    validateNormalizedEmbeddingRows(
-      normalizeEmbeddingRows(await extractor(input, {
-        pooling: 'mean',
-        normalize: true,
-      })),
-      vectorDimension,
-      modelId
-    );
+async function buildTransformersEmbeddingRuntime(options: ResolvedEmbeddingOptions): Promise<EmbeddingRuntime> {
+  const { transformerModelId: modelId, transformerVectorDimension: vectorDimension } = options;
+  // Fail before importing the ML library if offline proof is missing.
+  // Custom loading hooks do not override the strict offline boundary.
+  if (options.strictLocal && !options.localModel) {
+    throw new Error('Verified local embedding bundle required; configure local model directory and pinned manifest.');
+  }
+  const extractor = options.strictLocal
+    ? await buildLocalEmbeddingPipeline(options.localModel!)
+    : await getSharedFeatureExtractionPipeline({
+        modelId, loadTransformersModule: options.loadTransformersModule ?? defaultLoadTransformersModule,
+      });
+  const extractNormalizedVectors = async (input: string | string[]): Promise<number[][]> => {
+    try {
+      return validateNormalizedEmbeddingRows(normalizeEmbeddingRows(await extractor(input, {
+        pooling: 'mean', normalize: true,
+      })), vectorDimension, modelId);
+    } catch (error) {
+      if (options.strictLocal) (extractor as import('./localEmbeddingWorker.js').LocalEmbeddingPipeline).dispose();
+      throw error;
+    }
+  };
   await extractNormalizedVectors(TRANSFORMER_RUNTIME_PROBE_INPUT);
 
-  return createEmbeddingRuntimeFromProvider(
+  const runtime = createEmbeddingRuntimeFromProvider(
     {
-      id: `${DEFAULT_TRANSFORMER_RUNTIME_ID_PREFIX}:${modelId}`,
+      id: options.runtimeId,
       async embedQuery(query: string): Promise<number[]> {
         const vectors = await extractNormalizedVectors(query);
         return vectors[0] ?? [];
@@ -337,20 +359,18 @@ async function buildTransformersEmbeddingRuntime(
     modelId,
     vectorDimension
   );
+  if (options.strictLocal) {
+    runtime.isAvailable = (extractor as import('./localEmbeddingWorker.js').LocalEmbeddingPipeline).isAvailable;
+  }
+  return runtime;
 }
 
 function createLazyTransformerRuntime(
   fallbackRuntime: EmbeddingRuntime,
-  options: Required<Pick<ConfiguredEmbeddingRuntimeOptions, 'transformerModelId' | 'transformerVectorDimension'>> & {
-    cacheKey: string;
-    localModelPath?: string;
-    loadTransformersModule?: () => Promise<TransformersModule>;
-  }
+  options: ResolvedEmbeddingOptions & { cacheKey: string }
 ): EmbeddingRuntime {
   const configuredSelection = createRuntimeSelection(
-    `${DEFAULT_TRANSFORMER_RUNTIME_ID_PREFIX}:${options.transformerModelId}`,
-    options.transformerModelId,
-    options.transformerVectorDimension
+    options.runtimeId, options.transformerModelId, options.transformerVectorDimension
   );
   const fallbackSelection = selectionFromRuntime(fallbackRuntime);
   const runtimeStatus = ensureRuntimeStatus(
@@ -374,6 +394,7 @@ function createLazyTransformerRuntime(
   };
 
   const resolveRuntime = async (): Promise<EmbeddingRuntime> => {
+    if (resolvedRuntime?.isAvailable?.() === false) resolvedRuntime = null;
     if (resolvedRuntime) {
       markRuntimeStatusObserved(options.cacheKey, options.loadTransformersModule);
       return resolvedRuntime;
@@ -387,12 +408,7 @@ function createLazyTransformerRuntime(
     if (!resolutionPromise) {
       resolutionPromise = (async () => {
         try {
-          const runtime = await buildTransformersEmbeddingRuntime(
-            options.transformerModelId,
-            options.transformerVectorDimension,
-            options.localModelPath,
-            options.loadTransformersModule ?? defaultLoadTransformersModule
-          );
+          const runtime = await buildTransformersEmbeddingRuntime(options);
           resolvedRuntime = runtime;
           nextRetryAtMs = 0;
           runtimeStatus.state = 'healthy';
@@ -403,7 +419,9 @@ function createLazyTransformerRuntime(
           markRuntimeStatusObserved(options.cacheKey, options.loadTransformersModule);
           return runtime;
         } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
+          const message = options.strictLocal
+            ? (options.localModel ? 'Verified local embedding model could not be loaded.' : 'Verified local embedding bundle required.')
+            : error instanceof Error ? error.message : String(error);
           const failureAt = new Date().toISOString();
           nextRetryAtMs = Date.now() + TRANSFORMER_LOAD_RETRY_DELAY_MS;
           runtimeStatus.state = 'degraded';
@@ -448,6 +466,9 @@ function createLazyTransformerRuntime(
     async prepareForSearch(): Promise<void> {
       await resolveRuntime();
     },
+    canUsePersistentDenseIndex(): boolean {
+      return !options.strictLocal || (resolvedRuntime !== null && resolvedRuntime.isAvailable?.() !== false);
+    },
     async embedQuery(query: string): Promise<number[]> {
       const runtime = await resolveRuntime();
       return runtime.embedQuery(query);
@@ -466,6 +487,7 @@ export function createHashEmbeddingRuntime(dimensions: number = DEFAULT_HASH_VEC
 }
 
 export function clearConfiguredEmbeddingRuntimeCacheForTests(): void {
+  retainLocalEmbeddingWorker();
   configuredRuntimeCache.clear();
   customConfiguredRuntimeCache = new WeakMap<TransformersLoader, Map<string, EmbeddingRuntime>>();
   configuredRuntimeStatus.clear();
@@ -484,12 +506,8 @@ export function describeEmbeddingRuntimeSelection(useVectorBackend: boolean): Em
   }
 
   if (featureEnabled('retrieval_transformer_embeddings_v1')) {
-    const transformerSettings = resolveTransformerEmbeddingSettingsFromEnv();
-    return createRuntimeSelection(
-      `${DEFAULT_TRANSFORMER_RUNTIME_ID_PREFIX}:${transformerSettings.transformerModelId}`,
-      transformerSettings.transformerModelId,
-      transformerSettings.transformerVectorDimension
-    );
+    const settings = resolveConfiguredEmbeddingRuntimeOptions();
+    return createRuntimeSelection(settings.runtimeId, settings.transformerModelId, settings.transformerVectorDimension);
   }
 
   return createRuntimeSelection('hash-32', 'hash-32', 32);
@@ -520,13 +538,7 @@ export function describeConfiguredEmbeddingRuntimeStatus(
   if (!preferTransformers) {
     return undefined;
   }
-  const cacheKey = buildConfiguredRuntimeCacheKey({
-    preferTransformers,
-    transformerModelId,
-    transformerVectorDimension,
-    localModelPath,
-    fallbackRuntime,
-  });
+  const cacheKey = buildConfiguredRuntimeCacheKey(resolvedOptions);
 
   const existing = getRuntimeStatusStore(loadTransformersModule).get(cacheKey);
   if (existing) {
@@ -534,7 +546,7 @@ export function describeConfiguredEmbeddingRuntimeStatus(
   }
 
   const configuredSelection = createRuntimeSelection(
-    `${DEFAULT_TRANSFORMER_RUNTIME_ID_PREFIX}:${transformerModelId}`,
+    resolvedOptions.runtimeId,
     transformerModelId,
     transformerVectorDimension
   );
@@ -567,6 +579,7 @@ export function createConfiguredEmbeddingRuntime(
   options: ConfiguredEmbeddingRuntimeOptions = {}
 ): EmbeddingRuntime {
   const resolvedOptions = resolveConfiguredEmbeddingRuntimeOptions(options);
+  retainLocalEmbeddingWorker(resolvedOptions.localModel?.cacheIdentity);
   const {
     preferTransformers,
     fallbackRuntime,
@@ -580,26 +593,15 @@ export function createConfiguredEmbeddingRuntime(
     return createTransformerFallbackRuntime(fallbackRuntime);
   }
 
-  const cacheKey = buildConfiguredRuntimeCacheKey({
-    preferTransformers,
-    transformerModelId,
-    transformerVectorDimension,
-    localModelPath,
-    fallbackRuntime,
-  });
-  return createLazyTransformerRuntime(fallbackRuntime, {
-    cacheKey,
-    transformerModelId,
-    transformerVectorDimension,
-    localModelPath,
-    loadTransformersModule,
-  });
+  const cacheKey = buildConfiguredRuntimeCacheKey(resolvedOptions);
+  return createLazyTransformerRuntime(fallbackRuntime, { ...resolvedOptions, cacheKey });
 }
 
 export function getConfiguredEmbeddingRuntime(
   options: ConfiguredEmbeddingRuntimeOptions = {}
 ): EmbeddingRuntime {
   const resolvedOptions = resolveConfiguredEmbeddingRuntimeOptions(options);
+  retainLocalEmbeddingWorker(resolvedOptions.localModel?.cacheIdentity);
   const {
     preferTransformers,
     transformerModelId,
@@ -609,28 +611,16 @@ export function getConfiguredEmbeddingRuntime(
     fallbackRuntime,
   } = resolvedOptions;
   const cache = getRuntimeCache(loadTransformersModule);
-  const cacheKey = buildConfiguredRuntimeCacheKey({
-    preferTransformers,
-    transformerModelId,
-    transformerVectorDimension,
-    localModelPath,
-    fallbackRuntime,
-  });
+  const cacheKey = buildConfiguredRuntimeCacheKey(resolvedOptions);
 
   const cachedRuntime = cache.get(cacheKey);
   if (cachedRuntime) {
     return cachedRuntime;
   }
 
-  const runtime = createConfiguredEmbeddingRuntime({
-    ...options,
-    preferTransformers,
-    transformerModelId,
-    transformerVectorDimension,
-    localModelPath,
-    loadTransformersModule,
-    fallbackRuntime,
-  });
+  const runtime = preferTransformers
+    ? createLazyTransformerRuntime(fallbackRuntime, { ...resolvedOptions, cacheKey })
+    : createTransformerFallbackRuntime(fallbackRuntime);
   cache.set(cacheKey, runtime);
   return runtime;
 }
